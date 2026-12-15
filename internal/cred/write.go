@@ -1,0 +1,166 @@
+package cred
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+)
+
+// ErrEpochRegressed means the caller tried to write an epoch older than the one
+// already in the authority. A backup or snapshot restore is the usual cause,
+// and writing would make a spent credential look current.
+var ErrEpochRegressed = errors.New("credential epoch regressed")
+
+// ErrEpochUnset means the caller did not stamp a new credential with an epoch.
+// Zero is the "no epoch written yet" sentinel, so the first write must be at
+// least one; otherwise a fresh login is indistinguishable from a missing field.
+var ErrEpochUnset = errors.New("credential epoch not set")
+
+// Write replaces providers.nous in path and leaves everything else alone.
+//
+// Order matters: the previous *valid* file is copied to path+".bak" first, then
+// the new authority is written temp→fsync→rename→dir fsync. If the current file
+// does not parse, Write refuses: a half-written or foreign file is not a base to
+// build on, and overwriting it would destroy the evidence of what happened.
+func Write(path string, c Credential) error {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("%w: %s does not exist", ErrAbsent, path)
+	}
+	if err != nil {
+		return fmt.Errorf("%w: read %s: %v", ErrUnknown, path, err)
+	}
+	existing, err := Parse(data)
+	if err != nil {
+		return fmt.Errorf("refuse to write %s: %w", path, err)
+	}
+	if c.Epoch == 0 {
+		return fmt.Errorf("%w: a write must carry an epoch of at least 1", ErrEpochUnset)
+	}
+	if c.Epoch < existing.Epoch {
+		return fmt.Errorf("%w: %d is older than %d", ErrEpochRegressed, c.Epoch, existing.Epoch)
+	}
+
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(data, &top); err != nil {
+		return fmt.Errorf("refuse to write %s: %w: %v", path, ErrUnknown, err)
+	}
+	if top == nil {
+		return fmt.Errorf("refuse to write %s: %w: document is null", path, ErrUnknown)
+	}
+	var providers map[string]json.RawMessage
+	if err := json.Unmarshal(top["providers"], &providers); err != nil {
+		return fmt.Errorf("refuse to write %s: %w: providers: %v", path, ErrUnknown, err)
+	}
+	var nous map[string]json.RawMessage
+	if err := json.Unmarshal(providers["nous"], &nous); err != nil {
+		return fmt.Errorf("refuse to write %s: %w: providers.nous: %v", path, ErrUnknown, err)
+	}
+
+	// The previous valid file, byte for byte, is the only backup worth having.
+	if err := writeFileAtomic(path+".bak", data); err != nil {
+		return fmt.Errorf("backup %s: %w", path+".bak", err)
+	}
+
+	setString(nous, "access_token", c.AccessToken)
+	if c.RefreshToken != "" {
+		setString(nous, "refresh_token", c.RefreshToken)
+	}
+	if c.TokenType != "" {
+		setString(nous, "token_type", c.TokenType)
+	}
+	if c.Scope != "" {
+		setString(nous, "scope", c.Scope)
+	}
+	setString(nous, "expires_at", c.ExpiresAt.UTC().Format(time.RFC3339))
+	// The stored access token is the inference bearer, and Hermes keeps a copy
+	// under agent_key. Keep the two in step so a reader of either agrees.
+	setString(nous, "agent_key", c.AccessToken)
+	setString(nous, "agent_key_expires_at", c.ExpiresAt.UTC().Format(time.RFC3339))
+	setInt(nous, "credential_epoch", c.Epoch)
+
+	if providers, err = withValue(providers, "nous", nous); err != nil {
+		return fmt.Errorf("encode providers.nous: %w", err)
+	}
+	if top, err = withValue(top, "providers", providers); err != nil {
+		return fmt.Errorf("encode providers: %w", err)
+	}
+	if _, ok := top["active_provider"]; !ok {
+		setString(top, "active_provider", "nous")
+	}
+
+	out, err := json.MarshalIndent(top, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encode %s: %w", path, err)
+	}
+	out = append(out, '\n')
+	if err := writeFileAtomic(path, out); err != nil {
+		return fmt.Errorf("write %s: %w", path, err)
+	}
+	return nil
+}
+
+// writeFileAtomic writes data to a temp file in the same directory, fsyncs it,
+// renames it over path, and fsyncs the directory. The directory fsync is the
+// step that makes the rename durable across a power cut.
+func writeFileAtomic(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, ".keryx-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	defer func() {
+		f.Close()
+		os.Remove(tmp)
+	}()
+	if err := f.Chmod(0o600); err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
+}
+
+func setString(m map[string]json.RawMessage, key, value string) {
+	m[key] = mustMarshal(value)
+}
+
+func setInt(m map[string]json.RawMessage, key string, value int64) {
+	m[key] = mustMarshal(value)
+}
+
+func withValue(m map[string]json.RawMessage, key string, v any) (map[string]json.RawMessage, error) {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	m[key] = raw
+	return m, nil
+}
+
+func mustMarshal(v any) json.RawMessage {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		panic(err) // strings and integers only
+	}
+	return raw
+}
