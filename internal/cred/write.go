@@ -14,6 +14,11 @@ import (
 // and writing would make a spent credential look current.
 var ErrEpochRegressed = errors.New("credential epoch regressed")
 
+// ErrEpochUnset means the caller did not stamp a new credential with an epoch.
+// Zero is the "no epoch written yet" sentinel, so the first write must be at
+// least one; otherwise a fresh login is indistinguishable from a missing field.
+var ErrEpochUnset = errors.New("credential epoch not set")
+
 // Write replaces providers.nous in path and leaves everything else alone.
 //
 // Order matters: the previous *valid* file is copied to path+".bak" first, then
@@ -31,6 +36,9 @@ func Write(path string, c Credential) error {
 	existing, err := Parse(data)
 	if err != nil {
 		return fmt.Errorf("refuse to write %s: %w", path, err)
+	}
+	if c.Epoch == 0 {
+		return fmt.Errorf("%w: a write must carry an epoch of at least 1", ErrEpochUnset)
 	}
 	if c.Epoch < existing.Epoch {
 		return fmt.Errorf("%w: %d is older than %d", ErrEpochRegressed, c.Epoch, existing.Epoch)

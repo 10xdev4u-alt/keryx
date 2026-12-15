@@ -93,6 +93,20 @@ func TestUnparseableStoreIsNeverOverwritten(t *testing.T) {
 	}
 }
 
+func TestWriteRefusesUnsetEpoch(t *testing.T) {
+	p, before := fixture(t)
+	c := newCred()
+	c.Epoch = 0
+	err := Write(p, c)
+	if !errors.Is(err, ErrEpochUnset) {
+		t.Fatalf("err = %v, want ErrEpochUnset", err)
+	}
+	after, _ := os.ReadFile(p)
+	if string(after) != string(before) {
+		t.Fatalf("a refused first write changed the authority")
+	}
+}
+
 func TestWriteRefusesEpochRegression(t *testing.T) {
 	p, before := fixture(t) // epoch 7
 	c := newCred()
