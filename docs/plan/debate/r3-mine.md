@@ -31,7 +31,7 @@ same: after cutover there is exactly one binary allowed to reach the token endpo
 r2's D7 objection said the free-tier challenge is "the likely path" because the model is a
 `:free` model. It is not, and the token says so:
 
-    sub: nas_user:7683472c-...        scope: inference:invoke
+    sub: nas_user:<uuid>        scope: inference:invoke
     rate_limit_source: free_hermes_agent      paid_access: false
     access_token starts with "anon_": false
 
