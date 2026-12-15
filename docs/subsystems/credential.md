@@ -18,7 +18,7 @@ is the derivation.
 |---|---|---|
 | `~/.hermes/auth.json` → `providers.nous` | **the authority**: access token, refresh token, expiry, scope, `credential_epoch` | keryx only, atomically |
 | `~/.hermes/auth.json.bak` | previous **valid** authority, renamed into place before each write | keryx, same write |
-| `~/.hermes/auth.json.lock` | the file Hermes also locks; `flock(LOCK_EX)` held across the POST | keryx, Hermes |
+| `~/.hermes/auth.lock` | the file Hermes also locks (`auth_path.with_suffix(".lock")`, `auth.py:729`); `flock(LOCK_EX)` held across the POST | keryx, Hermes |
 | `~/.hermes/auth.json` → `credential_pool.nous[0]` | **derived** row, re-seeded from the authority on every start | keryx best-effort |
 | `~/.local/state/keryx/refresh-inflight.json` | the journal: `phase: sent \| answered`, epoch, fingerprints, status, body | keryx, atomically |
 | `~/.hermes/shared/nous_auth.json` | stale mirror. **Never read, never write.** Its one reader redeems what it reads | nobody |

@@ -12,8 +12,12 @@ delete it if it has one.
 
 - **A lock that proceeds without exclusion is not a lock** — because magpie's `filelock` waits 10 s,
   returns `held=false` and lets the caller write, which for a single-use refresh token means two
-  POSTs and a revoked chain — enforced by `TestAuthLockHasNoProceedPath` (guard test: no `held=false`
-  branch reachable from `cred.Refresh`).
+  POSTs and a revoked chain — enforced by the unexported handle plus `WithAuthLock`, so no caller
+  outside `internal/cred` can hold or drop a lock, and by `TestWithAuthLockDoesNotRunWhenLocked`.
+- **A lock is only exclusion if it is the file the other writer locks** — because the implementation
+  locked `auth.json.lock` while Hermes computes `auth_path.with_suffix(".lock")`, i.e. `auth.lock`,
+  so the two processes locked different inodes and the boot proof passed anyway — enforced by
+  `AuthLockPath` deriving the name from the authority and `TestAuthLockPathMatchesHermes` pinning it.
 - **Unknown is not empty** — because a crash left `logins.json` full-length and zeroed, the reader
   reported "no accounts", and the next write made that permanent — enforced by
   `TestUnparseableStoreIsUnknown` and `TestUnparseableStoreIsNeverOverwritten`.

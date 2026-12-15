@@ -58,7 +58,7 @@ too (`cli.py:68`).
 (decompression, `FlushInterval`, `Content-Length` copying, redirects, no total timeout) — a week of work in any
 language. Pick Go because it is boring, not because Zig's TLS is immature.
 
-**D2 breaks twice.** flock is only exclusion if every writer locks the *same* file: Hermes locks `auth.json.lock`
+**D2 breaks twice.** flock is only exclusion if every writer locks the *same* file: Hermes locks `auth.json.lock` [corrected: Hermes computes `auth_path.with_suffix(".lock")` and locks `auth.lock`; this claim was copied into the implementation and caught only in review of #28]
 (`auth_path.with_suffix(".lock")`, `auth.py:721-733`), held *across* the POST by `_provider_state_transaction`
 (`auth.py:848-862`). A lock on `nous_auth.json` excludes nothing, which matters because of D9. And "refresh only if
 still expired" is the right shape with the wrong expiry (F7): the 120s skew puts the guard window exactly where a
