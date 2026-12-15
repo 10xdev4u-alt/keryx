@@ -46,6 +46,9 @@ func TestReadsTheAuthority(t *testing.T) {
 	if c.Epoch != 7 {
 		t.Fatalf("epoch = %d, want 7", c.Epoch)
 	}
+	if !c.EpochSet {
+		t.Fatal("EpochSet = false, want true for an explicit epoch")
+	}
 	want := time.Date(2026, 12, 15, 21, 31, 4, 0, time.UTC)
 	if !c.ExpiresAt.Equal(want) {
 		t.Fatalf("expires_at = %s, want %s", c.ExpiresAt, want)
@@ -82,19 +85,29 @@ func TestUnparseableStoreIsUnknown(t *testing.T) {
 func TestWrongShapesAreUnknownNotAbsent(t *testing.T) {
 	for name, body := range map[string]string{
 		"providers not an object": `{"providers": "nope"}`,
+		"providers null":          `{"providers": null}`,
+		"providers array":         `{"providers": []}`,
 		"nous not an object":      `{"providers": {"nous": 5}}`,
+		"nous null":               `{"providers": {"nous": null}}`,
 		"access missing":          `{"providers": {"nous": {"refresh_token": "r", "expires_at": "2026-12-15T21:31:04Z"}}}`,
 		"access empty":            `{"providers": {"nous": {"access_token": "", "refresh_token": "r", "expires_at": "2026-12-15T21:31:04Z"}}}`,
 		"refresh missing":         `{"providers": {"nous": {"access_token": "a", "expires_at": "2026-12-15T21:31:04Z"}}}`,
+		"scope not a string":      `{"providers": {"nous": {"access_token": "a", "refresh_token": "r", "scope": 5, "expires_at": "2026-12-15T21:31:04Z"}}}`,
+		"token type not a string": `{"providers": {"nous": {"access_token": "a", "refresh_token": "r", "token_type": [], "expires_at": "2026-12-15T21:31:04Z"}}}`,
 		"expiry missing":          `{"providers": {"nous": {"access_token": "a", "refresh_token": "r"}}}`,
 		"expiry not RFC 3339":     `{"providers": {"nous": {"access_token": "a", "refresh_token": "r", "expires_at": "tomorrow"}}}`,
-		"expiry is a number":      `{"providers": {"nous": {"access_token": "a", "refresh_token": "r", "expires_at": 1765824664}}}`,
+		"expiry is a bool":        `{"providers": {"nous": {"access_token": "a", "refresh_token": "r", "expires_at": true}}}`,
 		"epoch not an integer":    `{"providers": {"nous": {"access_token": "a", "refresh_token": "r", "expires_at": "2026-12-15T21:31:04Z", "credential_epoch": "seven"}}}`,
+		"epoch null":              `{"providers": {"nous": {"access_token": "a", "refresh_token": "r", "expires_at": "2026-12-15T21:31:04Z", "credential_epoch": null}}}`,
+		"epoch float":             `{"providers": {"nous": {"access_token": "a", "refresh_token": "r", "expires_at": "2026-12-15T21:31:04Z", "credential_epoch": 1.5}}}`,
 		"epoch negative":          `{"providers": {"nous": {"access_token": "a", "refresh_token": "r", "expires_at": "2026-12-15T21:31:04Z", "credential_epoch": -1}}}`,
 	} {
 		_, err := Read(writeTemp(t, body))
 		if !errors.Is(err, ErrUnknown) {
 			t.Errorf("%s: err = %v, want ErrUnknown", name, err)
+		}
+		if errors.Is(err, ErrAbsent) {
+			t.Errorf("%s: err = %v, must not be reported as absent", name, err)
 		}
 	}
 }
@@ -122,6 +135,38 @@ func TestEpochDefaultsToZeroForPreKeryxFiles(t *testing.T) {
 	if c.Epoch != 0 {
 		t.Fatalf("epoch = %d, want 0 for a file written before the epoch existed", c.Epoch)
 	}
+	if c.EpochSet {
+		t.Fatal("EpochSet = true, want false: an absent epoch is not an epoch of zero")
+	}
+}
+
+func TestExplicitZeroEpochIsSet(t *testing.T) {
+	body := `{"providers": {"nous": {"access_token": "a", "refresh_token": "r", "expires_at": "2026-12-15T21:31:04Z", "credential_epoch": 0}}}`
+	c, err := Read(writeTemp(t, body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.EpochSet || c.Epoch != 0 {
+		t.Fatalf("EpochSet=%v epoch=%d, want a set epoch of zero", c.EpochSet, c.Epoch)
+	}
+}
+
+func TestAcceptsUnixSecondsExpiry(t *testing.T) {
+	body := `{"providers": {"nous": {"access_token": "a", "refresh_token": "r", "expires_at": 1765830000}}}`
+	c, err := Read(writeTemp(t, body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := time.Unix(1765830000, 0).UTC(); !c.ExpiresAt.Equal(want) {
+		t.Fatalf("expires_at = %s, want %s", c.ExpiresAt, want)
+	}
+}
+
+func TestUppercaseProvidersIsAbsentNotUnknown(t *testing.T) {
+	_, err := Read(writeTemp(t, `{"Providers": {"nous": {"access_token": "a"}}}`))
+	if !errors.Is(err, ErrAbsent) {
+		t.Fatalf("err = %v, want ErrAbsent: Hermes writes the lowercase key", err)
+	}
 }
 
 func TestErrorNamesTheFile(t *testing.T) {
@@ -129,5 +174,8 @@ func TestErrorNamesTheFile(t *testing.T) {
 	_, err := Read(p)
 	if err == nil || !strings.Contains(err.Error(), p) {
 		t.Fatalf("err = %v, want the path in the message", err)
+	}
+	if !strings.Contains(err.Error(), "do not log in") {
+		t.Fatalf("err = %v, want the safe next action", err)
 	}
 }

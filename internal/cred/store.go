@@ -31,6 +31,10 @@ type Credential struct {
 	Scope        string
 	ExpiresAt    time.Time
 	Epoch        int64
+	// EpochSet reports whether the file carried a credential_epoch at all.
+	// Absent is not the same as zero: a pre-keryx file has no epoch, and a
+	// journal cannot be older than the first epoch written.
+	EpochSet bool
 }
 
 // Read loads the credential from path (normally ~/.hermes/auth.json).
@@ -40,7 +44,7 @@ func Read(path string) (Credential, error) {
 		return Credential{}, fmt.Errorf("%w: %s does not exist", ErrAbsent, path)
 	}
 	if err != nil {
-		return Credential{}, fmt.Errorf("%w: read %s: %v", ErrUnknown, path, err)
+		return Credential{}, unknownf("read %s: %v", path, err)
 	}
 	c, err := Parse(data)
 	if err != nil {
@@ -58,29 +62,32 @@ func Read(path string) (Credential, error) {
 func Parse(data []byte) (Credential, error) {
 	var top map[string]json.RawMessage
 	if err := json.Unmarshal(data, &top); err != nil {
-		return Credential{}, fmt.Errorf("%w: not a JSON object: %v", ErrUnknown, err)
+		return Credential{}, unknownf("not a JSON object: %v", err)
 	}
 	if top == nil {
-		return Credential{}, fmt.Errorf("%w: document is null", ErrUnknown)
+		return Credential{}, unknownf("document is null")
 	}
 	rawProviders, ok := top["providers"]
 	if !ok {
-		return Credential{}, ErrAbsent
+		return Credential{}, fmt.Errorf("%w: no providers key", ErrAbsent)
 	}
 	var providers map[string]json.RawMessage
 	if err := json.Unmarshal(rawProviders, &providers); err != nil {
-		return Credential{}, fmt.Errorf("%w: providers is not an object: %v", ErrUnknown, err)
+		return Credential{}, unknownf("providers is not an object: %v", err)
 	}
 	if providers == nil {
-		return Credential{}, fmt.Errorf("%w: providers is null", ErrUnknown)
+		return Credential{}, unknownf("providers is null")
 	}
 	rawNous, ok := providers["nous"]
 	if !ok {
-		return Credential{}, ErrAbsent
+		return Credential{}, fmt.Errorf("%w: no providers.nous entry", ErrAbsent)
 	}
 	var nous map[string]json.RawMessage
 	if err := json.Unmarshal(rawNous, &nous); err != nil {
-		return Credential{}, fmt.Errorf("%w: providers.nous is not an object: %v", ErrUnknown, err)
+		return Credential{}, unknownf("providers.nous is not an object: %v", err)
+	}
+	if nous == nil {
+		return Credential{}, unknownf("providers.nous is null")
 	}
 
 	access, err := requiredString(nous, "access_token")
@@ -91,13 +98,13 @@ func Parse(data []byte) (Credential, error) {
 	if err != nil {
 		return Credential{}, err
 	}
-	expires, err := requiredString(nous, "expires_at")
+	rawExpiry, ok := nous["expires_at"]
+	if !ok {
+		return Credential{}, unknownf("providers.nous.expires_at is missing")
+	}
+	expiresAt, err := parseExpiry(rawExpiry)
 	if err != nil {
 		return Credential{}, err
-	}
-	expiresAt, err := time.Parse(time.RFC3339, expires)
-	if err != nil {
-		return Credential{}, fmt.Errorf("%w: expires_at %q is not RFC 3339: %v", ErrUnknown, expires, err)
 	}
 
 	c := Credential{
@@ -112,14 +119,39 @@ func Parse(data []byte) (Credential, error) {
 		return Credential{}, err
 	}
 	if raw, ok := nous["credential_epoch"]; ok {
-		if err := json.Unmarshal(raw, &c.Epoch); err != nil {
-			return Credential{}, fmt.Errorf("%w: credential_epoch is not an integer: %v", ErrUnknown, err)
+		var epoch *int64 // a pointer rejects an explicit null, which unmarshals to 0
+		if err := json.Unmarshal(raw, &epoch); err != nil || epoch == nil {
+			return Credential{}, unknownf("providers.nous.credential_epoch is not an integer")
 		}
-		if c.Epoch < 0 {
-			return Credential{}, fmt.Errorf("%w: credential_epoch %d is negative", ErrUnknown, c.Epoch)
+		if *epoch < 0 {
+			return Credential{}, unknownf("providers.nous.credential_epoch %d is negative", *epoch)
 		}
+		c.Epoch = *epoch
+		c.EpochSet = true
 	}
 	return c, nil
+}
+
+// parseExpiry accepts both encodings Hermes has used or may use: an RFC 3339
+// string and unix seconds. Refusing the numeric form would turn a valid
+// credential into unknown, which the contract treats the same as corrupt.
+func parseExpiry(raw json.RawMessage) (time.Time, error) {
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		if s == "" {
+			return time.Time{}, unknownf("providers.nous.expires_at is empty")
+		}
+		t, err := time.Parse(time.RFC3339, s)
+		if err != nil {
+			return time.Time{}, unknownf("providers.nous.expires_at %q is not RFC 3339: %v", s, err)
+		}
+		return t, nil
+	}
+	var secs int64
+	if err := json.Unmarshal(raw, &secs); err == nil {
+		return time.Unix(secs, 0).UTC(), nil
+	}
+	return time.Time{}, unknownf("providers.nous.expires_at is neither RFC 3339 nor unix seconds")
 }
 
 func requiredString(m map[string]json.RawMessage, key string) (string, error) {
@@ -128,7 +160,7 @@ func requiredString(m map[string]json.RawMessage, key string) (string, error) {
 		return "", err
 	}
 	if !present || s == "" {
-		return "", fmt.Errorf("%w: providers.nous.%s is missing or empty", ErrUnknown, key)
+		return "", unknownf("providers.nous.%s is missing or empty", key)
 	}
 	return s, nil
 }
@@ -140,7 +172,15 @@ func optionalString(m map[string]json.RawMessage, key string) (string, bool, err
 	}
 	var s string
 	if err := json.Unmarshal(raw, &s); err != nil {
-		return "", true, fmt.Errorf("%w: providers.nous.%s is not a string: %v", ErrUnknown, key, err)
+		return "", true, unknownf("providers.nous.%s is not a string: %v", key, err)
 	}
 	return s, true, nil
+}
+
+// unknownf wraps ErrUnknown with the safe next action. The safe action is the
+// opposite of the obvious one, so it belongs in the error, not only in the
+// runbook: inspect the authority; do not log in, do not overwrite it.
+func unknownf(format string, args ...any) error {
+	return fmt.Errorf("%w: %s — inspect the authority and do not log in or overwrite it",
+		ErrUnknown, fmt.Sprintf(format, args...))
 }
