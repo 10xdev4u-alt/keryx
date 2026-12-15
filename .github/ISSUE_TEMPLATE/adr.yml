@@ -1,0 +1,33 @@
+name: ADR
+description: A decision that changes the design, its evidence, and its kill criterion.
+title: "adr: "
+labels: ["kind/adr"]
+body:
+  - type: textarea
+    id: decision
+    attributes:
+      label: Decision
+      description: One paragraph, in the present tense, as it will read in the ADR.
+    validations:
+      required: true
+  - type: textarea
+    id: options
+    attributes:
+      label: Options considered
+      description: At least two, including the one that lost.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidence
+      description: Measurements, file:line citations, or commands run. Not intuition.
+    validations:
+      required: true
+  - type: textarea
+    id: kill
+    attributes:
+      label: Kill criterion
+      description: What observation would prove this decision wrong?
+    validations:
+      required: true

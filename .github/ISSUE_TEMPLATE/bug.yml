@@ -1,0 +1,47 @@
+name: Bug
+description: Something behaved differently from the runbook.
+title: "bug: "
+labels: ["kind/bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Paste the output of `keryx status --json` first. Do **not** paste the token, a request body,
+        or a prompt. If the runbook says "do not re-login", say so in the forbidden-action field.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: One paragraph. What did you run, and what did it print?
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What the runbook said would happen
+      description: Quote the state and the action from docs/runbook.md.
+    validations:
+      required: true
+  - type: textarea
+    id: state
+    attributes:
+      label: State
+      description: Output of `keryx status --json`, plus version and the journal phase.
+      render: json
+    validations:
+      required: true
+  - type: input
+    id: forbidden
+    attributes:
+      label: Forbidden action, if any
+      description: e.g. "do not run login before 21:04Z" — the next person must not undo the diagnosis.
+  - type: dropdown
+    id: severity
+    attributes:
+      label: Severity
+      options:
+        - credential at risk (stop, read the runbook)
+        - proxy down, credential safe
+        - cosmetic or documentation
+    validations:
+      required: true

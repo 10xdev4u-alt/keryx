@@ -1,0 +1,49 @@
+name: Task
+description: A unit of work with an acceptance test and a file boundary.
+title: "task: "
+labels: ["kind/task"]
+body:
+  - type: input
+    id: milestone
+    attributes:
+      label: Milestone
+      description: An issue without a milestone is a thought, not work.
+    validations:
+      required: true
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal
+      description: The behaviour after this lands, in one sentence.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance test
+      description: The test that fails before and passes after, named. "It works" is not acceptance.
+    validations:
+      required: true
+  - type: input
+    id: files
+    attributes:
+      label: Files this may touch
+      description: A boundary, so two agents do not collide.
+    validations:
+      required: true
+  - type: dropdown
+    id: risk
+    attributes:
+      label: Risk
+      options:
+        - none (docs, CI)
+        - compat (changes a stored format or a route)
+        - security (auth, headers, secrets)
+        - credential (spends or owns the token)
+    validations:
+      required: true
+  - type: textarea
+    id: not-tried
+    attributes:
+      label: What will not be tried here
+      description: Name it now; it goes in the commit body too.

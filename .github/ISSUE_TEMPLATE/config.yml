@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: The runbook comes first
+    url: https://github.com/10xdev4u-alt/keryx/blob/main/docs/runbook.md
+    about: If the credential may be at risk, read this before opening an issue.
+  - name: The plan and the report
+    url: https://github.com/10xdev4u-alt/keryx/tree/main/docs/plan
+    about: Decisions and their evidence, before proposing a change.
