@@ -1,0 +1,17 @@
+# Binaries
+/keryx
+/dist/
+*.exe
+
+# Local state
+/.state/
+*.test
+*.out
+
+# Editors
+.idea/
+.vscode/
+*.swp
+
+# OS
+.DS_Store

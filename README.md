@@ -1,0 +1,54 @@
+# keryx
+
+One binary that owns a Nous Portal credential and serves it to OpenCode as an
+OpenAI-compatible endpoint on loopback.
+
+**Status: plan accepted, M0 in progress.** No credential-handling code is written yet. That is
+deliberate: the stub portal and the crash drills land before anything that can spend a rotating
+token.
+
+## Why this exists
+
+Nous Portal refresh tokens are single-use and rotate. A wrong redemption returns
+`refresh_token_reused` and revokes the chain. Hermes can redeem from four places — the proxy, the
+watchdog, `auth status`, `auth add` — so the credential is not owned, only shared. keryx is one
+process, one lock, one journal, and a `status` that cannot redeem by accident.
+
+The proxy is the easy part. Ownership is the product.
+
+## What it is not
+
+- Not a Hermes fork, and not a general provider gateway. Nous Portal only.
+- Not a public service. Loopback only; non-loopback binds are a startup error.
+- Not a UI project. One status screen, one sign-in page, one text mode.
+
+## Quick start (after M5)
+
+```sh
+keryx login          # device flow; prints a URL + code, or serves a page
+keryx serve          # 127.0.0.1:8686 — point OpenCode's baseURL here
+keryx status         # what is my state; never redeems
+keryx watch          # one screen, 1 Hz
+```
+
+## Documents
+
+| File | What it answers |
+|---|---|
+| [docs/plan/REPORT.md](docs/plan/REPORT.md) | read this first: decisions, audit, phases |
+| [docs/plan/PLAN.md](docs/plan/PLAN.md) | the credential state machine and HTTP contract |
+| [docs/plan/UI.md](docs/plan/UI.md) | the three surfaces and their rules |
+| [docs/plan/GIT-PLAN.md](docs/plan/GIT-PLAN.md) | branches, commits, labels, milestones, PR flow |
+| [docs/runbook.md](docs/runbook.md) | the 2am page: six states, exact commands |
+| [docs/subsystems/credential.md](docs/subsystems/credential.md) | the truth model, linkable by line |
+| [AGENTS.md](AGENTS.md) | entry point for coding agents |
+| [LESSONS.md](LESSONS.md) | what escaped, and the rule that catches it |
+
+## Safety
+
+The stored `access_token` is the inference bearer. Refresh tokens rotate. `keryx status`, `/health`,
+`watch` and the web card never refresh. The single-writer rule is enforced by a test, not a comment.
+
+## License
+
+MIT. Private repository until the plan is accepted.
