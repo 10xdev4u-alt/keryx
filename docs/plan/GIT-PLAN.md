@@ -110,6 +110,14 @@ to Done when the PR merges. Nothing on the board that is not an issue.
    corrupt the journal) and confirms the new test goes red.
 4. Reviewer comments the record: head SHA, commands run, what printed. Then squash-merge with
    `gh pr merge --squash --match-head-commit <reviewed sha>`.
+
+   The comment is not optional and not edited into the PR body: the body is rewritten on every
+   force-push, so a body-only record loses the rounds that found the surviving bug. The reviewer
+   writes its report to a file (`.review/<round>.md` in its own checkout), that file is copied to
+   `docs/audit/reviews/pr-<n>.md` and committed, and `scripts/pr-review-log.sh <pr> <file>` upserts it
+   as **one** comment per PR — found again by its `<!-- keryx:review-log -->` marker, edited in place,
+   so six rounds read as one log instead of six comments. A round that says "do not merge" is kept
+   after the fix lands; the log is the evidence for the fix, not a status page.
 5. Branch deleted; issue closed by the merge; `LESSONS.md` gets an entry if anything escaped.
 
 PR template sections: **What / Why / Risk / Verification record / Test that fails without / Rollback
