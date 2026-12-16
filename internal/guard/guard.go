@@ -12,6 +12,7 @@ import (
 	"go/token"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -133,7 +134,7 @@ func drillImports(rel, body string) []Violation {
 		var out []Violation
 		for i, line := range strings.Split(body, "\n") {
 			t := strings.TrimSpace(line)
-			if strings.HasPrefix(t, "//") || !strings.Contains(t, drillImport) {
+			if strings.HasPrefix(t, "//") || !strings.Contains(t, drillPath) {
 				continue
 			}
 			out = append(out, Violation{RuleDrillTestOnly, rel, i + 1, line})
@@ -142,7 +143,11 @@ func drillImports(rel, body string) []Violation {
 	}
 	var out []Violation
 	for _, spec := range f.Imports {
-		if spec.Path.Value != drillImport {
+		path, err := strconv.Unquote(spec.Path.Value)
+		if err != nil {
+			path = spec.Path.Value
+		}
+		if path != drillPath {
 			continue
 		}
 		out = append(out, Violation{RuleDrillTestOnly, rel, fset.Position(spec.Pos()).Line, spec.Path.Value})
@@ -185,9 +190,13 @@ func isIdentChar(b byte) bool {
 	return b == '_' || '0' <= b && b <= '9' || 'a' <= b && b <= 'z' || 'A' <= b && b <= 'Z'
 }
 
-// drillImport is the stub portal. A production binary that linked it would ship
-// a second token endpoint, which is the one thing this repository must not do.
-const drillImport = `"github.com/10xdev4u-alt/keryx/internal/drill"`
+// drillPath is the stub portal. A production binary that linked it would ship a
+// second token endpoint, which is the one thing this repository must not do.
+//
+// The rule compares the decoded import path, not the spelling: Go accepts a raw
+// string literal as an import path, so `import ` + "`" + drillPath + "`" + ` resolves the
+// same package while an exact-match-on-drillImport rule sees a different string.
+const drillPath = "github.com/10xdev4u-alt/keryx/internal/drill"
 
 // drillAllowed reports whether a file may import the stub: its own tree (the
 // stub's tests and stubd) and any `_test.go`.

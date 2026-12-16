@@ -234,3 +234,24 @@ func TestASymlinkIsAViolation(t *testing.T) {
 		t.Fatalf("file = %q, want the link itself", got[0].File)
 	}
 }
+
+func TestARawStringImportIsTheSamePackage(t *testing.T) {
+	// Go allows a raw string literal as an import path, so an exact match on the
+	// double-quoted spelling links the stub and stays green.
+	const raw = "\t`github.com/10xdev4u-alt/keryx/internal/drill`"
+
+	for _, body := range []string{
+		"package proxy\n\nimport (\n" + raw + "\n)\n",
+		"package proxy\n\nimport " + raw + "\n",
+	} {
+		root := t.TempDir()
+		write(t, root, "internal/proxy/server.go", body)
+		got, err := Scan(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 1 || got[0].Rule != RuleDrillTestOnly {
+			t.Fatalf("violations = %v, want one drill-in-production: a raw-string import resolves the same package", got)
+		}
+	}
+}
