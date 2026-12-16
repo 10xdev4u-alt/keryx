@@ -276,3 +276,64 @@ func TestTheDrillBlockIsATestSeam(t *testing.T) {
 		t.Fatalf("violations = %v err = %v, want none", got, err)
 	}
 }
+
+func TestTheDrillRootIsAssignedOnlyByItsSetter(t *testing.T) {
+	// drillRoot arms the seam. A production assignment anywhere but the setter
+	// makes KERYX_DRILL_PAUSE fire for paths no drill checked, and an earlier
+	// rule could not see the difference between that and the setter line.
+	cases := []struct {
+		name string
+		file string
+		body string
+		want int
+	}{
+		{
+			name: "init in the declaring file",
+			file: "internal/cred/drill.go",
+			body: "package cred\n\nvar drillRoot string\n\nfunc init() { drillRoot = \"/\" }\n",
+			want: 1,
+		},
+		{
+			name: "another file in the package",
+			file: "internal/cred/refresh.go",
+			body: "package cred\n\nfunc init() {\n\tdrillRoot = \"/\"\n}\n",
+			want: 1,
+		},
+		{
+			name: "a function literal hiding the name",
+			file: "internal/cred/refresh.go",
+			body: "package cred\n\nvar f = func() { drillRoot = \"/\" }\n",
+			want: 1,
+		},
+		{
+			name: "the setter has to assign",
+			file: "internal/cred/drill.go",
+			body: "package cred\n\nvar drillRoot string\n\nfunc EnableDrillSeam(root string) {\n\tdrillRoot = root\n}\n",
+			want: 0,
+		},
+		{
+			name: "a test may assign",
+			file: "internal/cred/drill_test.go",
+			body: "package cred\n\nfunc TestX(t *testing.T) { drillRoot = t.TempDir() }\n",
+			want: 0,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			write(t, root, tc.file, tc.body)
+			got, err := Scan(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != tc.want {
+				t.Fatalf("violations = %v, want %d", got, tc.want)
+			}
+			for _, v := range got {
+				if v.Rule != RuleSeamTestOnly {
+					t.Fatalf("rule = %q, want %q", v.Rule, RuleSeamTestOnly)
+				}
+			}
+		})
+	}
+}

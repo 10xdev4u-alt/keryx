@@ -37,11 +37,14 @@ make build
 go build -o dist/stubd ./internal/drill/stubd
 ```
 
-Create the sandbox. `HOME` is what makes `~/.hermes` temporary, and both variables must be inside it;
-`KERYX_STATE_DIR` names the state directory explicitly so the assertions have one path to read.
+Create the sandbox. One `mktemp -d` under the system temp directory holds both halves, with `home/`
+and `state/` as siblings: the drill root is the parent of `KERYX_STATE_DIR`, and `HOME` must be inside
+it. `KERYX_STATE_DIR` names the state directory explicitly so the assertions have one path to read.
+Write `${TMPDIR:-/tmp}`, not `/tmp`: the root must be inside the system temp directory, and on macOS
+`TMPDIR` is `/var/folders/…`, so a literal `/tmp` makes every command below exit 4.
 
 ```sh
-DRILL="$(mktemp -d /tmp/keryx-drill.XXXXXX)"
+DRILL="$(mktemp -d "${TMPDIR:-/tmp}/keryx-drill.XXXXXX")"
 export DRILL_HOME="$DRILL/home"
 export KERYX_STATE_DIR="$DRILL/state"
 mkdir -p "$DRILL_HOME/.hermes" "$KERYX_STATE_DIR"
@@ -147,16 +150,18 @@ until grep -q 'drill pause' "$DRILL/run.log" 2>/dev/null; do sleep 0.05; done
 
 The command arms the seam after its path checks (`cred.EnableDrillSeam`); the environment variable
 alone is inert, so a daemon that never calls it ignores `KERYX_DRILL_PAUSE` under any `TMPDIR`. The
-hook is a test-only seam and the guard allows it. `internal/guard/guard.go` fails the build when
-anything outside a `_test.go` file *assigns* one of the names in `seamNames` (`RuleSeamTestOnly`), and
-that list carries `drillBlock`, the function the pause calls. A table test replaces `drillBlock` to
-read the disk at the instant and carry on; `TestPausePointsStopWhereTheRunbookSays` pins what is on
-disk at each of the four points, so a pause that moves one line fails a test instead of making a row
-below quietly meaningless.
+hook is a test-only seam and the guard allows it. `internal/guard/guard.go` fails the build when a
+production file *assigns* one of the names in `seamNames` (`RuleSeamTestOnly`), and that list carries
+`drillBlock`, the function the pause calls, and `drillRoot`, the root the command arms. The setter
+`EnableDrillSeam` has to assign `drillRoot`, so the rule asks the syntax tree which function the
+assignment is in and allows exactly that one: `drillRoot = "/"` anywhere else fails, including inside
+an anonymous function. A table test replaces `drillBlock` to read the disk at the instant and carry
+on; `TestPausePointsStopWhereTheRunbookSays` pins what is on disk at each of the four points, so a
+pause that moves one line fails a test instead of making a row below quietly meaningless.
 
-The seam is inert for any path outside the temp dir, whatever the variable says, so one stray
-`export KERYX_DRILL_PAUSE` cannot park a real `keryx serve` mid-write: the live authority is not under
-`/tmp`. There is no `package cred_test` here, and there cannot be one in `internal/cred`: the stub
+The seam is inert for any path outside the root the command armed, whatever the variable says, so one
+stray `export KERYX_DRILL_PAUSE` cannot park a real `keryx serve` mid-write: no serving path calls
+`EnableDrillSeam`, so the root stays empty and the live authority is outside it. There is no `package cred_test` here, and there cannot be one in `internal/cred`: the stub
 imports `internal/cred` for `Fingerprint`, and Go refuses a test binary that would need both. So
 `TestPausePointsStopWhereTheRunbookSays` drives the seam with its own `httptest` portal, and
 `scripts/drill-e2e.sh` drives the real stub through the CLI.
