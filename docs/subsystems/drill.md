@@ -52,6 +52,10 @@ was spent.
 spent token and the stub revokes the chain. That is the defect the mode exists to show, tracked as
 #36; do not write a #10 case that assumes the journal already covers non-200 answers.
 
+A generated pair skips any name this chain already spent. A drill seeds from the authority under test,
+and a seed named like the next pair (`drill-refresh-2` while the stub is at generation 1) would
+otherwise come back as its own replacement, so the next refresh would be a reuse.
+
 A second POST with a spent token answers `refresh_token_reused` and revokes the chain: every later
 token fails too. That is the stub's model of the real penalty, and it is what makes the drill's
 "exactly one POST" assertion meaningful rather than tidy.

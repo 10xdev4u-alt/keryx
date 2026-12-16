@@ -386,7 +386,16 @@ func (p *Portal) serveToken(w http.ResponseWriter, r *http.Request) {
 	mode := p.mode
 	if mode == Rotate || mode == HangAfterRotate || mode == Answer500After {
 		p.spent[token] = true
-		p.seq++
+		// A drill seeds from the authority under test, and that seed can already
+		// be named like the next generated pair (seed "drill-refresh-2" while seq
+		// is 1). Handing back a token this chain already spent would make the next
+		// refresh a reuse, so skip every generated name that is spent.
+		for {
+			p.seq++
+			if !p.spent[fmt.Sprintf("drill-refresh-%d", p.seq)] {
+				break
+			}
+		}
 		p.access = fmt.Sprintf("drill-access-%d", p.seq)
 		p.refresh = fmt.Sprintf("drill-refresh-%d", p.seq)
 	}

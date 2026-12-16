@@ -153,7 +153,9 @@ func TestHangAfterRotateConsumesTheToken(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
-	if _, err := p.Refresh(ctx, first); err == nil {
+	resp, err := p.Refresh(ctx, first)
+	if err == nil {
+		resp.Body.Close()
 		t.Fatal("expected the request to time out")
 	}
 
@@ -516,5 +518,26 @@ func TestConcurrentReleaseDoesNotPanic(t *testing.T) {
 			}()
 		}
 		wg.Wait()
+	}
+}
+
+func TestASeedCannotBeTheNextRotation(t *testing.T) {
+	// A drill seeds from the authority under test. If that token is named like
+	// the next generated pair, a stub that does not skip spent names hands back a
+	// token this chain already spent, and the drill's second refresh is a reuse.
+	s := New()
+	defer s.Close()
+	s.Seed("drill-access-seed", "drill-refresh-2")
+
+	status, b := post(t, s, "drill-refresh-2")
+	if status != http.StatusOK {
+		t.Fatalf("post: status = %d body = %s", status, b)
+	}
+	_, issued := s.Tokens()
+	if issued == "drill-refresh-2" {
+		t.Fatal("the 200 returned the token it had just spent; the next refresh would be a reuse")
+	}
+	if status, b := post(t, s, issued); status != http.StatusOK {
+		t.Fatalf("second refresh with the issued token: status = %d body = %s, want 200: the issued token must be live", status, b)
 	}
 }

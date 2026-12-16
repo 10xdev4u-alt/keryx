@@ -25,6 +25,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/10xdev4u-alt/keryx/internal/drill"
 )
@@ -76,7 +77,12 @@ func run(addr string, allowRemote bool, mode, seedFrom, access, refresh string) 
 	if err != nil {
 		return err
 	}
-	srv := &http.Server{Handler: portal}
+	// The drill is loopback and short-lived, but a ReadHeaderTimeout costs nothing
+	// and bounds a connection a killed client never finished sending.
+	srv := &http.Server{
+		Handler:           portal,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
 
 	// One line on stdout so a script can capture the port without guessing,
 	// carrying fingerprints so the line is safe to paste into a PR.
