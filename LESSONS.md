@@ -47,3 +47,7 @@ delete it if it has one.
   (no epoch) also destroyed the restore protection for the new chain, so a later backup was refreshed
   — enforced by keying the witness to the refresh-token fingerprint and by
   `TestFirstGenerationBakKeepsTheWitness`.
+- **A review that is not written down did not happen** — because the PR body was rewritten on every
+  force-push, so "five rounds, all closed" was the only trace of the rounds that found the surviving
+  bug — enforced by `docs/audit/reviews/pr-<n>.md` plus `scripts/pr-review-log.sh`, which refuses a
+  file without its marker (a comment it cannot find again is a comment it posts twice).
