@@ -542,6 +542,32 @@ func TestThrowawayPaths(t *testing.T) {
 		}
 	})
 
+	t.Run("state dir is a link out of the root", func(t *testing.T) {
+		sandbox, elsewhere := t.TempDir(), t.TempDir()
+		link := filepath.Join(sandbox, "state")
+		if err := os.Symlink(elsewhere, link); err != nil {
+			t.Skipf("cannot create a symlink here: %v", err)
+		}
+		if _, err := drillRoot(link); err == nil {
+			t.Fatalf("drillRoot(%q) = nil, want a refusal: it resolves to %q", link, elsewhere)
+		}
+	})
+
+	t.Run("state dir is a link inside the root", func(t *testing.T) {
+		sandbox := t.TempDir()
+		real := filepath.Join(sandbox, "real-state")
+		if err := os.MkdirAll(real, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(sandbox, "state")
+		if err := os.Symlink(real, link); err != nil {
+			t.Skipf("cannot create a symlink here: %v", err)
+		}
+		if _, err := drillRoot(link); err != nil {
+			t.Fatalf("drillRoot(%q) = %v, want the sandbox", link, err)
+		}
+	})
+
 	t.Run("TMPDIR=/ does not widen the root", func(t *testing.T) {
 		state := filepath.Join(t.TempDir(), "state")
 		t.Setenv("TMPDIR", "/")

@@ -241,6 +241,15 @@ func drillRoot(stateDir string) (string, error) {
 	if cred.Within(homeReal, root) {
 		return "", fmt.Errorf("KERYX_STATE_DIR %q is under HOME %s; a drill writes only into a directory it made", stateDir, homeReal)
 	}
+	// The state directory itself can be a link out of the root even when its
+	// parent is inside: the journal would land wherever it points.
+	realState, err := cred.Resolve(stateDir)
+	if err != nil {
+		return "", fmt.Errorf("KERYX_STATE_DIR %q cannot be resolved: %v", stateDir, err)
+	}
+	if !cred.Within(root, realState) {
+		return "", fmt.Errorf("KERYX_STATE_DIR %q resolves to %s, outside the drill root %s; the journal must land inside it", stateDir, realState, root)
+	}
 	return root, nil
 }
 
