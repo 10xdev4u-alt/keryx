@@ -107,6 +107,11 @@ type Portal struct {
 	// every gate handed out since the last Release. Re-arming swaps in a new
 	// gate; without the list, Release would close only the new one and leave a
 	// request parked on the old gate forever while reporting success.
+	//
+	// gates grows by one per re-arm without a release. A drill toggles a handful
+	// of times, and a gate is two words, so this is left unbounded rather than
+	// pruned: pruning means deciding a gate nobody parks on is dead, which is the
+	// distinction that caused the orphan in the first place.
 	release chan struct{}
 	gates   []chan struct{}
 }

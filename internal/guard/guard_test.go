@@ -207,3 +207,30 @@ func TestATrailingCommentDoesNotHideAnImport(t *testing.T) {
 		}
 	}
 }
+
+func TestASymlinkIsAViolation(t *testing.T) {
+	// Go resolves an explicit import through a directory symlink, so a
+	// committed symlink links code the walk never read. The rule reports one
+	// instead of following it: following needs loop detection, and the tree has
+	// no legitimate symlink to preserve.
+	outside := t.TempDir()
+	write(t, outside, "pkg/pkg.go", "package pkg\n")
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "internal"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "internal", "linked")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+
+	got, err := Scan(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Rule != RuleSymlink {
+		t.Fatalf("violations = %v, want one symlink", got)
+	}
+	if !strings.HasSuffix(got[0].File, filepath.Join("internal", "linked")) {
+		t.Fatalf("file = %q, want the link itself", got[0].File)
+	}
+}

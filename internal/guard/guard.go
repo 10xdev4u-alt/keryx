@@ -34,6 +34,7 @@ const (
 	RuleHermesExec     = "nothing may execute Hermes"
 	RuleSeamTestOnly   = "test seams may only be assigned in a _test.go"
 	RuleDrillTestOnly  = "the stub portal may only be imported by a _test.go"
+	RuleSymlink        = "the scan does not follow symlinks, and Go does"
 )
 
 // seamNames are variables in internal/cred that exist so a test can inject a
@@ -67,14 +68,23 @@ func Scan(root string) ([]Violation, error) {
 			}
 			return nil
 		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		// filepath.WalkDir does not descend into a symlinked directory, while the
+		// Go toolchain resolves an explicit import through one: a committed
+		// directory symlink links a package the rules never read. Report instead of
+		// following, because following needs loop detection and the tree has no
+		// legitimate symlinks to preserve.
+		if d.Type()&os.ModeSymlink != 0 {
+			out = append(out, Violation{RuleSymlink, rel, 0, "symlink: resolve it into the tree or the rules cannot see through it"})
+			return nil
+		}
 		if !strings.HasSuffix(path, ".go") {
 			return nil
 		}
 		b, err := os.ReadFile(path)
-		if err != nil {
-			return err
-		}
-		rel, err := filepath.Rel(root, path)
 		if err != nil {
 			return err
 		}

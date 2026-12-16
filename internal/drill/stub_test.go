@@ -500,9 +500,12 @@ func TestReArmingDoesNotOrphanAParkedHandler(t *testing.T) {
 // TestConcurrentReleaseDoesNotPanic: Release used to read the gate under the
 // lock and close it after unlocking, so two callers could both take the default
 // branch and the second close panicked inside a handler or a drill goroutine.
+//
+// 20000 rounds, not 2000: at 2000 the old code was caught in about five runs of
+// six, which is a flaky regression test rather than a proof.
 func TestConcurrentReleaseDoesNotPanic(t *testing.T) {
 	p := NewPortal()
-	for round := 0; round < 2000; round++ {
+	for round := 0; round < 20000; round++ {
 		p.SetMode(HangAfterRotate)
 		var wg sync.WaitGroup
 		for i := 0; i < 8; i++ {

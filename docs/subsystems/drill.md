@@ -57,7 +57,9 @@ token fails too. That is the stub's model of the real penalty, and it is what ma
 "exactly one POST" assertion meaningful rather than tidy.
 
 `hang` never answers, not even when released: a released handler aborts the connection. An empty
-`200 OK` would be a portal answer that a drill records as success.
+`200 OK` would be a portal answer that a drill records as success. A request in `hang` after a
+release, with no re-arm, therefore aborts at once rather than parking; re-arm (`SetMode` or
+`/drill/mode?mode=hang`) before a second cycle.
 
 ## What it reports
 
