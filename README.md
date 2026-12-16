@@ -40,6 +40,7 @@ keryx watch          # one screen, 1 Hz
 | [docs/plan/UI.md](docs/plan/UI.md) | the three surfaces and their rules |
 | [docs/plan/GIT-PLAN.md](docs/plan/GIT-PLAN.md) | branches, commits, labels, milestones, PR flow |
 | [docs/runbook.md](docs/runbook.md) | the 2am page: six states, exact commands |
+| [docs/runbook/drill.md](docs/runbook/drill.md) | the crash drill: four kills, one control, and what each must leave behind |
 | [docs/subsystems/credential.md](docs/subsystems/credential.md) | the truth model, linkable by line |
 | [AGENTS.md](AGENTS.md) | entry point for coding agents |
 | [LESSONS.md](LESSONS.md) | what escaped, and the rule that catches it |
