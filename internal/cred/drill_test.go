@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -14,7 +15,7 @@ import (
 
 func journalPhase(t *testing.T, dir string) string {
 	t.Helper()
-	j, ok, err := ReadJournal(filepath.Join(dir, "refresh-inflight.json"))
+	j, ok, err := ReadJournal(JournalPath(dir))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -142,16 +143,18 @@ func stripEpoch(path string) error {
 	return os.WriteFile(path, out, 0o600)
 }
 
+// restoreDrillBlock puts back a block that fails instead of hanging. If a later
+// test names a point and forgets to replace it, the package should say so in a
+// second rather than sit still until the ten-minute test timeout.
 func restoreDrillBlock() func() {
 	return func() {
-		for {
-			time.Sleep(time.Hour)
-		}
+		panic("drillBlock was left replaced: a pause fired in a test that did not replace it")
 	}
 }
 
 func TestPauseIsInertUnlessTheEnvironmentNamesIt(t *testing.T) {
 	t.Setenv(DrillPauseEnv, PauseMidAuthorityWrite)
+	path := filepath.Join(t.TempDir(), "auth.json")
 
 	for _, point := range []string{
 		PauseBeforeSentJournal,
@@ -162,7 +165,7 @@ func TestPauseIsInertUnlessTheEnvironmentNamesIt(t *testing.T) {
 	} {
 		fired := false
 		drillBlock = func() { fired = true }
-		drillPause(point)
+		drillPause(point, path)
 		drillBlock = restoreDrillBlock()
 		if fired {
 			t.Fatalf("drillPause(%q) fired while the environment names %q", point, PauseMidAuthorityWrite)
@@ -171,9 +174,62 @@ func TestPauseIsInertUnlessTheEnvironmentNamesIt(t *testing.T) {
 
 	fired := false
 	drillBlock = func() { fired = true }
-	drillPause(PauseMidAuthorityWrite)
+	drillPause(PauseMidAuthorityWrite, path)
 	drillBlock = restoreDrillBlock()
 	if !fired {
 		t.Fatalf("drillPause(%q) did not fire with %s set to it", PauseMidAuthorityWrite, DrillPauseEnv)
+	}
+}
+
+// TestPauseIsInertOutsideTheTempDir is what keeps one stray `export` from parking
+// a real daemon mid-write: the variable names the point, and the path is the
+// reason the pause still will not fire.
+func TestPauseIsInertOutsideTheTempDir(t *testing.T) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Skipf("no home directory: %v", err)
+	}
+	if ok, _ := UnderTemp(home); ok {
+		t.Skipf("the real home %q is under the temp dir", home)
+	}
+	t.Setenv(DrillPauseEnv, PauseMidAuthorityWrite)
+
+	fired := false
+	drillBlock = func() { fired = true }
+	drillPause(PauseMidAuthorityWrite, filepath.Join(home, ".hermes", "auth.json"))
+	drillBlock = restoreDrillBlock()
+	if fired {
+		t.Fatal("a pause fired for the real authority: the seam must be inert outside the temp dir")
+	}
+}
+
+// TestAnsweredPauseOnlyFiresForA200: the runbook says the instant exists only
+// behind a 200, because a non-200 journal is unlinked immediately. A refusal has
+// nothing durable and nothing to replay, so the pause must not fire.
+func TestAnsweredPauseOnlyFiresForA200(t *testing.T) {
+	for _, status := range []int{http.StatusInternalServerError, http.StatusForbidden, http.StatusTooManyRequests} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			t.Setenv(DrillPauseEnv, PauseAfterAnsweredJournal)
+			dir := t.TempDir()
+			auth := writeAuth(t, dir, "old-access", "old-refresh", testNow().Add(time.Hour), 0)
+			portal := newPortal(t, func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(status)
+			})
+			r := testRefresher(auth, filepath.Join(dir, "state"), portal.srv.URL)
+
+			fired := 0
+			drillBlock = func() { fired++ }
+			defer func() { drillBlock = restoreDrillBlock() }()
+
+			if _, _, err := r.Refresh(context.Background(), WhyForce, ""); err == nil {
+				t.Fatalf("a %d refresh succeeded", status)
+			}
+			if fired != 0 {
+				t.Fatalf("the answered pause fired for a %d, where there is no answer to replay", status)
+			}
+			if got := journalPhase(t, filepath.Join(dir, "state")); got != "none" {
+				t.Fatalf("journal after a %d = %q, want none", status, got)
+			}
+		})
 	}
 }

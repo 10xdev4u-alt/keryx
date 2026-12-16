@@ -343,7 +343,7 @@ func (r *Refresher) resolveJournalLocked(disk Credential, atBoot bool) (Credenti
 // redeem performs the one POST, with the sent journal durable before the request
 // leaves and the answer durable before it is interpreted.
 func (r *Refresher) redeem(ctx context.Context, c Credential) (Credential, error) {
-	drillPause(PauseBeforeSentJournal)
+	drillPause(PauseBeforeSentJournal, r.journalPath())
 	if err := WriteJournal(r.journalPath(), Journal{
 		Phase:              PhaseSent,
 		Epoch:              c.Epoch,
@@ -355,7 +355,7 @@ func (r *Refresher) redeem(ctx context.Context, c Credential) (Credential, error
 		// call sees the journal and refuses to POST, which is the safe side.
 		return Credential{}, fmt.Errorf("%w: journal sent: %v", ErrRetryable, err)
 	}
-	drillPause(PauseAfterSentJournal)
+	drillPause(PauseAfterSentJournal, r.journalPath())
 
 	status, header, body, err := r.post(ctx, c.RefreshToken)
 	if err != nil {
@@ -386,7 +386,7 @@ func (r *Refresher) redeem(ctx context.Context, c Credential) (Credential, error
 		// The answer is durable and the authority is not: this is the instant a
 		// boot replays from. A paused non-200 would find nothing, because the
 		// journal is unlinked immediately below.
-		drillPause(PauseAfterAnsweredJournal)
+		drillPause(PauseAfterAnsweredJournal, r.journalPath())
 	}
 
 	if status != http.StatusOK {
@@ -470,8 +470,15 @@ func definitelyNotSent(err error) bool {
 	return strings.Contains(err.Error(), "build request")
 }
 
+// JournalPath is where the refresh journal lives for one state directory. The
+// drill commands read the same path the daemon writes: a literal repeated in a
+// second file is a rename away from silently reading nothing.
+func JournalPath(stateDir string) string {
+	return filepath.Join(stateDir, "refresh-inflight.json")
+}
+
 func (r *Refresher) journalPath() string {
-	return filepath.Join(r.StateDir, "refresh-inflight.json")
+	return JournalPath(r.StateDir)
 }
 
 func (r *Refresher) highWaterPath() string {

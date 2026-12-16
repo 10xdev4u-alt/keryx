@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -34,11 +35,17 @@ func drillHome(t *testing.T, access, refresh string) (home, state string) {
 
 func authPath(home string) string { return filepath.Join(home, ".hermes", "auth.json") }
 
-func runDrillArgs(t *testing.T, args ...string) (int, string) {
+func runDrillOut(t *testing.T, args ...string) (code int, stdout, stderr string) {
 	t.Helper()
 	var out, errOut bytes.Buffer
-	code := runDrill(args, &out, &errOut)
-	return code, out.String()
+	code = runDrill(args, &out, &errOut)
+	return code, out.String(), errOut.String()
+}
+
+func runDrillArgs(t *testing.T, args ...string) (int, string) {
+	t.Helper()
+	code, out, _ := runDrillOut(t, args...)
+	return code, out
 }
 
 func decode(t *testing.T, out string) map[string]any {
@@ -93,14 +100,7 @@ func TestDrillBootCannotPostOnASentJournal(t *testing.T) {
 	defer s.Close()
 	s.Seed("seed-access", "seed-refresh")
 
-	if err := cred.WriteJournal(filepath.Join(state, "refresh-inflight.json"), cred.Journal{
-		Phase:              cred.PhaseSent,
-		Epoch:              0,
-		SentAt:             time.Now(),
-		RefreshFingerprint: cred.Fingerprint("seed-refresh"),
-	}); err != nil {
-		t.Fatal(err)
-	}
+	writeSent(t, state, "seed-refresh")
 
 	code, out := runDrillArgs(t, "boot", "--json")
 	if code != 2 {
@@ -113,8 +113,53 @@ func TestDrillBootCannotPostOnASentJournal(t *testing.T) {
 	if snap["journal"] != "sent" {
 		t.Fatalf("journal = %v, want sent", snap["journal"])
 	}
-	if _, err := os.Stat(filepath.Join(state, "refresh-inflight.json")); err != nil {
+	if _, err := os.Stat(cred.JournalPath(state)); err != nil {
 		t.Fatalf("the sent journal was removed: %v", err)
+	}
+}
+
+// TestDrillRefreshOnASentJournalIsAHumanDecision: a crashed run and a live peer
+// leave the same file, and a drill sees no peer. Restarting into it would be a
+// second POST, so the drill answers 2, not 5.
+func TestDrillRefreshOnASentJournalIsAHumanDecision(t *testing.T) {
+	home, state := drillHome(t, "seed-access", "seed-refresh")
+	s := drill.New()
+	defer s.Close()
+	s.Seed("seed-access", "seed-refresh")
+
+	writeSent(t, state, "seed-refresh")
+
+	code, out, errOut := runDrillOut(t, "refresh", "--drill", "--portal-url", s.URL(), "--json")
+	if code != 2 {
+		t.Fatalf("exit = %d, want 2 (a human decides, never a restart): %q %q", code, out, errOut)
+	}
+	if posts := s.Posts(); posts != 0 {
+		t.Fatalf("POSTs = %d, want 0", posts)
+	}
+	if _, err := os.Stat(cred.JournalPath(state)); err != nil {
+		t.Fatalf("the sent journal was removed: %v", err)
+	}
+	c, err := cred.Read(authPath(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.RefreshToken != "seed-refresh" {
+		t.Fatalf("the authority moved: refresh=%q", c.RefreshToken)
+	}
+}
+
+func writeSent(t *testing.T, state, refresh string) {
+	t.Helper()
+	if err := os.MkdirAll(state, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := cred.WriteJournal(cred.JournalPath(state), cred.Journal{
+		Phase:              cred.PhaseSent,
+		Epoch:              0,
+		SentAt:             time.Now(),
+		RefreshFingerprint: cred.Fingerprint(refresh),
+	}); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -124,7 +169,7 @@ func TestDrillBootCannotPostOnASentJournal(t *testing.T) {
 func TestDrillBootReplaysAnAnsweredJournal(t *testing.T) {
 	home, state := drillHome(t, "old-access", "old-refresh")
 
-	if err := cred.WriteJournal(filepath.Join(state, "refresh-inflight.json"), cred.Journal{
+	if err := cred.WriteJournal(cred.JournalPath(state), cred.Journal{
 		Phase:              cred.PhaseAnswered,
 		Epoch:              0,
 		SentAt:             time.Now().Add(-time.Second),
@@ -136,9 +181,9 @@ func TestDrillBootReplaysAnAnsweredJournal(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	code, out := runDrillArgs(t, "boot", "--json")
+	code, out, errOut := runDrillOut(t, "boot", "--json")
 	if code != 0 {
-		t.Fatalf("exit = %d, want 0: %q", code, out)
+		t.Fatalf("exit = %d, want 0: %q %q", code, out, errOut)
 	}
 	snap := decode(t, out)
 	if snap["epoch"] != float64(1) {
@@ -154,7 +199,7 @@ func TestDrillBootReplaysAnAnsweredJournal(t *testing.T) {
 	if c.RefreshToken != "new-refresh" || c.AccessToken != "new-access" {
 		t.Fatalf("the journaled answer was not applied: access=%q refresh=%q", c.AccessToken, c.RefreshToken)
 	}
-	if _, err := os.Stat(filepath.Join(state, "refresh-inflight.json")); !os.IsNotExist(err) {
+	if _, err := os.Stat(cred.JournalPath(state)); !os.IsNotExist(err) {
 		t.Fatalf("the journal survived the replay: %v", err)
 	}
 }
@@ -184,28 +229,80 @@ func TestDrillRefusals(t *testing.T) {
 	}
 }
 
-func TestDrillRefreshRefusesAStateDirOutsideTemp(t *testing.T) {
+// realHome is the home this process started with, before a test points HOME at a
+// sandbox. It is the path a drill must refuse, and it is never written to.
+func realHome(t *testing.T) string {
+	t.Helper()
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Skipf("no home directory: %v", err)
+	}
+	if ok, _ := cred.UnderTemp(home); ok {
+		t.Skipf("the real home %q is under the temp dir, so it cannot stand in for it", home)
+	}
+	return home
+}
+
+// TestDrillRefusesAStateDirOutsideTheSandbox: the refusal must happen before the
+// directory is created, and it must be the refusal rather than a failed create.
+// A path under the real home is both creatable and outside the sandbox; the
+// earlier version of this test used /var/lib, which fails for the wrong reason.
+func TestDrillRefusesAStateDirOutsideTheSandbox(t *testing.T) {
+	outside := filepath.Join(realHome(t), ".cache", fmt.Sprintf("keryx-drill-test-%d", time.Now().UnixNano()))
 	drillHome(t, "a", "r")
-	// Not under $TMPDIR. The refusal happens before anything is created, so the
-	// path does not have to exist.
-	t.Setenv("KERYX_STATE_DIR", "/var/lib/keryx-drill-test")
-	code, _ := runDrillArgs(t, "refresh", "--drill", "--portal-url", "http://127.0.0.1:1")
+	t.Setenv("KERYX_STATE_DIR", outside)
+
+	code, _, errOut := runDrillOut(t, "refresh", "--drill", "--portal-url", "http://127.0.0.1:1")
 	if code != 4 {
 		t.Fatalf("exit = %d, want 4: a drill's refresh must write throwaway state", code)
+	}
+	if !strings.Contains(errOut, "KERYX_STATE_DIR") {
+		t.Fatalf("the refusal did not name the state dir: %q", errOut)
+	}
+	if _, err := os.Stat(outside); !os.IsNotExist(err) {
+		t.Fatalf("the refusal created %s: exit 4 must not write", outside)
+	}
+}
+
+// TestDrillRefusesTheRealAuthority is M1 from the review: the right state
+// directory and the real HOME keeps every other refusal green while the drill
+// replaces the live credential with the stub's tokens.
+func TestDrillRefusesTheRealAuthority(t *testing.T) {
+	home := realHome(t)
+	t.Setenv("HOME", home)
+	t.Setenv("KERYX_STATE_DIR", t.TempDir())
+
+	code, _, errOut := runDrillOut(t, "boot")
+	if code != 4 {
+		t.Fatalf("exit = %d, want 4: a drill may not write the real authority", code)
+	}
+	if !strings.Contains(errOut, "HOME") {
+		t.Fatalf("the refusal did not name HOME: %q", errOut)
 	}
 }
 
 func TestDrillNeedsAStateDir(t *testing.T) {
-	for _, sub := range []string{"refresh", "boot"} {
-		t.Run(sub, func(t *testing.T) {
-			drillHome(t, "a", "r")
-			t.Setenv("KERYX_STATE_DIR", "")
-			code, _ := runDrillArgs(t, sub, "--drill", "--portal-url", "http://127.0.0.1:1")
-			if code != 4 {
-				t.Fatalf("exit = %d, want 4: the journal needs a directory", code)
-			}
-		})
-	}
+	// boot takes no other flag, so an empty KERYX_STATE_DIR is the only thing
+	// that can refuse it.
+	t.Run("boot", func(t *testing.T) {
+		drillHome(t, "a", "r")
+		t.Setenv("KERYX_STATE_DIR", "")
+		code, _, errOut := runDrillOut(t, "boot")
+		if code != 4 {
+			t.Fatalf("exit = %d, want 4: the journal needs a directory", code)
+		}
+		if !strings.Contains(errOut, "KERYX_STATE_DIR") {
+			t.Fatalf("the refusal did not name the variable: %q", errOut)
+		}
+	})
+	t.Run("refresh", func(t *testing.T) {
+		drillHome(t, "a", "r")
+		t.Setenv("KERYX_STATE_DIR", "")
+		code, _ := runDrillArgs(t, "refresh", "--drill", "--portal-url", "http://127.0.0.1:1")
+		if code != 4 {
+			t.Fatalf("exit = %d, want 4: the journal needs a directory", code)
+		}
+	})
 }
 
 // TestDrillRefreshOnA500IsRestartable: a refusal that provably spent nothing is
@@ -235,34 +332,107 @@ func TestDrillRefreshOnA500IsRestartable(t *testing.T) {
 	if c.RefreshToken != "seed-refresh" || c.EpochSet {
 		t.Fatalf("a 500 changed the authority: refresh=%q epoch_set=%v", c.RefreshToken, c.EpochSet)
 	}
-	if _, err := os.Stat(filepath.Join(state, "refresh-inflight.json")); !os.IsNotExist(err) {
+	if _, err := os.Stat(cred.JournalPath(state)); !os.IsNotExist(err) {
 		t.Fatalf("the journal survived a refusal that does not rotate: %v", err)
 	}
 }
 
-func TestDrillStateDirResolution(t *testing.T) {
+// TestDrillRefusesAJournalForAnotherChain: one state directory and one authority
+// that disagree are a wrong pair of variables. The resolver would delete the
+// journal as stale; the drill stops instead, because the file is the only record
+// preventing a re-POST for the chain it belongs to.
+func TestDrillRefusesAJournalForAnotherChain(t *testing.T) {
+	_, state := drillHome(t, "chain-a-access", "chain-a-refresh")
+	writeSent(t, state, "chain-b-refresh")
+
+	code, _, errOut := runDrillOut(t, "boot")
+	if code != 4 {
+		t.Fatalf("exit = %d, want 4: a journal for another chain is a wrong pair of paths", code)
+	}
+	if !strings.Contains(errOut, "different drills") {
+		t.Fatalf("the refusal did not explain the mismatch: %q", errOut)
+	}
+	if _, err := os.Stat(cred.JournalPath(state)); err != nil {
+		t.Fatalf("the refusal removed the other chain's journal: %v", err)
+	}
+}
+
+// TestDrillReportsACorruptJournal: the file exists and blocks everything, so the
+// snapshot must not say "none".
+func TestDrillReportsACorruptJournal(t *testing.T) {
+	_, state := drillHome(t, "a", "r")
+	if err := os.MkdirAll(state, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cred.JournalPath(state), []byte("garbage"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	code, out, _ := runDrillOut(t, "boot", "--json")
+	if code != 2 {
+		t.Fatalf("exit = %d, want 2 (a human decides): %q", code, out)
+	}
+	if got := decode(t, out)["journal"]; got != "corrupt" {
+		t.Fatalf("journal = %v, want corrupt", got)
+	}
+}
+
+// TestDrillHumanOutputSaysAbsent: every runbook row distinguishes `absent` from
+// `1`, so the text output has to be able to say it.
+func TestDrillHumanOutputSaysAbsent(t *testing.T) {
+	drillHome(t, "a", "r")
+
+	code, out, errOut := runDrillOut(t, "boot")
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0: %q %q", code, out, errOut)
+	}
+	if !strings.Contains(out, "epoch: absent") {
+		t.Fatalf("text output cannot say absent: %q", out)
+	}
+}
+
+// TestThrowawayPaths: the containment rule follows symlinks, and it refuses a
+// temp dir that is the home directory, because TMPDIR=$HOME would otherwise turn
+// "throwaway" into "the real thing".
+func TestThrowawayPaths(t *testing.T) {
 	dir := t.TempDir()
+	root, err := cred.Resolve(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	link := filepath.Join(dir, "link-to-etc")
 	if err := os.Symlink("/etc", link); err != nil {
 		t.Skipf("cannot create a symlink here: %v", err)
 	}
-	// A link under the temp dir that points outside it passes every lexical
-	// check and writes where it points.
-	if err := safeStateDir(link); err == nil {
-		t.Fatalf("safeStateDir(%q) = nil, want a refusal: it resolves to %q", link, "/etc")
+	if err := checkThrowaway("state", link, root); err == nil {
+		t.Fatalf("checkThrowaway(%q) = nil, want a refusal: it resolves to /etc", link)
 	}
 
-	// The same shape, but the target is genuinely throwaway, is allowed.
 	real := filepath.Join(dir, "real-state")
-	good := filepath.Join(dir, "link-to-real")
 	if err := os.MkdirAll(real, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	good := filepath.Join(dir, "link-to-real")
 	if err := os.Symlink(real, good); err != nil {
 		t.Fatal(err)
 	}
-	if err := safeStateDir(good); err != nil {
-		t.Fatalf("safeStateDir(%q) = %v, want nil", good, err)
+	if err := checkThrowaway("state", good, root); err != nil {
+		t.Fatalf("checkThrowaway(%q) = %v, want nil", good, err)
 	}
+
+	// A path outside the root, creatable by this user.
+	outside := filepath.Join(root, "..", "keryx-outside")
+	if err := checkThrowaway("state", outside, root); err == nil {
+		t.Fatalf("checkThrowaway(%q) = nil, want a refusal", outside)
+	}
+
+	t.Run("temp dir inside home", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("TMPDIR", home)
+		if _, err := throwawayRoot(); err == nil {
+			t.Fatalf("throwawayRoot() with TMPDIR=$HOME = nil, want a refusal")
+		}
+	})
 }

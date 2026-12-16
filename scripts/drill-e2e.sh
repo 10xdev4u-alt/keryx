@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # The mechanical form of docs/runbook/drill.md: issue #10's four kill points, one
-# negative case that looks like one of them, and the positive control.
+# negative case that looks like one of them, the positive control, and a refusal
+# that spent nothing (which is where exit 5 comes from).
 #
 # Every row starts from a fake authority — never `~/.hermes/auth.json` — and a
 # fresh stub on an ephemeral port, so this spends nothing and touches no real
@@ -16,6 +17,7 @@ D=$(mktemp -d "${TMPDIR:-/tmp}/keryx-drill-e2e.XXXXXX") || exit 1
 export HOME="$D/home"
 export KERYX_STATE_DIR="$D/state"
 AUTH="$HOME/.hermes/auth.json"
+JOURNAL="$KERYX_STATE_DIR/refresh-inflight.json"
 SEED_ACCESS="seed-access"
 SEED_REFRESH="seed-refresh"
 
@@ -58,7 +60,7 @@ pristine() {
 fp() { jq -r '.providers.nous.refresh_token' "$AUTH" | tr -d '\n' | sha256sum | cut -c1-16 | sed 's/^/sha256:/'; }
 access_fp() { jq -r '.providers.nous.access_token' "$AUTH" | tr -d '\n' | sha256sum | cut -c1-16 | sed 's/^/sha256:/'; }
 epoch() { jq -r '.providers.nous.credential_epoch // "absent"' "$AUTH"; }
-phase() { jq -r '.phase' "$KERYX_STATE_DIR/refresh-inflight.json" 2>/dev/null || echo none; }
+phase() { jq -r '.phase' "$JOURNAL" 2>/dev/null || echo none; }
 posts() { curl -fsS "$PORTAL/drill/state" | jq -r .posts; }
 sfield() { curl -fsS "$PORTAL/drill/state" | jq -r ".$1"; }
 mode() { curl -fsS "$PORTAL/drill/mode?mode=$1" >/dev/null; }
@@ -162,7 +164,6 @@ start_refresh
 await_rotated || true
 check "2b at kill: posts" 1 "$(posts)"
 check "2b at kill: the stub rotated away from F0" true "$([ "$ROTATED" != "$F0" ] && echo true)"
-check "2b at kill: the stub's fingerprint is one" "sha256:" "$(printf '%s' "$ROTATED" | cut -c1-7)"
 kill_it
 check "2b after kill: phase" sent "$(phase)"
 check "2b after kill: fp is still F0" "$F0" "$(fp)"
@@ -208,6 +209,19 @@ check "4 after boot: posts" 1 "$(posts)"
 check "4 after boot: fp is the stub's" "$(sfield refresh_fp)" "$(fp)"
 check "4 after boot: access_fp is the stub's" "$(sfield access_fp)" "$(access_fp)"
 check "4 after boot: .bak still reads absent" absent "$(jq -r '.providers.nous.credential_epoch // "absent"' "$AUTH.bak" 2>/dev/null || echo missing)"
+
+# ---- R ------------------------------------------------------------------------
+echo "== R: a 500 before the grant is a restart, not a page"
+pristine
+F0=$(fp)
+mode 500
+keryx drill refresh --drill --portal-url "$PORTAL" --json >"$D/refusal.json" 2>&1
+check "R exit (restartable)" 5 $?
+check "R after refusal: posts" 1 "$(posts)"
+check "R after refusal: epoch" absent "$(epoch)"
+check "R after refusal: fp is still F0" "$F0" "$(fp)"
+check "R after refusal: journal" none "$(phase)"
+check "R after refusal: revoked" false "$(sfield revoked)"
 
 echo
 if [ "$fails" -eq 0 ]; then

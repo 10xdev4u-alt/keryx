@@ -76,21 +76,33 @@ hook for that:
 
 The hook prints one stderr line and blocks until it is killed. It cannot skip a write, reorder one, or
 return early, and it is inert unless the environment names the point, so a process with the hook is a
-process without it at a chosen instant. `drillBlock` is the function it waits in, and that name is in
+process without it at a chosen instant. It is also inert for a path outside the system temp directory,
+whatever the variable says: an inherited `KERYX_DRILL_PAUSE` cannot park a live `keryx serve` in
+`writeFileAtomic` on the real authority. `drillBlock` is the function it waits in, and that name is in
 the guard's `seamNames`: only a `_test.go` may replace it.
 
-Two commands exist for [the runbook](../runbook/drill.md) and refuse to be useful anywhere else:
+Two commands exist for [the runbook](../runbook/drill.md) and refuse to be useful anywhere else. Both
+write, so both exit 4 unless `HOME` and `KERYX_STATE_DIR` resolve under the temp dir and that temp dir
+is not the home directory: `TMPDIR=$HOME` would otherwise turn "throwaway" into "the real thing". The
+authority check is the one that keeps the easy mistake — the right state directory and the real
+`HOME` — from replacing the live credential while every other check stays green.
 
-- `keryx drill refresh --drill --portal-url <loopback> [--json]` forces one refresh. Without `--drill`,
-  a loopback portal, or `KERYX_STATE_DIR` under the temp dir it exits 4: those are the checks between a
-  drill and the real token endpoint.
+- `keryx drill refresh --drill --portal-url <loopback> [--json]` forces one refresh. Without `--drill`
+  or a loopback portal it exits 4, and those are the checks between a drill and the real token
+  endpoint.
 - `keryx drill boot [--json]` runs `Replay()`. It takes no portal because `Replay` never POSTs, which is
   why `validateStore` exists apart from `validate`: boot needs a journal to read and nothing to post
-  to.
+  to. It is still held to the path rule, because replay writes the authority.
+
+Both refuse a journal whose `refresh_fingerprint` is not the authority's: one state directory and one
+authority that disagree are a wrong pair of variables, and the resolver would otherwise delete the
+journal as stale.
 
 Both print fingerprints and an epoch, never a token, because the output goes into a run log. Exit codes
-follow [PLAN.md §7](../plan/PLAN.md): 0 done, 2 a human decides (`ErrUnknownOutcome`, `ErrAbsent`,
-terminal), 5 a lock or a journal another process holds.
+follow [PLAN.md §7](../plan/PLAN.md): 0 done, 2 a human decides (`ErrUnknownOutcome`, `ErrAbsent`, a
+terminal refusal), 5 another owner holds the lock or the portal refused without spending anything
+(`ErrRetryable`). A journal from a crashed run is 2, not 5: the drill cannot see a peer, and a live
+refresh and a dead one leave the same file.
 
 ## Invariants, one test each
 

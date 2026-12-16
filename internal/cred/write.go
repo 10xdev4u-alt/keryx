@@ -145,7 +145,7 @@ func writeFileAtomic(path string, data []byte) error {
 		// kill here leaves the authority at its old epoch and the next boot with
 		// a journal it can replay. Only auth.json: a pause on a smaller write
 		// would be an instant the drill says nothing about.
-		drillPause(PauseMidAuthorityWrite)
+		drillPause(PauseMidAuthorityWrite, path)
 	}
 	if err := os.Rename(tmp, path); err != nil {
 		return err
