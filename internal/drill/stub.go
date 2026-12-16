@@ -2,7 +2,7 @@
 // run against. It is the only other package allowed to mention the token
 // endpoint, and nothing in production imports it.
 //
-// It lies the way the real portal lies, in four specific ways:
+// It lies the way the real portal lies, in five specific ways:
 //
 //   - it rotates on every success, and the previous refresh token stops working;
 //   - a second attempt with a token it already spent answers refresh_token_reused
@@ -12,10 +12,14 @@
 //     an outcome that already happened;
 //   - it can answer 500, 428, 403 with the Vercel edge header, or a terminal 403
 //     without rotating, so "the portal refused" and "the portal was never asked"
-//     are distinguishable.
+//     are distinguishable;
+//   - it can rotate and *then* answer 500, which is the ambiguous case the
+//     journal exists for: the proxy in front of the portal failed after the
+//     grant was spent.
 //
-// It counts POSTs, and GET /drill/state reports the count and the chain. Every
-// claim of "exactly one refresh" in a drill is that counter, not an impression.
+// It counts POSTs, and GET /drill/state reports the count, the chain's
+// fingerprints and whether it is burnt. Every claim of "exactly one refresh" in
+// a drill is that counter, not an impression.
 package drill
 
 import (
@@ -27,6 +31,8 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+
+	"github.com/10xdev4u-alt/keryx/internal/cred"
 )
 
 // Mode is what the next POST answers. Rotate is the honest portal.
@@ -37,6 +43,10 @@ const (
 	Rotate Mode = iota
 	// Answer500 answers 500 and does not rotate.
 	Answer500
+	// Answer500After rotates, then answers 500. This is the 5xx that arrives
+	// after the grant was spent, which refresh.go names as the reason
+	// "retryable" is a bet rather than a fact.
+	Answer500After
 	// Answer428 answers 428 and does not rotate.
 	Answer428
 	// Edge403 answers 403 with x-vercel-mitigated: the edge refused the
@@ -50,14 +60,16 @@ const (
 	HangAfterRotate
 )
 
-// Mode names, for a flag and for a drill log that a human reads.
+// modeNames is the flag and query vocabulary, and the only way to reach a Mode
+// from outside this package.
 var modeNames = map[string]Mode{
-	"rotate":  Rotate,
-	"500":     Answer500,
-	"428":     Answer428,
-	"edge403": Edge403,
-	"deny403": Deny403,
-	"hang":    HangAfterRotate,
+	"rotate":   Rotate,
+	"500":      Answer500,
+	"500after": Answer500After,
+	"428":      Answer428,
+	"edge403":  Edge403,
+	"deny403":  Deny403,
+	"hang":     HangAfterRotate,
 }
 
 // ParseMode maps a flag value to a Mode.
@@ -67,13 +79,14 @@ func ParseMode(s string) (Mode, bool) {
 }
 
 // State is what GET /drill/state reports: everything a drill asserts on,
-// readable from a shell without parsing a log.
+// readable from a shell. It carries fingerprints, never tokens: a drill runs
+// beside a live credential and its output ends up in issue comments.
 type State struct {
-	Posts   int    `json:"posts"`
-	Mode    string `json:"mode"`
-	Access  string `json:"access"`
-	Refresh string `json:"refresh"`
-	Revoked bool   `json:"revoked"`
+	Posts              int    `json:"posts"`
+	Mode               string `json:"mode"`
+	AccessFingerprint  string `json:"access_fp"`
+	RefreshFingerprint string `json:"refresh_fp"`
+	Revoked            bool   `json:"revoked"`
 }
 
 // Portal is the stub's state and behaviour. It implements http.Handler.
@@ -90,8 +103,7 @@ type Portal struct {
 	posts   int
 	seq     int
 
-	releaseOnce sync.Once
-	release     chan struct{}
+	release chan struct{}
 }
 
 // NewPortal returns a portal seeded with a first-generation credential, without
@@ -117,12 +129,29 @@ func (p *Portal) Seed(access, refresh string) {
 	p.revoked = false
 }
 
-// SetMode chooses what the next POST answers. Set it before the request; the
-// handler reads it under the lock.
+// SetMode chooses what the next POST answers. An out-of-range Mode panics here
+// rather than answering 200 without rotating later: a Mode added without a case
+// must fail loudly at the seam, not quietly in the middle of a drill.
+//
+// Switching to HangAfterRotate re-arms the gate, so one stubd process can run
+// more than one crash cycle.
 func (p *Portal) SetMode(m Mode) {
+	if m < Rotate || m > HangAfterRotate {
+		panic(fmt.Sprintf("drill: unknown mode %d", m))
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.mode = m
+	if m == HangAfterRotate {
+		p.release = make(chan struct{})
+	}
+}
+
+// Mode reports the current answer mode.
+func (p *Portal) Mode() Mode {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.mode
 }
 
 // Posts is how many POSTs reached the token endpoint, including rejected ones.
@@ -132,7 +161,8 @@ func (p *Portal) Posts() int {
 	return p.posts
 }
 
-// Tokens returns the currently valid pair.
+// Tokens returns the currently valid pair. It is for in-process tests that drive
+// the stub directly; the HTTP surface reports fingerprints instead.
 func (p *Portal) Tokens() (access, refresh string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -152,11 +182,11 @@ func (p *Portal) State() State {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return State{
-		Posts:   p.posts,
-		Mode:    modeName(p.mode),
-		Access:  p.access,
-		Refresh: p.refresh,
-		Revoked: p.revoked,
+		Posts:              p.posts,
+		Mode:               modeName(p.mode),
+		AccessFingerprint:  cred.Fingerprint(p.access),
+		RefreshFingerprint: cred.Fingerprint(p.refresh),
+		Revoked:            p.revoked,
 	}
 }
 
@@ -169,14 +199,25 @@ func modeName(m Mode) string {
 	return "unknown"
 }
 
-// Release unblocks a handler parked in HangAfterRotate. Safe to call more than
+// Release unblocks handlers parked in HangAfterRotate. Safe to call more than
 // once and before anything hangs.
+//
+// A released handler aborts its connection rather than answering: a client that
+// gave up must not later read "200 OK" for a POST the portal consumed and never
+// answered.
 func (p *Portal) Release() {
-	p.releaseOnce.Do(func() { close(p.release) })
+	p.mu.Lock()
+	rel := p.release
+	p.mu.Unlock()
+	select {
+	case <-rel:
+	default:
+		close(rel)
+	}
 }
 
-// ServeHTTP routes the three paths the stub answers: the token endpoint, the
-// state snapshot, and a 404 for everything else.
+// ServeHTTP routes the paths the stub answers: the token endpoint, the state
+// snapshot, the mode switch, the release gate, and a 404 for everything else.
 func (p *Portal) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
 	case "/api/oauth/token":
@@ -189,7 +230,7 @@ func (p *Portal) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if name := r.URL.Query().Get("mode"); name != "" {
 			m, ok := ParseMode(name)
 			if !ok {
-				answerError(w, http.StatusBadRequest, "unknown_mode", "mode is one of rotate, 500, 428, edge403, deny403, hang")
+				answerError(w, http.StatusBadRequest, "unknown_mode", "mode is one of "+modeList())
 				return
 			}
 			p.SetMode(m)
@@ -202,6 +243,25 @@ func (p *Portal) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(p.State())
 	default:
 		http.NotFound(w, r)
+	}
+}
+
+func modeList() string {
+	names := make([]string, 0, len(modeNames))
+	for name := range modeNames {
+		names = append(names, name)
+	}
+	sortStrings(names)
+	return strings.Join(names, ", ")
+}
+
+// sortStrings keeps the 400 body stable: a test that compares it must not depend
+// on map order.
+func sortStrings(s []string) {
+	for i := 1; i < len(s); i++ {
+		for j := i; j > 0 && s[j] < s[j-1]; j-- {
+			s[j], s[j-1] = s[j-1], s[j]
+		}
 	}
 }
 
@@ -299,17 +359,21 @@ func (p *Portal) serveToken(w http.ResponseWriter, r *http.Request) {
 	}
 
 	mode := p.mode
-	if mode == Rotate || mode == HangAfterRotate {
+	if mode == Rotate || mode == HangAfterRotate || mode == Answer500After {
 		p.spent[token] = true
 		p.seq++
 		p.access = fmt.Sprintf("drill-access-%d", p.seq)
 		p.refresh = fmt.Sprintf("drill-refresh-%d", p.seq)
 	}
 	access, refresh := p.access, p.refresh
+	release := p.release
 	p.mu.Unlock()
 
 	switch mode {
-	case Answer500:
+	case Answer500, Answer500After:
+		// The last one rotated first: that is the 5xx a proxy returns after the
+		// grant was spent, and the drill needs it to prove the journal blocks a
+		// second POST.
 		w.Header().Set("Content-Type", "text/html")
 		w.WriteHeader(http.StatusInternalServerError)
 		fmt.Fprint(w, "<html><body>Internal Server Error</body></html>")
@@ -321,12 +385,14 @@ func (p *Portal) serveToken(w http.ResponseWriter, r *http.Request) {
 	case Deny403:
 		answerError(w, http.StatusForbidden, "invalid_grant", "the grant was revoked")
 	case HangAfterRotate:
-		// The token is already spent. Answer nothing: the client must treat this
-		// as unknown, and must not post again.
+		// The token is already spent. Answer nothing while parked, and abort the
+		// connection once released: an empty 200 is a lie a drill would record.
 		select {
-		case <-p.release:
+		case <-release:
 		case <-r.Context().Done():
+			return
 		}
+		panic(http.ErrAbortHandler)
 	default:
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]any{

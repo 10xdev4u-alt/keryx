@@ -2,12 +2,15 @@ package drill
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/url"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/10xdev4u-alt/keryx/internal/cred"
 )
 
 // body reads and closes a response, so a failing assertion never leaks a
@@ -238,4 +241,220 @@ func TestContractIsCheckedBeforeTheToken(t *testing.T) {
 	if status != http.StatusBadRequest || !strings.Contains(b, "grant_type") {
 		t.Fatalf("wrong grant: status = %d body = %s, want 400 about grant_type", status, b)
 	}
+}
+
+// TestStateIsTheAssertionSurface: the drills read this JSON, so its keys are a
+// contract. Renaming one must fail here rather than silently make every drill
+// assert on nothing.
+func TestStateIsTheAssertionSurface(t *testing.T) {
+	s := New()
+	defer s.Close()
+	_, refresh := s.Tokens()
+	if status, b := post(t, s, refresh); status != http.StatusOK {
+		t.Fatalf("post: status = %d body = %s", status, b)
+	}
+
+	resp, err := http.Get(s.URL() + "/drill/state")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var raw map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"posts", "mode", "access_fp", "refresh_fp", "revoked"} {
+		if _, ok := raw[key]; !ok {
+			t.Fatalf("state is missing %q: %v", key, raw)
+		}
+	}
+	access, now := s.Tokens()
+	if raw["access_fp"] != cred.Fingerprint(access) || raw["refresh_fp"] != cred.Fingerprint(now) {
+		t.Fatalf("state = %v, want the fingerprints of the current pair", raw)
+	}
+	if raw["posts"] != float64(1) || raw["revoked"] != false {
+		t.Fatalf("state = %v, want one post and an unburnt chain", raw)
+	}
+}
+
+func TestModeSwitch(t *testing.T) {
+	s := New()
+	defer s.Close()
+
+	resp, err := http.Get(s.URL() + "/drill/mode?mode=hang")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if got := s.Mode(); got != HangAfterRotate {
+		t.Fatalf("mode = %v, want hang", got)
+	}
+
+	resp, err = http.Get(s.URL() + "/drill/mode?mode=nonsense")
+	status, b := body(t, resp, err)
+	if status != http.StatusBadRequest || !strings.Contains(b, "500after") {
+		t.Fatalf("unknown mode: status = %d body = %s, want 400 listing the modes", status, b)
+	}
+	if got := s.Mode(); got != HangAfterRotate {
+		t.Fatalf("an unknown name changed the mode to %v", got)
+	}
+}
+
+func TestReleaseAbortsRatherThanAnswers(t *testing.T) {
+	s := New()
+	defer s.Close()
+	_, first := s.Tokens()
+	s.SetMode(HangAfterRotate)
+
+	done := make(chan struct {
+		resp *http.Response
+		err  error
+	}, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		resp, err := s.Refresh(ctx, first)
+		done <- struct {
+			resp *http.Response
+			err  error
+		}{resp, err}
+	}()
+
+	deadline := time.After(2 * time.Second)
+	for {
+		if _, now := s.Tokens(); now != first {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("handler never consumed the token")
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	s.Release()
+
+	select {
+	case got := <-done:
+		if got.err == nil {
+			code := got.resp.StatusCode
+			got.resp.Body.Close()
+			t.Fatalf("released hang answered %d, want a broken connection: an empty 200 is a"+
+				" portal answer a drill would record", code)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("release did not unblock the handler")
+	}
+}
+
+func TestASecondHangParksAgain(t *testing.T) {
+	s := New()
+	defer s.Close()
+	_, first := s.Tokens()
+	s.SetMode(HangAfterRotate)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	if _, err := s.Refresh(ctx, first); err == nil {
+		t.Fatal("first hang answered")
+	}
+	cancel()
+	s.Release()
+
+	// A drill that runs two crash cycles in one stub process needs the gate
+	// re-armed, or the second cycle answers at once. "Not parked" is the finding,
+	// so this asserts on the parking, not just on the eventual error.
+	_, second := s.Tokens()
+	s.SetMode(HangAfterRotate)
+	done := make(chan error, 1)
+	go func() {
+		ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel2()
+		resp, err := s.Refresh(ctx2, second)
+		if err == nil {
+			resp.Body.Close()
+		}
+		done <- err
+	}()
+	pollUntil(t, func() bool {
+		_, now := s.Tokens()
+		return now != second
+	}, "the second request never consumed its token")
+	select {
+	case err := <-done:
+		t.Fatalf("the second hang returned at once (err = %v); the gate was not re-armed", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	s.Release()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("a released hang answered")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("release did not unblock the second handler")
+	}
+}
+
+// pollUntil fails the test rather than hanging one when a condition never holds.
+func pollUntil(t *testing.T, cond func() bool, msg string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal(msg)
+}
+
+func Test500AfterRotates(t *testing.T) {
+	s := New()
+	defer s.Close()
+	_, first := s.Tokens()
+	s.SetMode(Answer500After)
+
+	status, b := post(t, s, first)
+	if status != http.StatusInternalServerError {
+		t.Fatalf("status = %d body = %s, want 500", status, b)
+	}
+	if _, now := s.Tokens(); now == first {
+		t.Fatal("500after did not rotate; it is the post-consumption 5xx")
+	}
+	// And the token it spent is gone, which is what makes a retry fatal.
+	s.SetMode(Rotate)
+	status, b = post(t, s, first)
+	if status != http.StatusBadRequest || !strings.Contains(b, "refresh_token_reused") {
+		t.Fatalf("retry after 500after: status = %d body = %s, want a reuse rejection", status, b)
+	}
+}
+
+func TestWrongClientIsRejected(t *testing.T) {
+	s := New()
+	defer s.Close()
+	_, refresh := s.Tokens()
+
+	form := url.Values{"grant_type": {"refresh_token"}, "client_id": {"someone-else"}}
+	req, err := http.NewRequest(http.MethodPost, s.URL()+"/api/oauth/token", strings.NewReader(form.Encode()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("x-nous-refresh-token", refresh)
+	resp, err := http.DefaultClient.Do(req)
+	status, b := body(t, resp, err)
+	if status != http.StatusBadRequest || !strings.Contains(b, "client_id") {
+		t.Fatalf("wrong client: status = %d body = %s, want 400 about client_id", status, b)
+	}
+	if _, now := s.Tokens(); now != refresh {
+		t.Fatal("a rejected client rotated the token")
+	}
+}
+
+func TestUnknownModeFailsAtTheSeam(t *testing.T) {
+	defer func() {
+		if recover() == nil {
+			t.Fatal("SetMode accepted an out-of-range Mode, which would answer 200 without rotating")
+		}
+	}()
+	NewPortal().SetMode(Mode(42))
 }

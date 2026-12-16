@@ -164,3 +164,27 @@ func TestStubPortalIsNotLinkedIntoProduction(t *testing.T) {
 		}
 	})
 }
+
+func TestGuardDirectoryIsNotAWayPastTheStubRule(t *testing.T) {
+	// A non-test file in internal/guard used to be allowlisted, so a re-export
+	// there linked the stub into the binary with every rule green.
+	root := t.TempDir()
+	write(t, root, "internal/guard/export.go", "package guard\n\nimport (\n\t\"github.com/10xdev4u-alt/keryx/internal/drill\"\n)\n\nfunc Leak() *drill.Portal { return drill.NewPortal() }\n")
+	got, err := Scan(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Rule != RuleDrillTestOnly {
+		t.Fatalf("violations = %v, want one drill-in-production", got)
+	}
+}
+
+func TestAMentionIsNotAnImport(t *testing.T) {
+	root := t.TempDir()
+	// The line ends with the quoted path, so an import rule without the comment
+	// skip does call it a violation: this fixture pins the skip.
+	write(t, root, "internal/cred/store.go", "package cred\n\n// Do not import \"github.com/10xdev4u-alt/keryx/internal/drill\"\nfunc f() {}\n")
+	if got, err := Scan(root); err != nil || len(got) != 0 {
+		t.Fatalf("violations = %v err = %v, want none: a comment is not a link", got, err)
+	}
+}

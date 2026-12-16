@@ -100,7 +100,7 @@ func scanFile(rel, body string) []Violation {
 		if !strings.HasSuffix(rel, "_test.go") && !strings.HasPrefix(strings.TrimSpace(line), "//") && assignsSeam(line) {
 			out = append(out, Violation{RuleSeamTestOnly, rel, n, line})
 		}
-		if strings.Contains(line, drillImport) && !drillAllowed(rel) {
+		if mentionsDrillImport(line) && !drillAllowed(rel) {
 			out = append(out, Violation{RuleDrillTestOnly, rel, n, line})
 		}
 	}
@@ -147,11 +147,25 @@ func isIdentChar(b byte) bool {
 const drillImport = `"github.com/10xdev4u-alt/keryx/internal/drill"`
 
 // drillAllowed reports whether a file may import the stub: its own tree (the
-// stub's tests and stubd) and any _test.go.
+// stub's tests and stubd) and any `_test.go`.
+//
+// internal/guard is deliberately absent. Allowing it looked harmless and was
+// not: a one-line re-export there links the stub into the release binary while
+// every rule in this file stays green.
 func drillAllowed(rel string) bool {
 	return strings.HasPrefix(rel, filepath.Join("internal", "drill")+string(filepath.Separator)) ||
-		strings.HasPrefix(rel, filepath.Join("internal", "guard")+string(filepath.Separator)) ||
 		strings.HasSuffix(rel, "_test.go")
+}
+
+// mentionsDrillImport reports an import line that names the stub, as opposed to
+// a comment that mentions it or this file's own `const drillImport`. An import
+// spec ends with the closing quote; a comment and a back-quoted constant do not.
+func mentionsDrillImport(line string) bool {
+	t := strings.TrimSpace(line)
+	if strings.HasPrefix(t, "//") || !strings.Contains(t, drillImport) {
+		return false
+	}
+	return strings.HasSuffix(t, `"`) || strings.HasSuffix(t, `")`)
 }
 
 func endpointAllowed(rel string) bool {

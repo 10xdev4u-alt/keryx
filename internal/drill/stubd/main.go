@@ -4,13 +4,16 @@
 //
 // It is not part of the keryx binary and nothing imports it in production.
 //
-//	stubd -addr 127.0.0.1:8687 -mode rotate -seed-refresh drill-refresh-1
+//	stubd -addr 127.0.0.1:8687 -seed-from "$DRILL_HOME/.hermes/auth.json"
 //
 // Then, from the drill:
 //
-//	curl -s localhost:8687/drill/state           # posts, mode, tokens, revoked
+//	curl -s localhost:8687/drill/state             # posts, mode, fingerprints
 //	curl -s 'localhost:8687/drill/mode?mode=hang'
 //	curl -s localhost:8687/drill/release
+//
+// The startup line and /drill/state carry fingerprints, never tokens: a drill
+// runs beside a live credential and its output ends up in issues and PRs.
 package main
 
 import (
@@ -27,26 +30,46 @@ import (
 )
 
 func main() {
-	addr := flag.String("addr", "127.0.0.1:8687", "listen address")
-	mode := flag.String("mode", "rotate", "rotate, 500, 428, edge403, deny403, hang")
-	access := flag.String("seed-access", "", "seed access token (default: the stub's first generation)")
-	refresh := flag.String("seed-refresh", "", "seed refresh token; must match the authority keryx is using")
+	addr := flag.String("addr", "127.0.0.1:8687", "listen address; must be loopback unless -allow-remote")
+	allowRemote := flag.Bool("allow-remote", false, "listen on a non-loopback address (the stub has no auth)")
+	mode := flag.String("mode", "rotate", "rotate, 500, 500after, 428, edge403, deny403, hang")
+	seedFrom := flag.String("seed-from", "", "authority file whose providers.nous tokens seed the chain")
+	access := flag.String("seed-access", "", "seed access token (fake values only; see -seed-from)")
+	refresh := flag.String("seed-refresh", "", "seed refresh token (fake values only; see -seed-from)")
 	flag.Parse()
 
-	if err := run(*addr, *mode, *access, *refresh); err != nil {
+	if err := run(*addr, *allowRemote, *mode, *seedFrom, *access, *refresh); err != nil {
 		fmt.Fprintf(os.Stderr, "stubd: %v\n", err)
 		os.Exit(1)
 	}
 }
 
-func run(addr, mode, access, refresh string) error {
+func run(addr string, allowRemote bool, mode, seedFrom, access, refresh string) error {
 	m, ok := drill.ParseMode(mode)
 	if !ok {
 		return fmt.Errorf("unknown mode %q", mode)
 	}
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return err
+	}
+	if ip := net.ParseIP(host); !allowRemote && (ip == nil || !ip.IsLoopback()) {
+		return fmt.Errorf("addr %q is not loopback; pass -allow-remote if that is deliberate", addr)
+	}
+
 	portal := drill.NewPortal()
 	portal.SetMode(m)
-	if refresh != "" {
+
+	switch {
+	case seedFrom != "":
+		a, r, err := readAuthority(seedFrom)
+		if err != nil {
+			return fmt.Errorf("seed from %s: %w", seedFrom, err)
+		}
+		portal.Seed(a, r)
+	case refresh != "":
+		// A token on a command line is visible in ps. It is allowed for a fake
+		// value in a script's own heredoc, not for a live credential.
 		if access == "" {
 			access = "drill-access-seed"
 		}
@@ -59,25 +82,24 @@ func run(addr, mode, access, refresh string) error {
 	}
 	srv := &http.Server{Handler: portal}
 
-	// One line on stdout so a script can capture the URL without guessing:
-	// the port is 0 in a test, so bind first and ask the listener.
+	// One line on stdout so a script can capture the port without guessing,
+	// carrying fingerprints so the line is safe to paste into a PR.
 	_, port, err := net.SplitHostPort(ln.Addr().String())
 	if err != nil {
 		return err
 	}
-	seedAccess, seedRefresh := portal.Tokens()
-	line, err := json.Marshal(map[string]string{
-		"url":     "http://" + ln.Addr().String(),
-		"port":    port,
-		"access":  seedAccess,
-		"refresh": seedRefresh,
-		"mode":    mode,
+	state := portal.State()
+	line, err := json.Marshal(map[string]any{
+		"url":        "http://" + ln.Addr().String(),
+		"port":       port,
+		"mode":       state.Mode,
+		"access_fp":  state.AccessFingerprint,
+		"refresh_fp": state.RefreshFingerprint,
 	})
 	if err != nil {
 		return err
 	}
 	fmt.Println(string(line))
-	os.Stdout.Sync()
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
@@ -90,4 +112,29 @@ func run(addr, mode, access, refresh string) error {
 		return err
 	}
 	return nil
+}
+
+// readAuthority reads providers.nous from a keryx/Hermes authority file. It reads
+// the file rather than taking the token as an argument so the token does not
+// appear in the process table.
+func readAuthority(path string) (access, refresh string, err error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", "", err
+	}
+	var doc struct {
+		Providers struct {
+			Nous struct {
+				AccessToken  string `json:"access_token"`
+				RefreshToken string `json:"refresh_token"`
+			} `json:"nous"`
+		} `json:"providers"`
+	}
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return "", "", err
+	}
+	if doc.Providers.Nous.RefreshToken == "" {
+		return "", "", fmt.Errorf("providers.nous.refresh_token is empty")
+	}
+	return doc.Providers.Nous.AccessToken, doc.Providers.Nous.RefreshToken, nil
 }
