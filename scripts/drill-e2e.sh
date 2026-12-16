@@ -22,8 +22,9 @@ SEED_ACCESS="seed-access"
 SEED_REFRESH="seed-refresh"
 
 mkdir -p "$HOME/.hermes" "$KERYX_STATE_DIR"
-go build -o "$D/keryx" ./cmd/keryx || exit 1
-go build -o "$D/stubd" ./internal/drill/stubd || exit 1
+GO=${GO:-go}
+"$GO" build -o "$D/keryx" ./cmd/keryx || exit 1
+"$GO" build -o "$D/stubd" ./internal/drill/stubd || exit 1
 
 fails=0
 ok() { printf 'ok    %s\n' "$*"; }
@@ -46,7 +47,13 @@ start_stub() {
   for _ in $(seq 1 200); do [ -s "$D/stub.json" ] && break; sleep 0.02; done
   PORTAL=$(jq -r .url "$D/stub.json")
 }
-cleanup() { stop_stub; rm -rf "$D"; }
+cleanup() {
+  # A signal can arrive while a refresh is paused mid-write: stopping only the
+  # stub would leave keryx holding auth.lock and the pause line in the log.
+  [ -n "${child:-}" ] && kill -9 "$child" 2>/dev/null
+  stop_stub
+  rm -rf "$D"
+}
 trap cleanup EXIT
 
 pristine() {
@@ -60,7 +67,14 @@ pristine() {
 fp() { jq -r '.providers.nous.refresh_token' "$AUTH" | tr -d '\n' | sha256sum | cut -c1-16 | sed 's/^/sha256:/'; }
 access_fp() { jq -r '.providers.nous.access_token' "$AUTH" | tr -d '\n' | sha256sum | cut -c1-16 | sed 's/^/sha256:/'; }
 epoch() { jq -r '.providers.nous.credential_epoch // "absent"' "$AUTH"; }
-phase() { jq -r '.phase' "$JOURNAL" 2>/dev/null || echo none; }
+# A missing journal and an unreadable one are different answers; jq's failure on
+# a corrupt file used to read as "none", which is the one value a row must not
+# confuse with "the journal is there".
+phase() {
+  [ -e "$JOURNAL" ] || { echo none; return; }
+  local out
+  if out=$(jq -r '.phase' "$JOURNAL" 2>/dev/null); then echo "$out"; else echo corrupt; fi
+}
 posts() { curl -fsS "$PORTAL/drill/state" | jq -r .posts; }
 sfield() { curl -fsS "$PORTAL/drill/state" | jq -r ".$1"; }
 mode() { curl -fsS "$PORTAL/drill/mode?mode=$1" >/dev/null; }

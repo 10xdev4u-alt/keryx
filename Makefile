@@ -31,7 +31,7 @@ build:
 # of `check`: a drill that runs on every commit teaches nobody anything about a
 # kill, and the runbook is the version a human follows.
 drill:
-	@bash scripts/drill-e2e.sh
+	@GO='$(GO)' bash scripts/drill-e2e.sh
 
 # Proves the flake still builds the binary this repository ships.
 nix-check:
