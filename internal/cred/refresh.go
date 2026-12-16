@@ -1,0 +1,787 @@
+package cred
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Why names the reason a refresh was requested. It changes the decision, not
+// the POST: a 401 for a token that another process already replaced must not
+// redeem anything, a scheduled refresh of a credential that is not due must
+// not either, and a drill needs to rotate on purpose.
+type Why string
+
+const (
+	WhyTicker Why = "ticker"
+	Why401    Why = "401"
+	WhyForce  Why = "force"
+)
+
+// Outcome says what Refresh did, so a caller can log it without guessing.
+type Outcome string
+
+const (
+	// OutcomeNone means there was nothing to do: not due, no journal at boot,
+	// or the caller's business was already settled.
+	OutcomeNone Outcome = "none"
+	// OutcomeRefreshed means a POST happened and its answer was applied.
+	OutcomeRefreshed Outcome = "refreshed"
+	// OutcomeAdopted means a peer rotated the credential while this call waited
+	// for the lock. Nothing was POSTed and the disk credential is returned.
+	OutcomeAdopted Outcome = "adopted"
+	// OutcomeDiskToken means the caller's failed access token is not the one on
+	// disk: retry with the disk token and never POST.
+	OutcomeDiskToken Outcome = "disk_token"
+	// OutcomeAlreadyApplied means an answer the authority already carries was
+	// found in a journal. The POST is not repeated and nothing is rewritten.
+	OutcomeAlreadyApplied Outcome = "already_applied"
+)
+
+var (
+	// ErrUnknownOutcome means the refresh may or may not have been received by
+	// the portal. The credential may have rotated and only the response had it.
+	// Retrying is the one action that can revoke the chain: a human inspects,
+	// and the journal says what to look at.
+	ErrUnknownOutcome = errors.New("refresh outcome unknown: do not re-post")
+
+	// ErrTerminal means the portal rejected the grant. Only a new sign-in fixes
+	// it, and the credentials are kept for forensics.
+	ErrTerminal = errors.New("refresh rejected: sign-in required")
+
+	// ErrRetryable means this attempt produced no credential, and the record of
+	// it is gone. A 5xx from a proxy in front of the endpoint can arrive after
+	// the token was consumed, so "retryable" is the better bet than declaring a
+	// dead credential: the cost of being wrong is the reuse error, which is what
+	// the answer would have said anyway.
+	ErrRetryable = errors.New("refresh refused temporarily")
+
+	// ErrJournalPending means a journal exists for credentials that have not
+	// moved since: a POST may have been received and unanswered. A journal
+	// whose credential has changed is stale, and is discarded instead.
+	ErrJournalPending = errors.New("a refresh journal is present: the previous POST is unresolved")
+)
+
+// Defaults from the plan, with one measured correction: Hermes holds auth.lock
+// across its own refresh with a 15 s store timeout, so a 10 s wait here would
+// exit 5 during a normal Hermes refresh instead of adopting its result.
+const (
+	defaultLockWait = 30 * time.Second
+	defaultTimeout  = 75 * time.Second
+	dialTimeout     = 10 * time.Second
+	journalBodyCap  = 16 << 10
+	maxResponseSize = 1 << 20
+
+	// refreshMargin is the plan's 10 minute ticker window. The plan also asks
+	// for jitter, which exists to break a herd; a herd needs two redeemers of
+	// the same token, and this design has exactly one. The gate is flat.
+	refreshMargin = 10 * time.Minute
+	// tokenFloor is the 120 s floor from the plan: a 401 against a token that
+	// still has two minutes left is a disagreement about identity, not about
+	// expiry, so retrying with the disk token beats redeeming.
+	tokenFloor = 120 * time.Second
+)
+
+// Refresher redeems the refresh token at most once per rotation.
+//
+// One Refresher is per process and is the process's single flight: the mutex
+// means fifty concurrent 401s resolve into one POST and forty-nine adopters,
+// not fifty redemptions of a single-use token. Without the mutex they would
+// contend on the flock, and a waiter whose budget expired during the POST would
+// turn a healthy refresh into exit 5.
+type Refresher struct {
+	AuthPath  string
+	StateDir  string
+	PortalURL string
+	Client    *http.Client
+	Now       func() time.Time
+	LockWait  time.Duration
+	Timeout   time.Duration
+
+	mu sync.Mutex
+}
+
+// Refresh renews the credential if, and only if, nobody else already did.
+//
+// failedAccessToken is the token whose 401 triggered this call, or empty. The
+// order of the checks is the design:
+//
+//  1. a journal whose credential has not moved forbids the POST; a journal for
+//     a credential that has moved on (a re-login, a peer's rotation) is stale
+//     and is discarded, because otherwise one failed attempt latches the daemon
+//     out of refreshing forever;
+//  2. under the lock, re-read the authority — the file is the coordination point;
+//  3. a lower epoch than one already applied means a restore, and a restore
+//     re-arms a spent token: refuse;
+//  4. if the refresh token differs from the one seen before the lock, a peer
+//     rotated it: adopt;
+//  5. a ticker call for a credential that is not due returns without a POST;
+//  6. a 401 for a token that is not the one on disk retries with the disk token;
+//  7. otherwise, and only otherwise, POST once.
+//
+// Lock contention with another process is ErrLocked, which the command maps to
+// exit 5: a second owner is a stop, never a retry.
+func (r *Refresher) Refresh(ctx context.Context, why Why, failedAccessToken string) (Credential, Outcome, error) {
+	if err := r.validate(); err != nil {
+		return Credential{}, OutcomeNone, err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	before, err := Read(r.AuthPath)
+	if err != nil {
+		return Credential{}, OutcomeNone, err
+	}
+
+	var (
+		out     Credential
+		outcome Outcome
+	)
+	err = WithAuthLock(r.AuthPath, r.lockWait(), func() error {
+		disk, err := Read(r.AuthPath)
+		if err != nil {
+			return err
+		}
+		if err := r.refuseRestore(disk); err != nil {
+			return err
+		}
+
+		// A journal is resolved before anything else: applying its answer is
+		// the one path that completes a refresh without a second POST.
+		resolved, resolvedOutcome, handled, err := r.resolveJournalLocked(disk, false)
+		if resolved.AccessToken != "" {
+			out = resolved
+		}
+		if err != nil {
+			return err
+		}
+		if handled {
+			out, outcome = resolved, resolvedOutcome
+			return nil
+		}
+
+		if disk.RefreshToken != before.RefreshToken || disk.AccessToken != before.AccessToken {
+			out, outcome = disk, OutcomeAdopted
+			return nil
+		}
+		if why == Why401 && failedAccessToken != "" &&
+			disk.AccessToken != failedAccessToken && r.freshEnough(disk, tokenFloor) {
+			out, outcome = disk, OutcomeDiskToken
+			return nil
+		}
+		if why == WhyTicker && !r.due(disk) {
+			out, outcome = disk, OutcomeNone
+			return nil
+		}
+
+		next, err := r.redeem(ctx, disk)
+		if err != nil {
+			if next.AccessToken != "" {
+				out = next
+			}
+			return err
+		}
+		out, outcome = next, OutcomeRefreshed
+		return nil
+	})
+	if err != nil {
+		return out, "", err
+	}
+	return out, outcome, nil
+}
+
+// Replay resolves a journal left by a crash at boot. It never POSTs.
+//
+// It takes the lock because applying and unlinking is a read-modify-write of the
+// same state a live Hermes process also mutates: without it the write can land
+// after a peer's, or the unlink can remove the only record of an applied answer.
+func (r *Refresher) Replay() (Outcome, error) {
+	if err := r.validate(); err != nil {
+		return OutcomeNone, err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	var outcome = OutcomeNone
+	err := WithAuthLock(r.AuthPath, r.lockWait(), func() error {
+		disk, err := Read(r.AuthPath)
+		if err != nil {
+			return err
+		}
+		if err := r.refuseRestore(disk); err != nil {
+			return err
+		}
+		_, resolvedOutcome, handled, err := r.resolveJournalLocked(disk, true)
+		if err != nil {
+			return err
+		}
+		if handled {
+			outcome = resolvedOutcome
+		}
+		return nil
+	})
+	return outcome, err
+}
+
+// resolveJournalLocked consumes a journal that belongs to the credential on
+// disk. It returns handled=false when there is no journal, or when the journal
+// describes a credential that no longer exists — in which case it removes the
+// stale file and the caller continues as if there had been none.
+//
+// A journal for the current credential is authoritative:
+//
+//   - sent: the POST may have been received. Report unknown and keep the file,
+//     because deleting it is exactly the "re-post and revoke" mistake;
+//   - answered, non-200: classify and remove. The classification is what the
+//     caller needs, and keeping the file would make a rejection outlive the
+//     sign-in that fixed it;
+//   - answered, 200: apply at most once. If the authority already carries the
+//     answer's epoch, the write happened before a crash and only the unlink was
+//     lost.
+func (r *Refresher) resolveJournalLocked(disk Credential, atBoot bool) (Credential, Outcome, bool, error) {
+	path := r.journalPath()
+	j, ok, err := ReadJournal(path)
+	if err != nil || !ok {
+		return Credential{}, "", false, err
+	}
+
+	if j.Phase == PhaseSent {
+		if Fingerprint(disk.RefreshToken) != j.RefreshFingerprint {
+			// A re-login replaced the credential after the unanswered POST; the
+			// journal describes a session that no longer exists.
+			return Credential{}, "", false, RemoveJournal(path)
+		}
+		if disk.EpochSet && disk.Epoch < j.Epoch {
+			return Credential{}, "", false, fmt.Errorf(
+				"%w: the authority carries epoch %d but the POST was made at epoch %d; a backup or snapshot was restored",
+				ErrEpochRegressed, disk.Epoch, j.Epoch)
+		}
+		// The same refresh token at a later epoch: an answer that did not rotate
+		// was applied after the POST was sent, which proves the POST was never
+		// accepted. Discard rather than latch.
+		if disk.EpochSet && disk.Epoch > j.Epoch {
+			return Credential{}, "", false, RemoveJournal(path)
+		}
+		// Whether the POST is still in flight or was lost with a crashed
+		// process, the token on disk may already be spent. Keep the file: it is
+		// the only reason the next attempt does not re-post.
+		if atBoot {
+			return disk, "", false, fmt.Errorf(
+				"%w: a refresh was sent at %s and never answered; the token on disk may be spent",
+				ErrUnknownOutcome, j.SentAt.UTC().Format(time.RFC3339))
+		}
+		return disk, "", false, fmt.Errorf(
+			"%w: sent %s, still unanswered; a re-post could redeem the token twice",
+			ErrJournalPending, j.SentAt.UTC().Format(time.RFC3339))
+	}
+
+	// An answered journal never outranks a newer authority. A different refresh
+	// token means a re-login or a peer rotation, and this file describes a
+	// session that no longer exists.
+	if Fingerprint(disk.RefreshToken) != j.RefreshFingerprint {
+		return Credential{}, "", false, RemoveJournal(path)
+	}
+	if disk.EpochSet && disk.Epoch < j.Epoch {
+		return Credential{}, "", false, fmt.Errorf(
+			"%w: the authority carries epoch %d but the journal is for epoch %d; a backup or snapshot was restored",
+			ErrEpochRegressed, disk.Epoch, j.Epoch)
+	}
+	// The same credential, at the answer's epoch or beyond: the answer was
+	// already written, and only the unlink was lost.
+	if j.Epoch+1 <= disk.Epoch {
+		if err := RemoveJournal(path); err != nil {
+			return Credential{}, "", false, err
+		}
+		if j.Status == http.StatusOK {
+			return disk, OutcomeAlreadyApplied, true, nil
+		}
+		return Credential{}, OutcomeNone, true, nil
+	}
+
+	if j.Status != http.StatusOK {
+		if err := RemoveJournal(path); err != nil {
+			return Credential{}, "", false, err
+		}
+		return Credential{}, "", true, terminalOrRetryable(j.Status, j.Mitigated, []byte(j.Body))
+	}
+
+	answeredAt := j.AnsweredAt
+	if answeredAt.IsZero() {
+		answeredAt = r.now()
+	}
+	next, err := parseTokenResponse([]byte(j.Body), disk, answeredAt)
+	if err != nil {
+		return Credential{}, "", false, err
+	}
+	next.Epoch = j.Epoch + 1
+	if err := Write(r.AuthPath, next); err != nil {
+		return Credential{}, "", false, err
+	}
+	if err := r.recordHighWater(next); err != nil {
+		return Credential{}, "", false, err
+	}
+	if err := RemoveJournal(path); err != nil {
+		return Credential{}, "", false, err
+	}
+	return next, OutcomeRefreshed, true, nil
+}
+
+// redeem performs the one POST, with the sent journal durable before the request
+// leaves and the answer durable before it is interpreted.
+func (r *Refresher) redeem(ctx context.Context, c Credential) (Credential, error) {
+	if err := WriteJournal(r.journalPath(), Journal{
+		Phase:              PhaseSent,
+		Epoch:              c.Epoch,
+		SentAt:             r.now(),
+		RefreshFingerprint: Fingerprint(c.RefreshToken),
+	}); err != nil {
+		// Nothing was POSTed and nothing can have rotated, so this is a plain
+		// retry, not an unknown outcome. If the rename itself landed, the next
+		// call sees the journal and refuses to POST, which is the safe side.
+		return Credential{}, fmt.Errorf("%w: journal sent: %v", ErrRetryable, err)
+	}
+
+	status, header, body, err := r.post(ctx, c.RefreshToken)
+	if err != nil {
+		if !definitelyNotSent(err) {
+			// A deadline, a reset, or a cancelled context all leave the POST
+			// possibly received. The journal stays "sent" on purpose.
+			return Credential{}, fmt.Errorf("%w: %v", ErrUnknownOutcome, err)
+		}
+		// The request never left this process: nothing can have rotated, so the
+		// record must not latch the next attempt.
+		_ = RemoveJournal(r.journalPath())
+		return Credential{}, fmt.Errorf("%w: %v", ErrRetryable, err)
+	}
+
+	answeredAt := r.now()
+	answer := Journal{
+		Phase:              PhaseAnswered,
+		Epoch:              c.Epoch,
+		SentAt:             answeredAt,
+		RefreshFingerprint: Fingerprint(c.RefreshToken),
+		AnsweredAt:         answeredAt,
+		Status:             status,
+		Body:               clipStatus(status, string(body)),
+		Mitigated:          header.Get("x-vercel-mitigated"),
+	}
+	journalErr := WriteJournal(r.journalPath(), answer)
+
+	if status != http.StatusOK {
+		if err := RemoveJournal(r.journalPath()); err != nil && journalErr == nil {
+			journalErr = err
+		}
+		// Classification outranks the journal's fate: the caller needs to know
+		// whether to sign in again. The body survives in this error.
+		return Credential{}, terminalOrRetryable(status, answer.Mitigated, body)
+	}
+
+	// A 200 is applied from memory even if its journal is not durable: the
+	// answer is the only copy of the rotated token, and we are holding it.
+	next, perr := parseTokenResponse(body, c, answeredAt)
+	if perr != nil {
+		return Credential{}, perr
+	}
+	next.Epoch = c.Epoch + 1
+	if err := Write(r.AuthPath, next); err != nil {
+		return next, fmt.Errorf("%w: the answer could not be written: %v", ErrUnknownOutcome, err)
+	}
+	if err := r.recordHighWater(next); err != nil {
+		return next, fmt.Errorf("%w: applied, high-water epoch not written: %v", ErrUnknownOutcome, err)
+	}
+	if journalErr != nil {
+		// Applied. The journal is redundant now, and the authority is durable.
+		return next, nil
+	}
+	// A failure to unlink is harmless: a later replay sees the authority at
+	// epoch+1 and discards the journal instead of applying it twice.
+	_ = RemoveJournal(r.journalPath())
+	return next, nil
+}
+
+// post sends the refresh request. The refresh token travels in the
+// x-nous-refresh-token header, not the form (auth_nous.py:623-626); putting it in
+// the form is a contract change against a live portal, not a style choice.
+func (r *Refresher) post(ctx context.Context, refreshToken string) (int, http.Header, []byte, error) {
+	client := r.Client
+	if client == nil {
+		client = NewPortalClient()
+	}
+	tctx, cancel := context.WithTimeout(ctx, r.timeout())
+	defer cancel()
+
+	form := url.Values{
+		"grant_type": {"refresh_token"},
+		"client_id":  {"hermes-cli"},
+	}
+	req, err := http.NewRequestWithContext(tctx, http.MethodPost,
+		strings.TrimRight(r.PortalURL, "/")+"/api/oauth/token", strings.NewReader(form.Encode()))
+	if err != nil {
+		return 0, nil, nil, fmt.Errorf("build request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("x-nous-refresh-token", refreshToken)
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize))
+	if err != nil {
+		return 0, nil, nil, fmt.Errorf("read answer: %w", err)
+	}
+	return resp.StatusCode, resp.Header, body, nil
+}
+
+// definitelyNotSent reports the errors that prove the request never reached the
+// portal: a malformed URL, a dial failure, a refused connection, or a failed
+// proxy tunnel. Only those qualify. A reset, EOF, or timeout on an established
+// connection is an error with Op "read" or "write": the portal may have received
+// the POST and rotated the token, and calling that "not sent" would re-post it.
+func definitelyNotSent(err error) bool {
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		return opErr.Op == "dial" || opErr.Op == "proxyconnect"
+	}
+	return strings.Contains(err.Error(), "build request")
+}
+
+func (r *Refresher) journalPath() string {
+	return filepath.Join(r.StateDir, "refresh-inflight.json")
+}
+
+func (r *Refresher) highWaterPath() string {
+	return filepath.Join(r.StateDir, "credential-epoch")
+}
+
+func (r *Refresher) validate() error {
+	if r.AuthPath == "" {
+		return errors.New("cred: no authority path")
+	}
+	if r.StateDir == "" {
+		// A journal written into the current directory is a journal nobody will
+		// find and a re-POST nobody will prevent.
+		return errors.New("cred: no state directory for the refresh journal")
+	}
+	if r.PortalURL == "" {
+		return errors.New("cred: no portal URL")
+	}
+	return nil
+}
+
+// highWater is the last epoch this program applied for one refresh-token chain,
+// kept outside reach of a restore of the authority: auth.json.bak holds a
+// previous, spent refresh token, and restoring it would otherwise look like an
+// ordinary older file.
+//
+// The chain is the fingerprint of the refresh token. A re-login mints a new
+// token and drops the epoch, so its witness must not refuse the new chain; a
+// pre-keryx .bak carries the previous token of the same chain, so it must.
+type highWater struct {
+	Epoch       int64  `json:"epoch"`
+	Fingerprint string `json:"refresh_fingerprint,omitempty"`
+}
+
+// recordHighWater keeps a chain's witness monotonic and replaces it when the
+// chain changes. A late journal replay must not lower a witness a newer apply
+// raised; a re-login's first apply must not be refused by the old chain's.
+func (r *Refresher) recordHighWater(c Credential) error {
+	fp := Fingerprint(c.RefreshToken)
+	if data, err := os.ReadFile(r.highWaterPath()); err == nil {
+		var hw highWater
+		if err := json.Unmarshal(data, &hw); err != nil {
+			return fmt.Errorf("high-water epoch is not JSON: %v", err)
+		}
+		// Same chain: only move forward. A different chain, including a legacy
+		// file written before fingerprints existed, replaces the witness.
+		if hw.Fingerprint == fp && hw.Epoch >= c.Epoch {
+			return nil
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	data, err := json.Marshal(highWater{Epoch: c.Epoch, Fingerprint: fp})
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(r.highWaterPath(), append(data, '\n'))
+}
+
+// refuseRestore stops when the authority carries a lower epoch than one already
+// applied for its chain. An unset epoch is not automatically a restore: a fresh
+// Hermes login rebuilds providers.nous from a whitelist and drops the key. The
+// fingerprint decides which case it is. A new chain passes; the same chain with
+// its epoch dropped is a pre-keryx .bak, whose token has been spent.
+func (r *Refresher) refuseRestore(c Credential) error {
+	data, err := os.ReadFile(r.highWaterPath())
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("%w: read high-water epoch: %v", ErrUnknownOutcome, err)
+	}
+	var hw highWater
+	if err := json.Unmarshal(data, &hw); err != nil {
+		return fmt.Errorf("%w: high-water epoch is not JSON: %v", ErrUnknownOutcome, err)
+	}
+	if !c.EpochSet {
+		if hw.Fingerprint != Fingerprint(c.RefreshToken) {
+			// Another chain (or a pre-fingerprint witness): the witness is not
+			// about this authority. Pass without unlinking, so a later restore
+			// of the old chain is still caught.
+			return nil
+		}
+		return fmt.Errorf("%w: the authority has no epoch but its refresh token is the one already refreshed to epoch %d; this is a pre-keryx backup",
+			ErrEpochRegressed, hw.Epoch)
+	}
+	if c.Epoch < hw.Epoch {
+		return fmt.Errorf("%w: the authority carries epoch %d but %d was already applied; a backup or snapshot was restored, and its refresh token is spent",
+			ErrEpochRegressed, c.Epoch, hw.Epoch)
+	}
+	return nil
+}
+
+func (r *Refresher) timeout() time.Duration {
+	if r.Timeout > 0 {
+		return r.Timeout
+	}
+	return defaultTimeout
+}
+
+func (r *Refresher) lockWait() time.Duration {
+	if r.LockWait > 0 {
+		return r.LockWait
+	}
+	return defaultLockWait
+}
+
+func (r *Refresher) now() time.Time {
+	if r.Now != nil {
+		return r.Now().UTC()
+	}
+	return time.Now().UTC()
+}
+
+// due reports whether a scheduled refresh is worth a rotation. The plan's rule
+// is a 10 minute window before expiry.
+func (r *Refresher) due(c Credential) bool {
+	return c.ExpiresAt.Sub(r.now()) <= refreshMargin
+}
+
+// freshEnough reports whether a credential has more than floor left. A 401
+// against such a token is a disagreement about identity, not about expiry.
+func (r *Refresher) freshEnough(c Credential, floor time.Duration) bool {
+	return c.ExpiresAt.Sub(r.now()) > floor
+}
+
+// NewPortalClient is the client for the portal: bounded connect, bounded total
+// (by the caller's context), no redirects, and identity encoding.
+func NewPortalClient() *http.Client {
+	return &http.Client{
+		Transport: &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			DialContext:           (&net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second}).DialContext,
+			TLSHandshakeTimeout:   dialTimeout,
+			ResponseHeaderTimeout: dialTimeout + 5*time.Second,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          4,
+			IdleConnTimeout:       90 * time.Second,
+		},
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			// A redirect on a token exchange is either a portal change or
+			// something in the middle. Following it would send the refresh
+			// token somewhere we did not choose.
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
+// Fingerprint is what the journal records instead of the token: enough to tell
+// two tokens apart in a log or a forensic read, not enough to redeem one.
+func Fingerprint(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return "sha256:" + hex.EncodeToString(sum[:8])
+}
+
+// clipStatus bounds what the journal keeps of a body, except for a 200: that
+// body is credential material a replay must be able to parse, and a truncated
+// one is worse than none.
+func clipStatus(status int, body string) string {
+	if status == http.StatusOK {
+		return body
+	}
+	if len(body) <= journalBodyCap {
+		return body
+	}
+	return body[:journalBodyCap]
+}
+
+// terminalOrRetryable classifies a non-200 answer with Hermes's rules
+// (auth_nous.py:633-690), because the cost of each mistake is asymmetric: a
+// wrong "terminal" makes a human sign in and spend a grant, a wrong "retryable"
+// leaves the daemon serving until the next attempt.
+func terminalOrRetryable(status int, mitigated string, body []byte) error {
+	if status >= 500 {
+		return fmt.Errorf("%w: portal answered %d", ErrRetryable, status)
+	}
+	// The portal sits behind an edge that challenges non-browser clients. That
+	// is the edge, not the grant, so credentials are kept. A replay has no
+	// header to read, so the value is journaled with the answer.
+	if mitigated != "" && (status == 403 || status == 429) {
+		return fmt.Errorf("%w: edge challenged the refresh (status %d, %s)", ErrRetryable, status, mitigated)
+	}
+
+	var payload struct {
+		Error       string `json:"error"`
+		Description string `json:"error_description"`
+	}
+	_ = json.Unmarshal(body, &payload)
+	code := payload.Error
+	if code == "" && (status == 401 || status == 403) {
+		// The token endpoint rejected the refresh token without naming a code.
+		code = "invalid_grant"
+	}
+	desc := payload.Description
+	if len(desc) > 200 {
+		desc = desc[:200]
+	}
+	switch {
+	case code == "invalid_grant", code == "invalid_token", code == "refresh_token_reused":
+		return fmt.Errorf("%w: %s %s", ErrTerminal, code, desc)
+	case strings.Contains(strings.ToLower(desc), "reuse"):
+		return fmt.Errorf("%w: %s", ErrTerminal, desc)
+	default:
+		return fmt.Errorf("%w: status %d %s", ErrRetryable, status, code)
+	}
+}
+
+// parseTokenResponse turns a 200 body into the credential to write.
+//
+// A 200 without access_token is unknown, not retryable: the portal rotated
+// something and the answer did not carry it, so the next action is a human, not
+// another POST.
+func parseTokenResponse(body []byte, current Credential, now time.Time) (Credential, error) {
+	var raw struct {
+		AccessToken  string          `json:"access_token"`
+		RefreshToken string          `json:"refresh_token"`
+		TokenType    string          `json:"token_type"`
+		Scope        string          `json:"scope"`
+		ExpiresIn    json.RawMessage `json:"expires_in"`
+	}
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return Credential{}, fmt.Errorf("%w: answer is not JSON: %v", ErrUnknownOutcome, err)
+	}
+	if raw.AccessToken == "" {
+		return Credential{}, fmt.Errorf("%w: answer carried no access_token", ErrUnknownOutcome)
+	}
+
+	expiresAt := expiryOf(raw.AccessToken, raw.ExpiresIn, current, now)
+	ttl := int64(expiresAt.Sub(now).Seconds())
+	if ttl < 0 {
+		ttl = 0
+	}
+	next := Credential{
+		AccessToken:  raw.AccessToken,
+		RefreshToken: current.RefreshToken,
+		TokenType:    current.TokenType,
+		Scope:        current.Scope,
+		ExpiresAt:    expiresAt,
+		ObtainedAt:   now,
+		ExpiresIn:    ttl,
+		Epoch:        current.Epoch,
+		EpochSet:     true,
+	}
+	if raw.RefreshToken != "" {
+		next.RefreshToken = raw.RefreshToken
+	}
+	if raw.TokenType != "" {
+		next.TokenType = raw.TokenType
+	}
+	if raw.Scope != "" {
+		next.Scope = raw.Scope
+	}
+	return next, nil
+}
+
+// expiryOf picks the expiry the way Hermes does: the access token's own exp
+// claim first (auth_nous.py:313-323), because a missing or zero expires_in must
+// not turn a fresh credential into an already-expired one; then expires_in; then
+// whatever the authority already said.
+func expiryOf(accessToken string, expiresIn json.RawMessage, current Credential, now time.Time) time.Time {
+	if exp, ok := jwtExpiry(accessToken); ok {
+		return exp
+	}
+	if ttl := coerceTTL(expiresIn); ttl > 0 {
+		return now.Add(time.Duration(ttl) * time.Second)
+	}
+	if !current.ExpiresAt.IsZero() {
+		return current.ExpiresAt
+	}
+	return now
+}
+
+// jwtExpiry reads exp from the access token without verifying it. Verification
+// is the portal's job; this is only a clock.
+func jwtExpiry(token string) (time.Time, bool) {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return time.Time{}, false
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return time.Time{}, false
+	}
+	var claims struct {
+		Exp int64 `json:"exp"`
+	}
+	if err := json.Unmarshal(payload, &claims); err != nil || claims.Exp <= 0 {
+		return time.Time{}, false
+	}
+	return time.Unix(claims.Exp, 0).UTC(), true
+}
+
+// coerceTTL accepts a number or a numeric string: the portal has sent both, and
+// expires_in is the one field where the wrong type must not turn a good answer
+// into a zero-lifetime credential. Missing or unparseable means zero, which is
+// what Hermes writes too (_coerce_ttl_seconds, auth.py:1777-1781).
+func coerceTTL(raw json.RawMessage) int64 {
+	if len(raw) == 0 {
+		return 0
+	}
+	var n json.Number
+	if err := json.Unmarshal(raw, &n); err == nil {
+		if v, err := strconv.ParseInt(n.String(), 10, 64); err == nil {
+			if v < 0 {
+				return 0
+			}
+			return v
+		}
+		if f, err := strconv.ParseFloat(n.String(), 64); err == nil && f > 0 {
+			return int64(f)
+		}
+		return 0
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		if v, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64); err == nil && v > 0 {
+			return v
+		}
+	}
+	return 0
+}

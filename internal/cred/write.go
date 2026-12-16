@@ -80,6 +80,17 @@ func Write(path string, c Credential) error {
 	// under agent_key. Keep the two in step so a reader of either agrees.
 	setString(nous, "agent_key", c.AccessToken)
 	setString(nous, "agent_key_expires_at", c.ExpiresAt.UTC().Format(time.RFC3339))
+	// Hermes's own refresh writes these two beside expires_at, and its readers
+	// use them (auth_nous.py:730-740). A Keryx-written authority that omitted
+	// them would look like a half-refresh to the other writer.
+	if !c.ObtainedAt.IsZero() {
+		setString(nous, "obtained_at", c.ObtainedAt.UTC().Format(time.RFC3339))
+		setString(nous, "agent_key_obtained_at", c.ObtainedAt.UTC().Format(time.RFC3339))
+	}
+	if c.ExpiresIn > 0 {
+		setInt(nous, "expires_in", c.ExpiresIn)
+		setInt(nous, "agent_key_expires_in", c.ExpiresIn)
+	}
 	setInt(nous, "credential_epoch", c.Epoch)
 
 	if providers, err = withValue(providers, "nous", nous); err != nil {

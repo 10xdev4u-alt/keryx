@@ -32,6 +32,10 @@ type Journal struct {
 	AnsweredAt         time.Time `json:"answered_at,omitempty"`
 	Status             int       `json:"status,omitempty"`
 	Body               string    `json:"body,omitempty"`
+	// Mitigated is the edge's x-vercel-mitigated value. A replay has no
+	// response headers to read, so the classification of a 403/429 answer
+	// depends on the header being journaled with the answer.
+	Mitigated string `json:"mitigated,omitempty"`
 }
 
 // ErrJournalCorrupt means a journal exists but cannot be trusted. It is not the
@@ -82,6 +86,11 @@ func WriteJournal(path string, j Journal) error {
 		return err
 	}
 	data = append(data, '\n')
+	// The journal owns its directory: it lives in keryx's state dir, not in
+	// Hermes's, so creating it is this file's business and not the caller's.
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return fmt.Errorf("journal directory: %w", err)
+	}
 	return writeFileAtomic(path, data)
 }
 

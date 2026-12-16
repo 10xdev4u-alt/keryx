@@ -170,10 +170,12 @@ refresh(why):                     # why = "ticker" | "401"; --force exists for t
   lock auth.lock, fail closed     # contention -> exit 5 on mutate path, never POST
   re-read providers.nous          # the file is the coordination point; never cache rt
   if disk_rt_fp != rt_fp_seen  -> adopt peer's rotation; retry request; return
-  if why=="ticker" && exp-now > 10m+jitter -> return        # schedule moved, nothing stale
+  if why=="ticker" && exp-now > 10m -> return               # schedule moved, nothing stale
+                                                            # (jitter dropped: one owner, no herd)
   if why=="401" && exp-now > 120s && disk_access_fp != failed_access_fp
                                -> retry with disk token; return
-  if epoch < journal.epoch     -> refuse, runbook, NEVER POST # snapshot/backup restore
+  if epoch < high-water        -> refuse, runbook, NEVER POST # snapshot/backup restore
+  if epoch < journal.epoch     -> refuse, runbook, NEVER POST # same, journal witness
   journal{phase:"sent", epoch, sent_at, rt_fp}
   POST  connect 10s, overall 75s, no redirects
   200             -> journal{phase:"answered", status:200, body}   # durable BEFORE parsing
@@ -188,7 +190,9 @@ refresh(why):                     # why = "ticker" | "401"; --force exists for t
 boot:
   take owner.lock, auth.lock
   phase=="answered" -> replay; 200 persists, non-200 classifies; unlink
+  stale journal (other credential, or disk epoch past it) -> discard, never POST
   phase=="sent"     -> UNKNOWN: unexpired token serves, else 503 + runbook; never POST
+  epoch absent, new refresh fingerprint -> a re-login: the first apply replaces the witness
   always            -> repair existing pool row from providers; verify epoch monotonic
 ```
 

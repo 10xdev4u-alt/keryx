@@ -26,3 +26,24 @@ delete it if it has one.
 - **`status` is not read-only if it can redeem** — because `hermes auth status nous` can spend a
   refresh token inside a 120 s window — enforced by `TestStatusImportsNoRefresh` and by the
   `internal/cred` POST guard.
+- **A record only a crash could clear is a latch** — because the refresh journal was kept until a
+  successful replay, so one 500 or timeout made every later refresh `ErrJournalPending` and made
+  `ErrRetryable` mean "never retry" — enforced by scoping the journal to its credential fingerprint
+  and by `TestStaleSentJournalDoesNotLatch` and `TestAnsweredRejectionIsClearedNotLatched`.
+- **The backup's safety check needs a witness the backup cannot restore** — because "epoch must not go
+  backwards" was documented but only compared against the live file, which a restore replaces —
+  enforced by `credential-epoch` outside `~/.hermes` and `TestRestoredAuthorityIsRefused`.
+- **A monotonic epoch must be issued by the same writer that rotates the token** — because the plan
+  described the epoch only in prose, so nothing refused a replay of an older credential — enforced by
+  stamping `Epoch+1` on the applied credential and `TestAnsweredAppliedOnce`.
+- **"Not sent" is a dial error, never a connection error** — because treating any `*net.OpError` as
+  "never left" made a reset after the portal consumed the POST look retryable, and the retry redeemed
+  one rotation twice — enforced by `definitelyNotSent` checking `Op == "dial"` and
+  `TestResetAfterThePostIsUnknown`.
+- **A witness that can move backwards is not a witness** — because a late journal replay overwrote
+  `credential-epoch` with a lower value, reopening the restore it exists to catch — enforced by
+  `recordHighWater` keeping the maximum and by `TestHighWaterNeverMovesBackwards`.
+- **A witness must name the chain it witnesses** — because clearing the high-water file on a re-login
+  (no epoch) also destroyed the restore protection for the new chain, so a later backup was refreshed
+  — enforced by keying the witness to the refresh-token fingerprint and by
+  `TestFirstGenerationBakKeepsTheWitness`.
