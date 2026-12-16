@@ -103,7 +103,12 @@ type Portal struct {
 	posts   int
 	seq     int
 
+	// release is the gate a request in HangAfterRotate parks on, and gates is
+	// every gate handed out since the last Release. Re-arming swaps in a new
+	// gate; without the list, Release would close only the new one and leave a
+	// request parked on the old gate forever while reporting success.
 	release chan struct{}
+	gates   []chan struct{}
 }
 
 // NewPortal returns a portal seeded with a first-generation credential, without
@@ -134,7 +139,8 @@ func (p *Portal) Seed(access, refresh string) {
 // must fail loudly at the seam, not quietly in the middle of a drill.
 //
 // Switching to HangAfterRotate re-arms the gate, so one stubd process can run
-// more than one crash cycle.
+// more than one crash cycle. The old gate stays in gates so Release can still
+// free anyone who was parked on it.
 func (p *Portal) SetMode(m Mode) {
 	if m < Rotate || m > HangAfterRotate {
 		panic(fmt.Sprintf("drill: unknown mode %d", m))
@@ -144,6 +150,7 @@ func (p *Portal) SetMode(m Mode) {
 	p.mode = m
 	if m == HangAfterRotate {
 		p.release = make(chan struct{})
+		p.gates = append(p.gates, p.release)
 	}
 }
 
@@ -199,20 +206,33 @@ func modeName(m Mode) string {
 	return "unknown"
 }
 
-// Release unblocks handlers parked in HangAfterRotate. Safe to call more than
-// once and before anything hangs.
+// Release unblocks every handler parked in HangAfterRotate, including ones
+// parked before a re-arm, and is safe to call more than once and before anything
+// hangs.
 //
 // A released handler aborts its connection rather than answering: a client that
 // gave up must not later read "200 OK" for a POST the portal consumed and never
 // answered.
 func (p *Portal) Release() {
+	// Select and close under the same lock that closes a gate: releasing the
+	// lock first let two callers both take the default branch and the second
+	// close panicked ("close of closed channel").
 	p.mu.Lock()
-	rel := p.release
-	p.mu.Unlock()
+	defer p.mu.Unlock()
+	for _, g := range p.gates {
+		select {
+		case <-g:
+		default:
+			close(g)
+		}
+	}
+	p.gates = nil
+	// The gate handed out by NewPortal is not in gates until a re-arm, so close
+	// it here too; a released Gate must never be left open.
 	select {
-	case <-rel:
+	case <-p.release:
 	default:
-		close(rel)
+		close(p.release)
 	}
 }
 
@@ -372,8 +392,11 @@ func (p *Portal) serveToken(w http.ResponseWriter, r *http.Request) {
 	switch mode {
 	case Answer500, Answer500After:
 		// The last one rotated first: that is the 5xx a proxy returns after the
-		// grant was spent, and the drill needs it to prove the journal blocks a
-		// second POST.
+		// grant was spent. Keryx currently classifies any 5xx as retryable and
+		// drops the journal, so the next refresh re-posts the spent token and
+		// revokes the chain. This mode is the instrument that shows that (#36);
+		// a drill on it is expected to FAIL until the journal covers non-200
+		// answers, and that failure is the finding, not a broken drill.
 		w.Header().Set("Content-Type", "text/html")
 		w.WriteHeader(http.StatusInternalServerError)
 		fmt.Fprint(w, "<html><body>Internal Server Error</body></html>")

@@ -8,6 +8,8 @@ package guard
 
 import (
 	"fmt"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
 	"strings"
@@ -100,9 +102,40 @@ func scanFile(rel, body string) []Violation {
 		if !strings.HasSuffix(rel, "_test.go") && !strings.HasPrefix(strings.TrimSpace(line), "//") && assignsSeam(line) {
 			out = append(out, Violation{RuleSeamTestOnly, rel, n, line})
 		}
-		if mentionsDrillImport(line) && !drillAllowed(rel) {
-			out = append(out, Violation{RuleDrillTestOnly, rel, n, line})
+	}
+	// Imports are decided by the parser, not by a line shape: a trailing
+	// ``// noqa`` after an import spec defeats any "the line ends with a quote"
+	// rule, and a text rule on the guard's own `const drillImport` flags itself.
+	if !drillAllowed(rel) {
+		out = append(out, drillImports(rel, body)...)
+	}
+	return out
+}
+
+// drillImports reports every import spec in body that names the stub portal.
+func drillImports(rel, body string) []Violation {
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, rel, body, parser.SkipObjectResolution)
+	if err != nil {
+		// An unparseable file still has to fail the rule if the import is
+		// visible. The prose fallback is deliberate: a false positive on broken
+		// code is cheap, a linked stub in a release binary is not.
+		var out []Violation
+		for i, line := range strings.Split(body, "\n") {
+			t := strings.TrimSpace(line)
+			if strings.HasPrefix(t, "//") || !strings.Contains(t, drillImport) {
+				continue
+			}
+			out = append(out, Violation{RuleDrillTestOnly, rel, i + 1, line})
 		}
+		return out
+	}
+	var out []Violation
+	for _, spec := range f.Imports {
+		if spec.Path.Value != drillImport {
+			continue
+		}
+		out = append(out, Violation{RuleDrillTestOnly, rel, fset.Position(spec.Pos()).Line, spec.Path.Value})
 	}
 	return out
 }
@@ -155,17 +188,6 @@ const drillImport = `"github.com/10xdev4u-alt/keryx/internal/drill"`
 func drillAllowed(rel string) bool {
 	return strings.HasPrefix(rel, filepath.Join("internal", "drill")+string(filepath.Separator)) ||
 		strings.HasSuffix(rel, "_test.go")
-}
-
-// mentionsDrillImport reports an import line that names the stub, as opposed to
-// a comment that mentions it or this file's own `const drillImport`. An import
-// spec ends with the closing quote; a comment and a back-quoted constant do not.
-func mentionsDrillImport(line string) bool {
-	t := strings.TrimSpace(line)
-	if strings.HasPrefix(t, "//") || !strings.Contains(t, drillImport) {
-		return false
-	}
-	return strings.HasSuffix(t, `"`) || strings.HasSuffix(t, `")`)
 }
 
 func endpointAllowed(rel string) bool {

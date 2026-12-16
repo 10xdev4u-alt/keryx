@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -457,4 +458,60 @@ func TestUnknownModeFailsAtTheSeam(t *testing.T) {
 		}
 	}()
 	NewPortal().SetMode(Mode(42))
+}
+
+// TestReArmingDoesNotOrphanAParkedHandler: re-arming hang swaps in a new gate,
+// and Release used to close only the new one, so a client parked on the old gate
+// stayed parked while /drill/release answered 200.
+func TestReArmingDoesNotOrphanAParkedHandler(t *testing.T) {
+	s := New()
+	defer s.Close()
+	_, first := s.Tokens()
+	s.SetMode(HangAfterRotate)
+
+	done := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		resp, err := s.Refresh(ctx, first)
+		if err == nil {
+			resp.Body.Close()
+		}
+		done <- err
+	}()
+	pollUntil(t, func() bool {
+		_, now := s.Tokens()
+		return now != first
+	}, "the first request never consumed its token")
+
+	s.SetMode(HangAfterRotate) // re-arm while the first request is still parked
+	s.Release()
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("a released hang answered")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("re-arming orphaned the parked handler: Release reported success while the client stayed parked")
+	}
+}
+
+// TestConcurrentReleaseDoesNotPanic: Release used to read the gate under the
+// lock and close it after unlocking, so two callers could both take the default
+// branch and the second close panicked inside a handler or a drill goroutine.
+func TestConcurrentReleaseDoesNotPanic(t *testing.T) {
+	p := NewPortal()
+	for round := 0; round < 2000; round++ {
+		p.SetMode(HangAfterRotate)
+		var wg sync.WaitGroup
+		for i := 0; i < 8; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				p.Release()
+			}()
+		}
+		wg.Wait()
+	}
 }

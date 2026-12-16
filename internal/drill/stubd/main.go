@@ -49,12 +49,8 @@ func run(addr string, allowRemote bool, mode, seedFrom, access, refresh string) 
 	if !ok {
 		return fmt.Errorf("unknown mode %q", mode)
 	}
-	host, _, err := net.SplitHostPort(addr)
-	if err != nil {
+	if err := checkAddr(addr, allowRemote); err != nil {
 		return err
-	}
-	if ip := net.ParseIP(host); !allowRemote && (ip == nil || !ip.IsLoopback()) {
-		return fmt.Errorf("addr %q is not loopback; pass -allow-remote if that is deliberate", addr)
 	}
 
 	portal := drill.NewPortal()
@@ -110,6 +106,31 @@ func run(addr string, allowRemote bool, mode, seedFrom, access, refresh string) 
 
 	if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
 		return err
+	}
+	return nil
+}
+
+// checkAddr refuses a non-loopback listen address unless the caller said it was
+// deliberate. The stub has no authentication and answers /drill/mode and
+// /drill/release to anyone who can reach it.
+//
+// "localhost" is accepted by name: net.ParseIP returns nil for it, so a plain
+// ParseIP rule refused the most natural spelling of a loopback address and said
+// something untrue about it.
+func checkAddr(addr string, allowRemote bool) error {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return err
+	}
+	if allowRemote {
+		return nil
+	}
+	if host == "localhost" {
+		return nil
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsLoopback() {
+		return fmt.Errorf("addr %q is not loopback; pass -allow-remote if that is deliberate", addr)
 	}
 	return nil
 }

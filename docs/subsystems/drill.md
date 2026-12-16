@@ -3,8 +3,13 @@
 `internal/drill` is a fake Nous Portal. It exists so the crash drills (#10) and the login tests
 (#11) can ask "did Keryx post twice?" and get an answer from a counter instead of from a log.
 
-Nothing in production imports it. `internal/guard` fails the build if a non-test file outside
-`internal/drill` imports it, because a binary that linked it would carry a second token endpoint.
+Nothing in production imports it. The guard parses every non-test file outside `internal/drill` and
+fails the build if one imports it, because a binary that linked it would carry a second token
+endpoint.
+
+The stub imports `internal/cred` for `Fingerprint`, so a test in `package cred` cannot import the
+stub: Go refuses the test binary for an import cycle. Use `package cred_test` for a test that drives
+the real refresher against this stub.
 
 ## What it accepts
 
@@ -41,6 +46,11 @@ the retry is a reuse. "The portal consumed it and then went quiet" must never be
 the whole reason the journal exists. `500after` is the case a proxy in front of the portal produces
 and the one `refresh.go` names when it says "retryable" is a bet: a 5xx that arrives after the grant
 was spent.
+
+**A drill on `500after` is expected to fail today.** Keryx unlinks the journal for any non-200
+(`internal/cred/refresh.go:384-391`) and returns `ErrRetryable`, so the next refresh re-posts the
+spent token and the stub revokes the chain. That is the defect the mode exists to show, tracked as
+#36; do not write a #10 case that assumes the journal already covers non-200 answers.
 
 A second POST with a spent token answers `refresh_token_reused` and revokes the chain: every later
 token fails too. That is the stub's model of the real penalty, and it is what makes the drill's

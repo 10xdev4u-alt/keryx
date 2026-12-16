@@ -188,3 +188,22 @@ func TestAMentionIsNotAnImport(t *testing.T) {
 		t.Fatalf("violations = %v err = %v, want none: a comment is not a link", got, err)
 	}
 }
+
+func TestATrailingCommentDoesNotHideAnImport(t *testing.T) {
+	const imp = "\t\"github.com/10xdev4u-alt/keryx/internal/drill\""
+
+	for _, body := range []string{
+		"package proxy\n\nimport (\n" + imp + " // the stub, test-only\n)\n",
+		"package proxy\n\nimport " + imp + " // the stub, test-only\n",
+	} {
+		root := t.TempDir()
+		write(t, root, "internal/proxy/server.go", body)
+		got, err := Scan(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 1 || got[0].Rule != RuleDrillTestOnly {
+			t.Fatalf("violations = %v, want one drill-in-production: a comment after an import spec must not hide it", got)
+		}
+	}
+}
