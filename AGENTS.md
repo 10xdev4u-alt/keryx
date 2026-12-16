@@ -48,6 +48,13 @@ Not tried / Test / Issue`. Squash only; no merge commits. The full flow is in
 A reviewer pulls the head, merges it onto current `main`, runs it, and — for credential changes —
 breaks it on purpose to watch the new test go red. Reading the diff is not a review.
 
+Every review round is a comment on the PR and a file in the repo: the reviewer writes its report to a
+file, the file is committed as `docs/audit/reviews/pr-<n>.md`, and
+`scripts/pr-review-log.sh <pr> <file>` upserts it as one comment found by its
+`<!-- keryx:review-log -->` marker. A round that said "do not merge" stays after the fix lands — the
+log is the evidence for the fix, not a status page. Never edit findings into the PR body alone; the
+body is rewritten on every force-push.
+
 ## Forbidden commands
 
 Do not run `hermes update`, `hermes setup`, or `hermes pm install` on this machine: they refetch
