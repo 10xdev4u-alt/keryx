@@ -317,6 +317,48 @@ func TestTheDrillRootIsAssignedOnlyByItsSetter(t *testing.T) {
 			body: "package cred\n\nfunc TestX(t *testing.T) { drillRoot = t.TempDir() }\n",
 			want: 0,
 		},
+		{
+			// The name alone is a master key: a method with the setter's name in
+			// another file arms the seam and passes every test.
+			name: "a method with the setter's name",
+			file: "internal/cred/lock_unix.go",
+			body: "package cred\n\nfunc (r *Refresher) EnableDrillSeam() { drillRoot = \"/\" }\n",
+			want: 1,
+		},
+		{
+			name: "the setter's name in the wrong file",
+			file: "internal/cred/other.go",
+			body: "package cred\n\nfunc EnableDrillSeam(root string) { drillRoot = root }\n",
+			want: 1,
+		},
+		{
+			// Receivers are part of the key: a method named EnableDrillSeam on a
+			// type is not the command's entry point, even in the right file.
+			name: "the setter's name as a method in its file",
+			file: "internal/cred/drill.go",
+			body: "package cred\n\nfunc (r *Refresher) EnableDrillSeam() { drillRoot = \"/\" }\n",
+			want: 1,
+		},
+		{
+			name: "a seam without an owner",
+			file: "internal/cred/lock_unix.go",
+			body: "package cred\n\nfunc EnableDrillSeam() { flock = nil }\n",
+			want: 1,
+		},
+		{
+			name: "the address of a seam",
+			file: "internal/cred/other.go",
+			body: "package cred\n\nfunc f() { p := &drillRoot; _ = p }\n",
+			want: 1,
+		},
+		{
+			// Another package's `flock` is not this seam; reporting it would
+			// teach the reader that the rule is noise.
+			name: "another package's own name",
+			file: "internal/proxy/server.go",
+			body: "package proxy\n\nfunc f() { flock = nil }\n",
+			want: 0,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

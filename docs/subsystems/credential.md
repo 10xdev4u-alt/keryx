@@ -80,8 +80,11 @@ after its own path checks, and the file about to be written is inside that root.
 alone does nothing — not in `serve`, under any `TMPDIR` — so an inherited variable cannot park a live
 daemon in `writeFileAtomic` on the real authority. `drillBlock` is the function it waits in, and that
 name is in the guard's `seamNames`: only a `_test.go` may replace it. `drillRoot` is there too, with
-one exception the rule reads from the syntax tree: `EnableDrillSeam` is the single production function
-that may assign it, because arming after the path checks is the whole feature.
+one exception the rule reads from the syntax tree: the free function `EnableDrillSeam`, in
+`internal/cred/drill.go`, is the single production place that may assign it, because arming after the
+path checks is the whole feature. The rule keys on the file and the receiver as well as the name, so a
+method that happens to be called `EnableDrillSeam` is not the setter, and taking the seam's address is
+reported too.
 
 Two commands exist for [the runbook](../runbook/drill.md) and refuse to be useful anywhere else. Both
 write, so both exit 4 unless `KERYX_STATE_DIR` is a directory of its own under the temp dir and the

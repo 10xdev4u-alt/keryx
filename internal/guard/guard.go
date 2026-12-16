@@ -45,13 +45,30 @@ const (
 // proof into a no-op that no test would notice.
 var seamNames = []string{"flock", "stillSameFile", "drillBlock", "drillRoot"}
 
-// seamOwner is the one production function allowed to assign a seam: the setter
-// the drill command calls after its path checks. The setter has to assign, so a
-// rule that bans the assignment outright bans the feature; the question the rule
-// can answer is which function the assignment is in. Everywhere else, a seam
-// assigned by production is a daemon arming a proof it was never asked to arm —
-// `drillRoot = "/"` makes KERYX_DRILL_PAUSE fire for every path on the machine.
-const seamOwner = "EnableDrillSeam"
+// seamOwners is the one production assignment each seam may have: the setter
+// the drill command calls after its path checks, in the file that declares it.
+// The setter has to assign, so a rule that bans the assignment outright bans the
+// feature; the question the rule can answer is which function the assignment is
+// in. Everywhere else, a seam assigned by production is a daemon arming a proof
+// it was never asked to arm — `drillRoot = "/"` makes KERYX_DRILL_PAUSE fire for
+// every path on the machine.
+//
+// The file and the receiver are part of the key on purpose. Keyed on the name
+// alone, `func (r *Refresher) EnableDrillSeam() { drillRoot = "/" }` in any other
+// production file is a master key that builds and passes every test.
+//
+// The seams with no entry here (flock, stillSameFile, drillBlock) are _test.go
+// only: production has no reason to assign one, so the rule does not offer a
+// hole for it. Taking a seam's address (`p := &drillRoot; *p = v`) is reported
+// too, because that assignment has no ident on the left for this map to look up.
+var seamOwners = map[string]struct{ file, fn string }{
+	"drillRoot": {file: filepath.Join("internal", "cred", "drill.go"), fn: "EnableDrillSeam"},
+}
+
+// seamPackage is the only package the seam names mean anything in. A file in
+// another package may have its own `flock`; reporting it would be a false
+// positive that teaches the reader to ignore the rule.
+var seamPackage = filepath.Join("internal", "cred") + string(filepath.Separator)
 
 // authEndpoint is the only path whose POST rotates the credential.
 const authEndpoint = "/api/oauth/token"
@@ -136,7 +153,7 @@ func scanFile(rel, body string) []Violation {
 // `drillRoot = "/"` in an init function are the same shape, and the first one is
 // the feature. The tree knows the enclosing function, so the rule asks it.
 func seamAssignments(rel, body string) []Violation {
-	if strings.HasSuffix(rel, "_test.go") {
+	if strings.HasSuffix(rel, "_test.go") || !strings.HasPrefix(rel, seamPackage) {
 		return nil
 	}
 	fset := token.NewFileSet()
@@ -156,13 +173,19 @@ func seamAssignments(rel, body string) []Violation {
 }
 
 // seamVisitor walks one file, remembering the innermost function, and reports an
-// assignment to a seam made anywhere but seamOwner.
+// assignment to a seam made anywhere but its owner.
 type seamVisitor struct {
 	fset  *token.FileSet
 	rel   string
-	funcs []string
+	funcs []seamFunc
 	push  []bool // whether this node pushed a name, so Visit(nil) pops the right one
 	out   []Violation
+}
+
+// seamFunc is one enclosing function: its name, and whether it has a receiver.
+type seamFunc struct {
+	name   string
+	method bool
 }
 
 func (v *seamVisitor) Visit(n ast.Node) ast.Visitor {
@@ -177,46 +200,68 @@ func (v *seamVisitor) Visit(n ast.Node) ast.Visitor {
 	pushed := false
 	switch x := n.(type) {
 	case *ast.FuncDecl:
-		name := x.Name.Name
-		v.funcs = append(v.funcs, name)
+		v.funcs = append(v.funcs, seamFunc{name: x.Name.Name, method: x.Recv != nil})
 		pushed = true
 	case *ast.FuncLit:
 		// An anonymous function is nobody's setter: a seam assigned in one is a
 		// production assignment with the function name hidden from a text rule.
-		v.funcs = append(v.funcs, "")
+		v.funcs = append(v.funcs, seamFunc{})
 		pushed = true
 	case *ast.AssignStmt:
-		if v.owner() != seamOwner {
-			for _, lhs := range x.Lhs {
-				id, ok := lhs.(*ast.Ident)
-				if !ok || !isSeam(id.Name) {
-					continue
-				}
-				pos := v.fset.Position(id.Pos())
-				v.out = append(v.out, Violation{
-					RuleSeamTestOnly, v.rel, pos.Line,
-					fmt.Sprintf("%s assigned in %s", id.Name, ownerOrInit(v.owner())),
-				})
+		for _, lhs := range x.Lhs {
+			id, ok := lhs.(*ast.Ident)
+			if !ok || !isSeam(id.Name) {
+				continue
 			}
+			if v.mayAssign(id.Name) {
+				continue
+			}
+			pos := v.fset.Position(id.Pos())
+			v.out = append(v.out, Violation{
+				RuleSeamTestOnly, v.rel, pos.Line,
+				fmt.Sprintf("%s assigned in %s", id.Name, describeOwner(v.owner())),
+			})
+		}
+	case *ast.UnaryExpr:
+		id, ok := x.X.(*ast.Ident)
+		if x.Op == token.AND && ok && isSeam(id.Name) {
+			pos := v.fset.Position(id.Pos())
+			v.out = append(v.out, Violation{
+				RuleSeamTestOnly, v.rel, pos.Line,
+				fmt.Sprintf("the address of %s is taken in %s; assign it where its owner can see it", id.Name, describeOwner(v.owner())),
+			})
 		}
 	}
 	v.push = append(v.push, pushed)
 	return v
 }
 
-// owner returns the innermost named function, or "" outside one.
-func (v *seamVisitor) owner() string {
+// mayAssign reports whether this function is the seam's declared owner.
+func (v *seamVisitor) mayAssign(seam string) bool {
+	own, ok := seamOwners[seam]
+	if !ok || v.rel != own.file {
+		return false
+	}
+	inner := v.owner()
+	return !inner.method && inner.name == own.fn
+}
+
+// owner returns the innermost function, zero outside one.
+func (v *seamVisitor) owner() seamFunc {
 	if len(v.funcs) == 0 {
-		return ""
+		return seamFunc{}
 	}
 	return v.funcs[len(v.funcs)-1]
 }
 
-func ownerOrInit(owner string) string {
-	if owner == "" {
+func describeOwner(owner seamFunc) string {
+	switch {
+	case owner.name == "":
 		return "an anonymous function or package scope"
+	case owner.method:
+		return "method " + owner.name
 	}
-	return owner
+	return owner.name
 }
 
 func isSeam(name string) bool {

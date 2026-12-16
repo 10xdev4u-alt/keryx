@@ -154,8 +154,9 @@ hook is a test-only seam and the guard allows it. `internal/guard/guard.go` fail
 production file *assigns* one of the names in `seamNames` (`RuleSeamTestOnly`), and that list carries
 `drillBlock`, the function the pause calls, and `drillRoot`, the root the command arms. The setter
 `EnableDrillSeam` has to assign `drillRoot`, so the rule asks the syntax tree which function the
-assignment is in and allows exactly that one: `drillRoot = "/"` anywhere else fails, including inside
-an anonymous function. A table test replaces `drillBlock` to read the disk at the instant and carry
+assignment is in and allows exactly that one — by file and receiver as well as name, so a method with
+the same name is not it: `drillRoot = "/"` anywhere else fails, including inside an anonymous function,
+and so does taking the seam's address. A table test replaces `drillBlock` to read the disk at the instant and carry
 on; `TestPausePointsStopWhereTheRunbookSays` pins what is on disk at each of the four points, so a
 pause that moves one line fails a test instead of making a row below quietly meaningless.
 
