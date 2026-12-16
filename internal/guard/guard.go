@@ -30,7 +30,14 @@ const (
 	RuleSecondRedeemer = "only internal/cred may reach the token endpoint"
 	RuleRefreshInUI    = "read-only surfaces must not refresh"
 	RuleHermesExec     = "nothing may execute Hermes"
+	RuleSeamTestOnly   = "test seams may only be assigned in a _test.go"
 )
+
+// seamNames are variables in internal/cred that exist so a test can inject a
+// failure the kernel will not produce on demand (a no-op flock, a replaced
+// inode). Assigning one from production code turns the boot proof into a no-op
+// that no test would notice.
+var seamNames = []string{"flock", "stillSameFile"}
 
 // authEndpoint is the only path whose POST rotates the credential.
 const authEndpoint = "/api/oauth/token"
@@ -89,8 +96,46 @@ func scanFile(rel, body string) []Violation {
 			strings.Contains(line, `exec.Command("hermes"`) {
 			out = append(out, Violation{RuleHermesExec, rel, n, line})
 		}
+		if !strings.HasSuffix(rel, "_test.go") && !strings.HasPrefix(strings.TrimSpace(line), "//") && assignsSeam(line) {
+			out = append(out, Violation{RuleSeamTestOnly, rel, n, line})
+		}
 	}
 	return out
+}
+
+// assignsSeam reports a `name =` assignment anywhere on the line, but not the
+// `var name =` that declares the seam, not `==`, and not a field of something
+// else. Mid-line matters: `func init() { flock = noop }` is an assignment.
+func assignsSeam(line string) bool {
+	for _, name := range seamNames {
+		for from := 0; ; {
+			j := strings.Index(line[from:], name)
+			if j < 0 {
+				break
+			}
+			at := from + j
+			from = at + len(name)
+			if at > 0 {
+				prev := line[at-1]
+				if isIdentChar(prev) || prev == '.' {
+					continue
+				}
+			}
+			rest := strings.TrimLeft(line[from:], " \t")
+			if !strings.HasPrefix(rest, "=") || strings.HasPrefix(rest, "==") {
+				continue
+			}
+			if strings.HasSuffix(strings.TrimSpace(line[:at]), "var") {
+				continue
+			}
+			return true
+		}
+	}
+	return false
+}
+
+func isIdentChar(b byte) bool {
+	return b == '_' || '0' <= b && b <= '9' || 'a' <= b && b <= 'z' || 'A' <= b && b <= 'Z'
 }
 
 func endpointAllowed(rel string) bool {

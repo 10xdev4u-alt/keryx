@@ -75,7 +75,7 @@ Each row below is a test, not a claim:
   (`auth_device_flow.py:414-421`, `auth_constants.py:73`). `authorization_pending` sleeps,
   `slow_down` adds 1 s, other errors honour `Retry-After` with a cap.
 - Store: `~/.hermes/auth.json` authoritative — `providers.nous` (17 keys) plus a duplicate row at
-  `credential_pool.nous[0]`. Lock is `fcntl.flock(LOCK_EX|LOCK_NB)` on `auth.json.lock`
+  `credential_pool.nous[0]`. Lock is `fcntl.flock(LOCK_EX|LOCK_NB)` on `auth.lock` (`auth_path.with_suffix(".lock")`)
   (`auth.py:593-596, 721-733`), held **across** the POST (`auth.py:848-862`).
   `shared/nous_auth.json` is a best-effort, failure-swallowing mirror (`auth_nous.py:452-470`).
 - `hermes auth status nous` **can redeem a refresh token**: `auth.py:1979-1981` maps `"nous"` to
@@ -146,17 +146,19 @@ Process model: `serve` is the default subcommand. Owner lock held for process li
 ### 4.2 Locks
 
 1. `owner.lock` — `O_EXCL`, process lifetime, non-blocking. Exit 3 if held.
-2. `auth.lock` — `syscall.Flock(LOCK_EX|LOCK_NB)` on `~/.hermes/auth.json.lock`, the same file
+2. `auth.lock` — `syscall.Flock(LOCK_EX|LOCK_NB)` on `~/.hermes/auth.lock`, the same file
    Hermes uses, held **across** the refresh POST. `flock` and `fcntl(F_SETLK)` do not interoperate
    on Linux, so the wrong call excludes nothing. Bounded retry (~10 s), then **fail closed**: exit 5
    on the mutate path; the serve path keeps serving the cached token and never degrades on a lock.
 3. **Distinct types.** `auth.lock` gets its own type with no `held=false` return — magpie keeps two
    packages for exactly this reason (`filelock` proceeds after 10 s, `claudelock` returns `ErrHeld`).
-   A guard test fails if anything outside `internal/cred` constructs an `auth.lock`.
+   The handle is unexported and only reachable inside `internal/cred`, so no caller outside the
+   package can hold one: the type system enforces the rule that a text scan would only check.
 4. **Exclusion proof at boot.** `flock` on NFS without `lockd` can succeed while excluding nothing.
-   At startup: take `auth.lock`, write a nonce into the lock file, re-open and read it back; if the
-   nonce is missing or a second lock succeeds, exit 4 ("this filesystem does not provide working
-   `flock`"). Once per boot, ~1 ms.
+   At startup: take `auth.lock`, then require a second exclusive lock from a second descriptor to
+   be refused, and exit 4 ("this filesystem does not provide working `flock`") if it is not. The
+   filesystem is checked to be the one that matters by deriving both paths from the authority, and
+   the descriptor is checked to still be the inode on disk. Once per boot, ~1 ms.
 
 ### 4.3 Refresh state machine
 
