@@ -132,3 +132,35 @@ func TestRepositoryIsClean(t *testing.T) {
 		t.Fatalf("repository breaks the one-owner rule:\n%s", b.String())
 	}
 }
+
+func TestStubPortalIsNotLinkedIntoProduction(t *testing.T) {
+	const imp = "\t\"github.com/10xdev4u-alt/keryx/internal/drill\""
+
+	t.Run("proxy importing it is a violation", func(t *testing.T) {
+		root := t.TempDir()
+		write(t, root, "internal/proxy/server.go", "package proxy\n\nimport (\n"+imp+"\n)\n")
+		got, err := Scan(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 1 || got[0].Rule != RuleDrillTestOnly {
+			t.Fatalf("violations = %v, want one drill-in-production", got)
+		}
+	})
+
+	t.Run("a test may import it", func(t *testing.T) {
+		root := t.TempDir()
+		write(t, root, "internal/cred/refresh_test.go", "package cred\n\nimport (\n"+imp+"\n)\n")
+		if got, err := Scan(root); err != nil || len(got) != 0 {
+			t.Fatalf("violations = %v err = %v, want none", got, err)
+		}
+	})
+
+	t.Run("stubd may import it", func(t *testing.T) {
+		root := t.TempDir()
+		write(t, root, "internal/drill/stubd/main.go", "package main\n\nimport (\n"+imp+"\n)\n")
+		if got, err := Scan(root); err != nil || len(got) != 0 {
+			t.Fatalf("violations = %v err = %v, want none", got, err)
+		}
+	})
+}

@@ -31,6 +31,7 @@ const (
 	RuleRefreshInUI    = "read-only surfaces must not refresh"
 	RuleHermesExec     = "nothing may execute Hermes"
 	RuleSeamTestOnly   = "test seams may only be assigned in a _test.go"
+	RuleDrillTestOnly  = "the stub portal may only be imported by a _test.go"
 )
 
 // seamNames are variables in internal/cred that exist so a test can inject a
@@ -99,6 +100,9 @@ func scanFile(rel, body string) []Violation {
 		if !strings.HasSuffix(rel, "_test.go") && !strings.HasPrefix(strings.TrimSpace(line), "//") && assignsSeam(line) {
 			out = append(out, Violation{RuleSeamTestOnly, rel, n, line})
 		}
+		if strings.Contains(line, drillImport) && !drillAllowed(rel) {
+			out = append(out, Violation{RuleDrillTestOnly, rel, n, line})
+		}
 	}
 	return out
 }
@@ -136,6 +140,18 @@ func assignsSeam(line string) bool {
 
 func isIdentChar(b byte) bool {
 	return b == '_' || '0' <= b && b <= '9' || 'a' <= b && b <= 'z' || 'A' <= b && b <= 'Z'
+}
+
+// drillImport is the stub portal. A production binary that linked it would ship
+// a second token endpoint, which is the one thing this repository must not do.
+const drillImport = `"github.com/10xdev4u-alt/keryx/internal/drill"`
+
+// drillAllowed reports whether a file may import the stub: its own tree (the
+// stub's tests and stubd) and any _test.go.
+func drillAllowed(rel string) bool {
+	return strings.HasPrefix(rel, filepath.Join("internal", "drill")+string(filepath.Separator)) ||
+		strings.HasPrefix(rel, filepath.Join("internal", "guard")+string(filepath.Separator)) ||
+		strings.HasSuffix(rel, "_test.go")
 }
 
 func endpointAllowed(rel string) bool {
