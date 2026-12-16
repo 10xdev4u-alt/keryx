@@ -8,6 +8,7 @@ They are short on purpose: a reference that duplicates the plan rots faster than
 | Credential store, refresh, journal, login | [credential.md](credential.md) | `internal/cred/` |
 | HTTP proxy: gating, streaming, retry, shim | [proxy.md](proxy.md) | `internal/proxy/`, `internal/portal/` |
 | `status`, `watch`, sign-in page, `/health` | [ui.md](ui.md) | `internal/ui/`, `internal/cred/status.go` |
+| Stub portal for the drills and login tests | [drill.md](drill.md) | `internal/drill/` |
 
 Reviewing a change: read this page, then the linked source. If they disagree, the source wins and
 this page is wrong — fix it in the same PR. The full state machine is

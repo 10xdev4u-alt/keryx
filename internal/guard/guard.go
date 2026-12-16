@@ -8,8 +8,11 @@ package guard
 
 import (
 	"fmt"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -31,6 +34,8 @@ const (
 	RuleRefreshInUI    = "read-only surfaces must not refresh"
 	RuleHermesExec     = "nothing may execute Hermes"
 	RuleSeamTestOnly   = "test seams may only be assigned in a _test.go"
+	RuleDrillTestOnly  = "the stub portal may only be imported by a _test.go"
+	RuleSymlink        = "the scan does not follow symlinks, and Go does"
 )
 
 // seamNames are variables in internal/cred that exist so a test can inject a
@@ -64,14 +69,23 @@ func Scan(root string) ([]Violation, error) {
 			}
 			return nil
 		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		// filepath.WalkDir does not descend into a symlinked directory, while the
+		// Go toolchain resolves an explicit import through one: a committed
+		// directory symlink links a package the rules never read. Report instead of
+		// following, because following needs loop detection and the tree has no
+		// legitimate symlinks to preserve.
+		if d.Type()&os.ModeSymlink != 0 {
+			out = append(out, Violation{RuleSymlink, rel, 0, "symlink: resolve it into the tree or the rules cannot see through it"})
+			return nil
+		}
 		if !strings.HasSuffix(path, ".go") {
 			return nil
 		}
 		b, err := os.ReadFile(path)
-		if err != nil {
-			return err
-		}
-		rel, err := filepath.Rel(root, path)
 		if err != nil {
 			return err
 		}
@@ -99,6 +113,44 @@ func scanFile(rel, body string) []Violation {
 		if !strings.HasSuffix(rel, "_test.go") && !strings.HasPrefix(strings.TrimSpace(line), "//") && assignsSeam(line) {
 			out = append(out, Violation{RuleSeamTestOnly, rel, n, line})
 		}
+	}
+	// Imports are decided by the parser, not by a line shape: a trailing
+	// ``// noqa`` after an import spec defeats any "the line ends with a quote"
+	// rule, and a text rule on the guard's own `const drillImport` flags itself.
+	if !drillAllowed(rel) {
+		out = append(out, drillImports(rel, body)...)
+	}
+	return out
+}
+
+// drillImports reports every import spec in body that names the stub portal.
+func drillImports(rel, body string) []Violation {
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, rel, body, parser.SkipObjectResolution)
+	if err != nil {
+		// An unparseable file still has to fail the rule if the import is
+		// visible. The prose fallback is deliberate: a false positive on broken
+		// code is cheap, a linked stub in a release binary is not.
+		var out []Violation
+		for i, line := range strings.Split(body, "\n") {
+			t := strings.TrimSpace(line)
+			if strings.HasPrefix(t, "//") || !strings.Contains(t, drillPath) {
+				continue
+			}
+			out = append(out, Violation{RuleDrillTestOnly, rel, i + 1, line})
+		}
+		return out
+	}
+	var out []Violation
+	for _, spec := range f.Imports {
+		path, err := strconv.Unquote(spec.Path.Value)
+		if err != nil {
+			path = spec.Path.Value
+		}
+		if path != drillPath {
+			continue
+		}
+		out = append(out, Violation{RuleDrillTestOnly, rel, fset.Position(spec.Pos()).Line, spec.Path.Value})
 	}
 	return out
 }
@@ -136,6 +188,25 @@ func assignsSeam(line string) bool {
 
 func isIdentChar(b byte) bool {
 	return b == '_' || '0' <= b && b <= '9' || 'a' <= b && b <= 'z' || 'A' <= b && b <= 'Z'
+}
+
+// drillPath is the stub portal. A production binary that linked it would ship a
+// second token endpoint, which is the one thing this repository must not do.
+//
+// The rule compares the decoded import path, not the spelling: Go accepts a raw
+// string literal as an import path, so `import ` + "`" + drillPath + "`" + ` resolves the
+// same package while an exact-match-on-drillImport rule sees a different string.
+const drillPath = "github.com/10xdev4u-alt/keryx/internal/drill"
+
+// drillAllowed reports whether a file may import the stub: its own tree (the
+// stub's tests and stubd) and any `_test.go`.
+//
+// internal/guard is deliberately absent. Allowing it looked harmless and was
+// not: a one-line re-export there links the stub into the release binary while
+// every rule in this file stays green.
+func drillAllowed(rel string) bool {
+	return strings.HasPrefix(rel, filepath.Join("internal", "drill")+string(filepath.Separator)) ||
+		strings.HasSuffix(rel, "_test.go")
 }
 
 func endpointAllowed(rel string) bool {

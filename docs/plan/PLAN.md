@@ -108,7 +108,8 @@ internal/proxy/
     headers.go                 request/response policy, allowed paths
     sse.go                     bounded rolling-tail [DONE] shim
 internal/portal/client.go      portal + inference clients, classification table, deadlines
-internal/drill/stub.go         stub portal (test binary, build tag, never in the release binary)
+internal/drill/stub.go         stub portal (test-only; the guard fails a non-test import)
+internal/drill/stubd/main.go   the stub as a process, for the shell drills
 ```
 
 Rules that keep it small: no interfaces with one implementation, no config file, no cache layer, no
