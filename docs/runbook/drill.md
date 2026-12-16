@@ -157,7 +157,7 @@ Run one case at a time from a pristine copy.
 |---|---|---|---|---|---|
 | 1 | `KERYX_DRILL_PAUSE=before-sent-journal`, stub `rotate`; kill when the pause line appears | No journal. `auth.json` is the copy: `epoch()=absent`, fingerprint `F0`, no `.bak`, no witness file. The stub has seen nothing (`posts()=0`) | Nothing to resolve. A forced refresh is allowed and POSTs once | `posts()=1`, `epoch()=1`, `fp()=F1` and equals `sfield refresh_fp`, `access_fp()` equals `sfield access_fp`, `phase()=none` | The request left without its journal: the next start has no evidence and POSTs again, and the second redemption of `F0` is `refresh_token_reused`, which revokes the chain |
 | 2a | `KERYX_DRILL_PAUSE=after-sent-journal`, stub `rotate`; kill when the pause line appears | Journal `{phase: sent, epoch: 0, refresh_fingerprint: F0}`. `auth.json` untouched at `absent`/`F0`. No `.bak`. The stub has not rotated, so `F0` is unspent and `sfield refresh_fp` is still `F0` | Refuse to POST and report `unknown`. Keep the journal, serve the unexpired access token | `posts()=0`, `phase()=sent`, `epoch()=absent`, `fp()=F0`, `sfield revoked=false` | A POST while the file says `sent`. Here the token was unspent and the harm is invisible, which is why 2b is the row that matters |
-| 2b | Stub `hang`, no pause; kill once `posts()` is 1, before the answer can arrive | Journal `{phase: sent}`, epoch `0`, `F0`. `auth.json` untouched. The stub has rotated and holds `F1`, which no file on disk has | Identical to 2a: refuse, `unknown`, no POST, serve the unexpired access token | `posts()=1`, `phase()=sent`, `epoch()=absent`, `fp()=F0`, `sfield refresh_fp` is `F1`, `sfield revoked=false` | A second POST of `F0`: the stub answers `refresh_token_reused`, sets `revoked`, and both tokens die, the spent one and the one no file kept. This is the failure the journal exists for |
+| 2b | Stub `hang`, no pause; kill once `sfield refresh_fp` is no longer `F0`, before the answer can arrive | Journal `{phase: sent}`, epoch `0`, `F0`. `auth.json` untouched. The stub has rotated and holds `F1`, which no file on disk has | Identical to 2a: refuse, `unknown`, no POST, serve the unexpired access token | `posts()=1`, `phase()=sent`, `epoch()=absent`, `fp()=F0`, `sfield refresh_fp` is `F1`, `sfield revoked=false` | A second POST of `F0`: the stub answers `refresh_token_reused`, sets `revoked`, and both tokens die, the spent one and the one no file kept. This is the failure the journal exists for |
 | 3 | `KERYX_DRILL_PAUSE=after-answered-journal`, stub `rotate` | Journal `{phase: answered, status: 200, body: <the token answer>}`, epoch `0`, `F0`. `auth.json` untouched at `absent`/`F0`. No `.bak` | Replay the journaled answer: write epoch `1` with `F1`, unlink the journal. No POST | `posts()=1`, `phase()=none`, `epoch()=1`, `fp()=F1` and equals `sfield refresh_fp`, `access_fp()` equals `sfield access_fp` | Either a POST that ignores the answer, which redeems `F0` twice, or the answer applied twice, which lands at `2` with a token already spent |
 | 4 | `KERYX_DRILL_PAUSE=mid-authority-write`, stub `rotate` | Journal `answered`. `.bak` holds the pre-drill file (`absent`, `F0`). `auth.json` still `absent`/`F0`. A `.keryx-*` temp beside `auth.json` holds the complete `1`/`F1` document | Same as 3: replay the journal, write, unlink | `posts()=1`, `phase()=none`, `epoch()=1`, `fp()=F1`, `.bak` reads `absent`, `access_fp()` equals `sfield access_fp` | The authority durable before its journal: a kill here loses the rotated token with no record, the next start sees `absent` and POSTs a spent token |
 | C | Nothing is killed. Stub `rotate`, one refresh, then a second refresh | After the first: `epoch()=1`, `F1`, no journal, `posts()=1` | The second refresh redeems `F1`, the token the first one wrote | `posts()=2`, `epoch()=2`, `fp()` equals `sfield refresh_fp` at `F2`, `sfield revoked=false` | Two POSTs for one refresh, or a second refresh that presents `F0`, which the first one already spent. A red control means every green row above is meaningless |
@@ -200,15 +200,16 @@ not keryx: the kill then leaves keryx alive holding `auth.lock`, and every later
 exits 5, which looks exactly like a bug in the code. If you must wrap it, `exec` in the wrapper so
 the two pids are one.
 
-3. Wait for the instant. With a pause, wait for its line. For case 2b, wait for the counter, because a
-stub in `hang` has rotated by the time `posts` is one.
+3. Wait for the instant. With a pause, wait for its line. For case 2b, wait for the fingerprint, not
+the counter: `posts` moves when the request is received, which is before the stub rotates, so a kill
+on `posts` alone can land before the rotation and prove nothing.
 
 ```sh
 until grep -q 'drill pause' "$DRILL/run.log"; do sleep 0.05; done
 ```
 
 ```sh
-until [ "$(posts)" -ge 1 ]; do sleep 0.05; done
+until [ "$(sfield refresh_fp)" != "$F0" ]; do sleep 0.05; done
 ```
 
 4. Kill it with `SIGKILL`, so no deferred cleanup runs and nothing is flushed on the way out.

@@ -128,6 +128,12 @@ func drillPaths(errOut io.Writer, mustBeThrowaway bool) (stateDir, authPath stri
 		fmt.Fprintln(errOut, "keryx drill: KERYX_STATE_DIR must be set; it is where the journal lives")
 		return "", "", 4
 	}
+	// Create first: the containment check resolves symlinks, and it has to see
+	// what the directory really is rather than what its name says.
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		fmt.Fprintf(errOut, "keryx drill: %v\n", err)
+		return "", "", 4
+	}
 	if mustBeThrowaway {
 		if err := safeStateDir(stateDir); err != nil {
 			fmt.Fprintf(errOut, "keryx drill: %v\n", err)
@@ -136,10 +142,6 @@ func drillPaths(errOut io.Writer, mustBeThrowaway bool) (stateDir, authPath stri
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
-		fmt.Fprintf(errOut, "keryx drill: %v\n", err)
-		return "", "", 4
-	}
-	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		fmt.Fprintf(errOut, "keryx drill: %v\n", err)
 		return "", "", 4
 	}
@@ -186,18 +188,31 @@ func loopbackURL(raw string) error {
 // safeStateDir refuses a state directory that is not inside the system temp dir.
 // The drill writes a journal and a high-water witness; either one outside a
 // throwaway directory can outlive the drill and confuse the real daemon.
+//
+// Both sides are resolved through symlinks first. A link under /tmp pointing at
+// a real directory passes a lexical check and writes wherever it points, which
+// is the one way "under the temp dir" can be a lie. On a machine where /tmp is
+// itself a link (macOS), resolving only the argument would refuse every drill.
 func safeStateDir(dir string) error {
 	abs, err := filepath.Abs(dir)
 	if err != nil {
 		return err
 	}
+	real, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return fmt.Errorf("KERYX_STATE_DIR %q cannot be resolved: %v", dir, err)
+	}
 	tmp, err := filepath.Abs(os.TempDir())
 	if err != nil {
 		return err
 	}
-	rel, err := filepath.Rel(tmp, abs)
+	tmpReal, err := filepath.EvalSymlinks(tmp)
+	if err != nil {
+		tmpReal = tmp
+	}
+	rel, err := filepath.Rel(tmpReal, real)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return fmt.Errorf("KERYX_STATE_DIR %q is not under %s; a drill's state must be throwaway", dir, tmp)
+		return fmt.Errorf("KERYX_STATE_DIR %q is not under %s; a drill's state must be throwaway", dir, tmpReal)
 	}
 	return nil
 }
@@ -233,14 +248,21 @@ func snapshot(command string, r *cred.Refresher, outcome cred.Outcome, err error
 	return snap
 }
 
-// drillExit maps the refresh errors onto PLAN.md §7's codes. The default is 2,
-// not 5: an outcome this command cannot classify needs a human, and restarting
-// into a second POST is the one thing that can revoke the chain.
+// drillExit maps the refresh errors onto PLAN.md §7's codes.
+//
+// 5 is "safe for a manager to try again": a lock, a journal another process is
+// resolving, or a refusal that provably spent nothing (a 5xx before the grant, a
+// 403 from the edge). 2 is "a human decides": the outcome is unknown, the
+// credential is absent, or the portal refused the grant. The default is 2, not
+// 5, because restarting into a second POST is the one thing that revokes a
+// chain, and an error this command cannot classify might be exactly that.
 func drillExit(err error) int {
 	switch {
 	case err == nil:
 		return 0
-	case errors.Is(err, cred.ErrLocked), errors.Is(err, cred.ErrJournalPending):
+	case errors.Is(err, cred.ErrLocked),
+		errors.Is(err, cred.ErrJournalPending),
+		errors.Is(err, cred.ErrRetryable):
 		return 5
 	default:
 		return 2

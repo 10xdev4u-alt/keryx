@@ -75,7 +75,9 @@ runs beside a live credential and its output ends up in issues.
 ```
 
 `posts` counts every POST that reached the endpoint, including rejected ones. A drill asserts on this
-number, not on a log line. The fingerprints are `cred.Fingerprint` of the pair the stub holds, so a
+number, not on a log line, but it is not the signal that the rotation happened: the counter moves when
+the request is received, before the mode is consulted. A row that must kill after the rotation waits
+for `refresh_fp` to change. The fingerprints are `cred.Fingerprint` of the pair the stub holds, so a
 drill can compare them with the authority's own fingerprint without decoding anything.
 
 `GET /drill/mode?mode=…` switches mid-run and answers the same JSON; an unknown name is a 400 that

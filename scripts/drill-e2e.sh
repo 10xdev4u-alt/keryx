@@ -82,9 +82,16 @@ await_pause() {
   no "no pause line appeared; run.log: $(cat "$D/run.log" 2>/dev/null)"
   return 1
 }
-await_posts() {
-  for _ in $(seq 1 300); do [ "$(posts)" -ge "$1" ] && return 0; sleep 0.02; done
-  no "the stub never reached posts=$1"
+# The counter moves when the request arrives, which is before the rotation. A
+# row that kills on `posts` alone can therefore kill before the stub rotated and
+# prove nothing, so case 2b waits for the fingerprint itself.
+await_rotated() {
+  for _ in $(seq 1 300); do
+    ROTATED=$(sfield refresh_fp)
+    if [ -n "$ROTATED" ] && [ "$ROTATED" != "$F0" ]; then return 0; fi
+    sleep 0.02
+  done
+  no "the stub never rotated: refresh_fp is still $F0"
   return 1
 }
 kill_it() { kill -9 "$child"; wait "$child" 2>/dev/null; }
@@ -152,15 +159,17 @@ pristine
 F0=$(fp)
 mode hang
 start_refresh
-await_posts 1 || true
+await_rotated || true
 check "2b at kill: posts" 1 "$(posts)"
-check "2b at kill: the stub holds a token no file has" "true" "$([ "$(sfield refresh_fp)" != "$F0" ] && echo true)"
+check "2b at kill: the stub rotated away from F0" true "$([ "$ROTATED" != "$F0" ] && echo true)"
+check "2b at kill: the stub's fingerprint is one" "sha256:" "$(printf '%s' "$ROTATED" | cut -c1-7)"
 kill_it
 check "2b after kill: phase" sent "$(phase)"
 check "2b after kill: fp is still F0" "$F0" "$(fp)"
 check "2b boot exit (human action)" 2 "$(boot_exit)"
 check "2b after boot: posts" 1 "$(posts)"
 check "2b after boot: phase" sent "$(phase)"
+check "2b after boot: the stub still holds the token no file has" "$ROTATED" "$(sfield refresh_fp)"
 check "2b after boot: revoked" false "$(sfield revoked)"
 
 # ---- 3 ------------------------------------------------------------------------

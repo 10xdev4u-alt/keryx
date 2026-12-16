@@ -207,3 +207,62 @@ func TestDrillNeedsAStateDir(t *testing.T) {
 		})
 	}
 }
+
+// TestDrillRefreshOnA500IsRestartable: a refusal that provably spent nothing is
+// a retry, not a page. The authority must not move, and the exit code has to say
+// "restart" rather than "a human decides".
+func TestDrillRefreshOnA500IsRestartable(t *testing.T) {
+	home, state := drillHome(t, "seed-access", "seed-refresh")
+	s := drill.New()
+	defer s.Close()
+	s.Seed("seed-access", "seed-refresh")
+	s.SetMode(drill.Answer500)
+
+	code, out := runDrillArgs(t, "refresh", "--drill", "--portal-url", s.URL(), "--json")
+	if code != 5 {
+		t.Fatalf("exit = %d, want 5 (restartable, nothing was spent): %q", code, out)
+	}
+	if posts := s.Posts(); posts != 1 {
+		t.Fatalf("POSTs = %d, want 1", posts)
+	}
+	if s.Revoked() {
+		t.Fatalf("the chain was revoked by a refusal that does not rotate")
+	}
+	c, err := cred.Read(authPath(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.RefreshToken != "seed-refresh" || c.EpochSet {
+		t.Fatalf("a 500 changed the authority: refresh=%q epoch_set=%v", c.RefreshToken, c.EpochSet)
+	}
+	if _, err := os.Stat(filepath.Join(state, "refresh-inflight.json")); !os.IsNotExist(err) {
+		t.Fatalf("the journal survived a refusal that does not rotate: %v", err)
+	}
+}
+
+func TestDrillStateDirResolution(t *testing.T) {
+	dir := t.TempDir()
+
+	link := filepath.Join(dir, "link-to-etc")
+	if err := os.Symlink("/etc", link); err != nil {
+		t.Skipf("cannot create a symlink here: %v", err)
+	}
+	// A link under the temp dir that points outside it passes every lexical
+	// check and writes where it points.
+	if err := safeStateDir(link); err == nil {
+		t.Fatalf("safeStateDir(%q) = nil, want a refusal: it resolves to %q", link, "/etc")
+	}
+
+	// The same shape, but the target is genuinely throwaway, is allowed.
+	real := filepath.Join(dir, "real-state")
+	good := filepath.Join(dir, "link-to-real")
+	if err := os.MkdirAll(real, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(real, good); err != nil {
+		t.Fatal(err)
+	}
+	if err := safeStateDir(good); err != nil {
+		t.Fatalf("safeStateDir(%q) = %v, want nil", good, err)
+	}
+}
