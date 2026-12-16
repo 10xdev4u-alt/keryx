@@ -1,30 +1,33 @@
 # Run the crash drill
 
 You are proving one claim: a Keryx process killed at any of four instants leaves a state that the
-next start resolves without a second POST to `/api/oauth/token`. Issue #10; the code that runs the
-drill lands separately.
+next start resolves without a second POST to `/api/oauth/token`. Issue #10; the `keryx drill` code
+that runs the cases lands separately.
 
 What the drill cannot prove is the interval between the portal's answer and the durable `answered`
 journal. [credential.md](../subsystems/credential.md) states that window and why no file closes it.
 A kill inside it loses the rotated token, and the drill has no case for it because no runbook action
 can make it correct.
 
-Everything here runs against the stub portal in `internal/drill/` (#9), on a temporary `HOME`, in a
-temporary state directory. **No case touches `portal.nousresearch.com`.** `AGENTS.md` forbids the
-real portal without `--drill` and a temporary state directory, and exit 4 is the code that refuses a
-drill whose state directory it does not consider safe ([PLAN.md §7](../plan/PLAN.md)).
+Everything here runs against the stub portal in `internal/drill/` (#34), on a temporary `HOME`, in a
+temporary state directory. **No case touches `portal.nousresearch.com`.** `AGENTS.md` forbids the real
+portal without `--drill` and a temporary state directory, and exit 4 is the code that refuses a drill
+whose state directory it does not consider safe ([PLAN.md §7](../plan/PLAN.md)).
 
 The three facts from [credential.md](../subsystems/credential.md) govern every row: the stored
-`access_token` is the inference bearer, refresh tokens are single-use and rotate, and the only copy
-of a rotated token after the answer is in memory.
+`access_token` is the inference bearer, refresh tokens are single-use and rotate, and the only copy of
+a rotated token after the answer is in memory.
 
 ## Before the first case
 
-The stub must be built and the binary must be at `dist/keryx`.
+Build from the main checkout, not from an agent's worktree: a drill proves what `main` does, and a
+branch-local binary proves the branch. This page needs #34 merged, because `dist/stubd` comes from
+`internal/drill/stubd`.
 
 ```sh
-cd ~/src/keryx-capy
+cd ~/src/keryx
 make build
+go build -o dist/stubd ./internal/drill/stubd
 ```
 
 Create the sandbox. `HOME` is what makes `~/.hermes` and `~/.local/state` temporary; `KERYX_STATE_DIR`
@@ -42,8 +45,8 @@ sha256sum ~/.hermes/auth.json > "$DRILL/real-auth.sum"
 ```
 
 That copy carries a live refresh token, which is the only reason to record the real file's checksum
-first: at the end, `sha256sum -c "$DRILL/real-auth.sum"` must still pass. If the checksum changes,
-you skipped the sandbox and the section [If a drill touches the real credential](#if-a-drill-touches-the-real-credential)
+first: at the end, `sha256sum -c "$DRILL/real-auth.sum"` must still pass. If the checksum changes, you
+skipped the sandbox and the section [If a drill touches the real credential](#if-a-drill-touches-the-real-credential)
 is now your problem. Never copy `auth.json` into the repository, and use a spare credential if you
 have one.
 
@@ -67,26 +70,52 @@ case "$AUTH" in "$DRILL"/*) echo "authority inside the sandbox";; *) echo "STOP:
 
 Neither line may say `STOP`.
 
-Load the four readers used by every assertion below.
+## The stub, and the readers used by every assertion
+
+The stub is a separate process on purpose: the drill kills the client, so the thing counting POSTs has
+to outlive it. It is seeded from the authority under test, and it prints one JSON line carrying its
+URL and two fingerprints.
 
 ```sh
-fp()    { jq -r '.providers.nous.refresh_token' "$AUTH" | tr -d '\n' | sha256sum | cut -c1-16 | sed 's/^/sha256:/'; }
-epoch() { jq -r '.providers.nous.credential_epoch // "absent"' "$AUTH"; }
-phase() { jq -r '.phase' "$KERYX_STATE_DIR/refresh-inflight.json" 2>/dev/null || echo none; }
-posts() { wc -l < "$KERYX_STATE_DIR/stub/posts.log" 2>/dev/null || echo 0; }
+stop_stub() {
+  if [ -n "$stubpid" ]; then kill "$stubpid" 2>/dev/null; wait "$stubpid" 2>/dev/null; fi
+}
+start_stub() {
+  stop_stub
+  : > "$DRILL/stub.json"
+  ./dist/stubd -addr 127.0.0.1:8687 -mode rotate -seed-from "$AUTH" > "$DRILL/stub.json" 2>&1 &
+  stubpid=$!
+  until [ -s "$DRILL/stub.json" ]; do sleep 0.05; done
+  STUB="$(jq -r .url "$DRILL/stub.json")"
+}
 ```
 
-`fp` is the same value as the journal's `refresh_fingerprint` and the witness's
+`GET /drill/state` is the assertion surface, not a log line someone has to believe. Every reader below
+goes through it.
+
+```sh
+fp()        { jq -r '.providers.nous.refresh_token' "$AUTH" | tr -d '\n' | sha256sum | cut -c1-16 | sed 's/^/sha256:/'; }
+access_fp() { jq -r '.providers.nous.access_token'  "$AUTH" | tr -d '\n' | sha256sum | cut -c1-16 | sed 's/^/sha256:/'; }
+epoch()     { jq -r '.providers.nous.credential_epoch // "absent"' "$AUTH"; }
+phase()     { jq -r '.phase' "$KERYX_STATE_DIR/refresh-inflight.json" 2>/dev/null || echo none; }
+stub()      { curl -fsS "$STUB/drill/state"; }
+posts()     { stub | jq -r .posts; }
+sfield()    { stub | jq -r ".$1"; }
+mode()      { curl -fsS "$STUB/drill/mode?mode=$1" > /dev/null; }
+```
+
+`fp` computes the same value the stub puts in `refresh_fp` and the journal puts in
 `refresh_fingerprint`: the first eight bytes of the SHA-256 of the token, prefixed `sha256:`
 (`Fingerprint` in `internal/cred/refresh.go`). It is a fingerprint, not the token, and it is safe to
-paste into a PR.
+paste into a PR. Where a row compares `fp()` with `sfield refresh_fp`, the authority and the portal
+agree on which token is current without either being printed.
 
 ## The seam that makes a kill deterministic
 
-A kill at "just after the journal" is not something you can time by hand. `internal/cred` gets one
-hook for it: when `KERYX_DRILL_PAUSE` names a point and the process is a drill, it writes one line to
-stderr and blocks until it is killed. It cannot skip a write, reorder one, or return early; waiting is
-the only thing it does, so a drill with the hook is a drill without it, at a chosen instant.
+A kill at "just after the journal" is not something you can time by hand. `internal/cred` gets one hook
+for it: when `KERYX_DRILL_PAUSE` names a point and the process is a drill, it writes one line to stderr
+and blocks until it is killed. It cannot skip a write, reorder one, or return early; waiting is the
+only thing it does, so a drill with the hook is a drill without it, at a chosen instant.
 
 | `KERYX_DRILL_PAUSE` | Where it blocks | What is already durable |
 |---|---|---|
@@ -107,10 +136,13 @@ until grep -q 'drill pause' "$DRILL/run.log" 2>/dev/null; do sleep 0.05; done
 
 The hook is a test-only seam and the guard has to allow it. `internal/guard/guard.go` fails the build
 when anything outside a `_test.go` file *assigns* one of the names in `seamNames`
-(`RuleSeamTestOnly`). Reading `KERYX_DRILL_PAUSE` inside `internal/cred` is a read, not an
-assignment, so the guard allows this seam as written. If the code half instead exposes an assignable
-`drillPause` variable so table tests can drive the same point, that name must join `seamNames` in the
-same change, or a production assignment could make the seam a no-op and no test would notice.
+(`RuleSeamTestOnly`). Reading `KERYX_DRILL_PAUSE` inside `internal/cred` is a read, not an assignment,
+so the guard allows this seam as written. If the code half instead exposes an assignable `drillPause`
+variable so table tests can drive the same point, that name must join `seamNames` in the same change,
+or a production assignment could make the seam a no-op and no test would notice.
+
+A test that drives the seam against the stub lives in `package cred_test`, not `package cred`: the stub
+imports `internal/cred` for `Fingerprint`, and Go refuses a test binary that would need both.
 
 ## The cases
 
@@ -119,50 +151,55 @@ stub issues first. Run one case at a time from a pristine copy.
 
 | # | What you kill, and where | On disk at that instant | Next start must | Assertion | If the code is wrong |
 |---|---|---|---|---|---|
-| 1 | `KERYX_DRILL_PAUSE=before-sent-journal`, stub `ok`; kill when the pause line appears | No journal. `auth.json` is the copy: epoch `E`, fingerprint `F0`, no `.bak`, no witness file. The stub has seen nothing | Nothing to resolve. A forced refresh is allowed and POSTs once | `posts()=1`, `epoch()=E+1`, `fp()=F1`, `phase()=none` | The request left without its journal: the next start has no evidence and POSTs again, and the second redemption of `F0` is `refresh_token_reused`, which revokes the chain |
-| 2a | `KERYX_DRILL_PAUSE=after-sent-journal`, stub `ok`; kill when the pause line appears | Journal `{phase: sent, epoch: E, refresh_fingerprint: F0}`. `auth.json` untouched at `E`/`F0`. No `.bak`. The stub has seen nothing, so `F0` is unspent | Refuse to POST and report `unknown`. Keep the journal, serve the unexpired access token | `posts()=0`, `phase()=sent`, `epoch()=E`, `fp()=F0` | A POST while the file says `sent`. Here the token was unspent and the harm is invisible, which is why 2b is the row that matters |
-| 2b | Stub `rotate-then-hang`, no pause; kill when the stub's POST line appears, before its answer can arrive | Journal `{phase: sent}`, epoch `E`, `F0`. `auth.json` untouched. The stub has spent `F0` and holds the rotation nobody received | Identical to 2a: refuse, `unknown`, no POST, serve the unexpired access token | `posts()=1`, `phase()=sent`, `epoch()=E`, `fp()=F0` | A second POST of `F0`: the portal answers `refresh_token_reused`, marks the chain revoked, and both tokens die, the spent one and the one no file kept. This is the failure the journal exists for |
-| 3 | `KERYX_DRILL_PAUSE=after-answered-journal`, stub `ok` | Journal `{phase: answered, status: 200, body: <the token answer>}`, epoch `E`, `F0`. `auth.json` untouched at `E`/`F0`. No `.bak` | Replay the journaled answer: write epoch `E+1` with `F1`, unlink the journal. No POST | `posts()=1`, `phase()=none`, `epoch()=E+1`, `fp()=F1` | Either a POST that ignores the answer, which redeems `F0` twice, or the answer applied twice, which lands at `E+2` with a token already spent |
-| 4 | `KERYX_DRILL_PAUSE=mid-authority-write`, stub `ok` | Journal `answered`. `.bak` holds the pre-drill file (`E`, `F0`). `auth.json` still `E`/`F0`. A `.keryx-*` temp beside `auth.json` holds the complete `E+1`/`F1` document | Same as 3: replay the journal, write, unlink | `posts()=1`, `phase()=none`, `epoch()=E+1`, `fp()=F1`, `.bak` epoch `E` | The authority durable before its journal: a kill here loses the rotated token with no record, the next start sees `E` and POSTs a spent token |
-| C | Nothing is killed. Stub `ok`, one refresh, then a second refresh | After the first: epoch `E+1`, `F1`, no journal, one POST logged | The second refresh redeems `F1`, the token the first one wrote | `posts()=2`, `epoch()=E+2`, `fp()=F2`, and line 2 of `posts.log` carries `F1` as `refresh_fingerprint` | Two POSTs for one refresh, or a second refresh that presents `F0`, which the first one already spent. A red control means every green row above is meaningless |
+| 1 | `KERYX_DRILL_PAUSE=before-sent-journal`, stub `rotate`; kill when the pause line appears | No journal. `auth.json` is the copy: epoch `E`, fingerprint `F0`, no `.bak`, no witness file. The stub has seen nothing (`posts()=0`) | Nothing to resolve. A forced refresh is allowed and POSTs once | `posts()=1`, `epoch()=E+1`, `fp()=F1` and equals `sfield refresh_fp`, `access_fp()` equals `sfield access_fp`, `phase()=none` | The request left without its journal: the next start has no evidence and POSTs again, and the second redemption of `F0` is `refresh_token_reused`, which revokes the chain |
+| 2a | `KERYX_DRILL_PAUSE=after-sent-journal`, stub `rotate`; kill when the pause line appears | Journal `{phase: sent, epoch: E, refresh_fingerprint: F0}`. `auth.json` untouched at `E`/`F0`. No `.bak`. The stub has not rotated, so `F0` is unspent and `sfield refresh_fp` is still `F0` | Refuse to POST and report `unknown`. Keep the journal, serve the unexpired access token | `posts()=0`, `phase()=sent`, `epoch()=E`, `fp()=F0`, `sfield revoked=false` | A POST while the file says `sent`. Here the token was unspent and the harm is invisible, which is why 2b is the row that matters |
+| 2b | Stub `hang`, no pause; kill once `posts()` is 1, before the answer can arrive | Journal `{phase: sent}`, epoch `E`, `F0`. `auth.json` untouched. The stub has rotated and holds `F1`, which no file on disk has | Identical to 2a: refuse, `unknown`, no POST, serve the unexpired access token | `posts()=1`, `phase()=sent`, `epoch()=E`, `fp()=F0`, `sfield refresh_fp` is `F1`, `sfield revoked=false` | A second POST of `F0`: the stub answers `refresh_token_reused`, sets `revoked`, and both tokens die, the spent one and the one no file kept. This is the failure the journal exists for |
+| 3 | `KERYX_DRILL_PAUSE=after-answered-journal`, stub `rotate` | Journal `{phase: answered, status: 200, body: <the token answer>}`, epoch `E`, `F0`. `auth.json` untouched at `E`/`F0`. No `.bak` | Replay the journaled answer: write epoch `E+1` with `F1`, unlink the journal. No POST | `posts()=1`, `phase()=none`, `epoch()=E+1`, `fp()=F1` and equals `sfield refresh_fp`, `access_fp()` equals `sfield access_fp` | Either a POST that ignores the answer, which redeems `F0` twice, or the answer applied twice, which lands at `E+2` with a token already spent |
+| 4 | `KERYX_DRILL_PAUSE=mid-authority-write`, stub `rotate` | Journal `answered`. `.bak` holds the pre-drill file (`E`, `F0`). `auth.json` still `E`/`F0`. A `.keryx-*` temp beside `auth.json` holds the complete `E+1`/`F1` document | Same as 3: replay the journal, write, unlink | `posts()=1`, `phase()=none`, `epoch()=E+1`, `fp()=F1`, `.bak` epoch `E`, `access_fp()` equals `sfield access_fp` | The authority durable before its journal: a kill here loses the rotated token with no record, the next start sees `E` and POSTs a spent token |
+| C | Nothing is killed. Stub `rotate`, one refresh, then a second refresh | After the first: epoch `E+1`, `F1`, no journal, `posts()=1` | The second refresh redeems `F1`, the token the first one wrote | `posts()=2`, `epoch()=E+2`, `fp()` equals `sfield refresh_fp` at `F2`, `sfield revoked=false` | Two POSTs for one refresh, or a second refresh that presents `F0`, which the first one already spent. A red control means every green row above is meaningless |
 
 Row 1's next start is a refresh, because there is no journal to replay and the point is that nothing
 blocks the POST. Every other row's next start is the boot path.
 
 Rows 2a and 2b leave the same files and need opposite recovery advice, so keep them apart. In 2a the
-stub's log is empty and proves the POST never left, which means the journal is the only thing blocking
-a refresh of an unspent token; in the drill you may delete `refresh-inflight.json` and carry on. In
-2b the log has one line and proves the opposite. Against a real portal you cannot prove either, which
-is why the runbook's answer is the same for both: keep the file and wait for the access token to
-expire. Do not teach yourself "delete the journal" in the drill and then use it at 2am.
+stub's `refresh_fp` still equals `F0` and proves the POST never rotated anything, which means the
+journal is the only thing blocking a refresh of an unspent token; in the drill you may delete
+`refresh-inflight.json` and carry on. In 2b `refresh_fp` is `F1` and proves the opposite. Against a
+real portal you cannot prove either, which is why the runbook's answer is the same for both: keep the
+file and wait for the access token to expire. Do not teach yourself "delete the journal" in the drill
+and then use it at 2am.
 
 ## Run one case
 
-1. Reset to the pre-drill state. Each case starts from the copy and an empty stub.
+1. Reset to the pre-drill state. Each case starts from the copy and a fresh stub, which also resets
+`posts()` to zero.
 
 ```sh
-rm -rf "$KERYX_STATE_DIR/stub" "$KERYX_STATE_DIR/refresh-inflight.json" "$KERYX_STATE_DIR/credential-epoch"
+rm -rf "$KERYX_STATE_DIR/refresh-inflight.json" "$KERYX_STATE_DIR/credential-epoch"
 cp ~/.hermes/auth.json "$AUTH"
+start_stub
 E="$(epoch)"; F0="$(fp)"
 ```
 
-2. Start the refresh with the case's pause and stub mode, in the background, logging to one file.
+2. Start the refresh with the case's pause, pointed at the stub, in the background, logging to one
+file. Case 2b sets the stub's mode instead of a pause.
 
 ```sh
+mode hang   # case 2b only; the other cases use the stub's `rotate`, which start_stub set
 HOME="$DRILL_HOME" KERYX_DRILL_PAUSE=after-sent-journal \
-  ./dist/keryx drill refresh --stub ok >"$DRILL/run.log" 2>&1 &
+  ./dist/keryx drill refresh --drill --portal-url "$STUB" >"$DRILL/run.log" 2>&1 &
 pid=$!
 ```
 
-3. Wait for the instant. With a pause, wait for its line. For case 2b, wait for the stub to log the
-POST, which it does before it rotates and hangs.
+3. Wait for the instant. With a pause, wait for its line. For case 2b, wait for the counter, because a
+stub in `hang` has rotated by the time `posts` is one.
 
 ```sh
 until grep -q 'drill pause' "$DRILL/run.log"; do sleep 0.05; done
 ```
 
 ```sh
-until [ -s "$KERYX_STATE_DIR/stub/posts.log" ]; do sleep 0.05; done
+until [ "$(posts)" -ge 1 ]; do sleep 0.05; done
 ```
 
 4. Kill it with `SIGKILL`, so no deferred cleanup runs and nothing is flushed on the way out.
@@ -171,11 +208,11 @@ until [ -s "$KERYX_STATE_DIR/stub/posts.log" ]; do sleep 0.05; done
 kill -9 "$pid"; wait "$pid" 2>/dev/null
 ```
 
-5. Read the disk and compare it with the row's third column. A disagreement here is a finding even if
-the next start recovers.
+5. Read the disk and the stub, and compare them with the row's third column. A disagreement here is a
+finding even if the next start recovers.
 
 ```sh
-phase(); epoch(); fp(); posts()
+phase(); epoch(); fp(); posts(); sfield refresh_fp; sfield revoked
 ls "$DRILL_HOME/.hermes"
 ```
 
@@ -188,13 +225,13 @@ HOME="$DRILL_HOME" ./dist/keryx drill boot --json | jq .
 `drill boot` is the boot path and nothing else: it runs the same `Replay()` that `keryx serve` runs
 before it listens, prints the status snapshot, and exits. Rows 2a, 2b, 3 and 4 assert that the POST
 count did not move across it. An unresolved `sent` journal makes the run exit non-zero after it
-prints; the assertion is on the JSON and on the counter, not on the exit code, because the mapping
-from `ErrUnknownOutcome` to a code is not written yet.
+prints; the assertion is on the JSON and on the counter, not on the exit code, because the mapping from
+`ErrUnknownOutcome` to a code is not written yet.
 
 7. For row 1, the next start is the refresh itself.
 
 ```sh
-HOME="$DRILL_HOME" ./dist/keryx drill refresh --stub ok; echo "exit $?"
+HOME="$DRILL_HOME" ./dist/keryx drill refresh --drill --portal-url "$STUB"; echo "exit $?"
 epoch(); fp(); posts(); phase()
 ```
 
@@ -203,58 +240,61 @@ epoch(); fp(); posts(); phase()
 Run it first, on a fresh sandbox, before any kill. If it fails, the drill is not measuring anything.
 
 ```sh
-rm -rf "$KERYX_STATE_DIR/stub" "$KERYX_STATE_DIR/refresh-inflight.json" "$KERYX_STATE_DIR/credential-epoch"
+rm -rf "$KERYX_STATE_DIR/refresh-inflight.json" "$KERYX_STATE_DIR/credential-epoch"
 cp ~/.hermes/auth.json "$AUTH"
-HOME="$DRILL_HOME" ./dist/keryx drill refresh --stub ok; echo "exit $?"
-epoch(); fp(); posts(); phase()
-HOME="$DRILL_HOME" ./dist/keryx drill refresh --stub ok; echo "exit $?"
-epoch(); fp(); posts()
-jq -r '.refresh_fingerprint' "$KERYX_STATE_DIR/stub/posts.log"
+start_stub
+E="$(epoch)"
+HOME="$DRILL_HOME" ./dist/keryx drill refresh --drill --portal-url "$STUB"; echo "exit $?"
+epoch(); fp(); posts(); sfield refresh_fp
+HOME="$DRILL_HOME" ./dist/keryx drill refresh --drill --portal-url "$STUB"; echo "exit $?"
+epoch(); fp(); posts(); sfield refresh_fp; sfield revoked
 ```
 
-Expect both exits `0`, `posts()` at 2, `epoch()` at `E+2`, and the second line of the log carrying
-the fingerprint of the token the first refresh wrote, which is `fp()` measured between the two runs.
-That value is what proves the second redemption used the rotated token rather than the one it
-replaced.
+Expect both exits `0`, `posts()` at 2, `epoch()` at `E+2`, and after each run `fp()` equal to
+`sfield refresh_fp`. The second run is the one that matters: if it had presented `F0`, the stub would
+have answered `refresh_token_reused`, set `revoked`, and the exit would not be `0`. Equal fingerprints
+after two POSTs are the proof that the second redemption used the token the first one wrote.
 
 ## The stub's modes
 
-Each mode is one line of the stub's contract from #9. The table uses `ok` and `rotate-then-hang`; the
-rest reproduce the classification in [credential.md](../subsystems/credential.md) and belong in the
-same drill because a rejection that survives a restart is the latch that `LESSONS.md` records.
+The vocabulary is the stub's, from `internal/drill/stub.go` and `docs/subsystems/drill.md` (#34):
+`rotate`, `500`, `500after`, `428`, `edge403`, `deny403`, `hang`. `mode <name>` switches it mid-run,
+which is how one stubd can rotate once and then refuse.
 
-| `--stub` | What it answers | What it proves after a restart |
+| Mode | Rotates | What it is for |
 |---|---|---|
-| `ok` | 200 with a rotated refresh token | the happy path and every journal replay |
-| `rotate-then-hang` | spends the token, then holds the response past the 75 s deadline | `sent` is unknown, not "not sent" |
-| `500` | 500, no rotation | `ErrRetryable`, journal unlinked, the next tick may POST |
-| `403` | 403 with no `error` key and no `x-vercel-mitigated` | `invalid_grant`, terminal: sign in, do not retry |
-| `403-mitigated` | 403 with `x-vercel-mitigated` | retryable: the edge, not the grant, so the credential is kept |
-| `428` | 428 | stop the design, not retry |
+| `rotate` | yes | cases 1, 3, 4 and the control |
+| `hang` | yes | case 2b: the rotation happened and the answer never arrives |
+| `500` | no | refused, token still good: `ErrRetryable`, the next tick may POST |
+| `500after` | **yes** | the 5xx that arrives after the grant was spent. See the warning below |
+| `edge403` | no | the edge refused: `x-vercel-mitigated`, retryable, keep the credential |
+| `deny403` | no | the grant refused: terminal, sign in, never retry |
+| `428` | no | a kill criterion, not a retry. Tracked as #35 |
 
-The journal must be gone after each of these, which is what stops a rejection from outliving the
-sign-in that fixes it. Recorded, not asserted: `terminalOrRetryable` in `refresh.go` returns
-`ErrRetryable` for a 428 today, while [PLAN.md §11](../plan/PLAN.md) and
-[code-standards.md](../code-standards.md) call a 428 a kill criterion. The drill should not encode
-either answer until the code half decides, so the 428 row has no assertion here.
+The journal must be gone after a refusal, and that is correct only because the four refusing modes do
+not rotate. `500after` rotates and then answers 500, and Keryx unlinks the journal for any non-200
+(`internal/cred/refresh.go`), then returns `ErrRetryable`. So **a drill on `500after` is expected to
+fail today**: the next refresh re-posts the spent token, the stub sets `revoked`, and the chain is
+dead. That is the defect the mode exists to show, filed as #36. Do not write a #10 case that assumes
+the journal already covers a non-200 answer, and do not treat a red `500after` run as a drill bug.
 
 ## What a red row means
 
-A row is red when the next start POSTs a second time, when it applies an answer twice, or when the
-disk state at the kill does not match its row. Do not retry the drill to see whether it goes green:
-an extra POST is the action that spends the token, and the second one in a chain is the one that
-revokes it.
+A row is red when the next start POSTs a second time, when it applies an answer twice, or when the disk
+state at the kill does not match its row. Do not retry the drill to see whether it goes green: an extra
+POST is the action that spends the token, and the second one in a chain is the one that revokes it.
 
 Stop the run, keep `$DRILL` as it is, and open a bug with `keryx status --json`, the row number, the
-`posts.log` lines, and the journal file. The journal body is credential material under the `answered`
+`/drill/state` line, and the journal file. The journal body is credential material under the `answered`
 phase, so paste the phase and the `refresh_fingerprint`, not the `body`.
 
 ## Cleaning up
 
 ```sh
+stop_stub
 sha256sum -c "$DRILL/real-auth.sum"
 rm -rf "$DRILL"
-unset DRILL DRILL_HOME KERYX_STATE_DIR AUTH
+unset DRILL DRILL_HOME KERYX_STATE_DIR AUTH STUB stubpid
 ```
 
 The checksum check is the one step that proves the drill stayed in its sandbox.
@@ -267,38 +307,36 @@ with the directory.
 ls ~/.hermes/.keryx-* 2>/dev/null
 ```
 
-Anything that prints is a temp file from a run that escaped the sandbox: check the checksum above,
-then delete the file once no `keryx` process is running. A `.keryx-*` file is an unfinished write that
-is never referenced by name, so removing it loses nothing.
+Anything that prints is a temp file from a run that escaped the sandbox: check the checksum above, then
+delete the file once no `keryx` process is running. A `.keryx-*` file is an unfinished write that is
+never referenced by name, so removing it loses nothing.
 
 ## If a drill touches the real credential
 
 The symptom is a refresh whose POST reached `portal.nousresearch.com`, which means the drill was
 missing `--drill`, its sandbox, or both. Assume the chain is spent.
 
-1. Stop Keryx and do not restart it. A restart is another boot path reading a journal it did not
-   write.
-2. Do not restore `auth.json.bak` (see below), do not re-run the refresh, and do not run
-   `hermes update`, `hermes setup`, or `hermes pm install`.
+1. Stop Keryx and do not restart it. A restart is another boot path reading a journal it did not write.
+2. Do not restore `auth.json.bak` (see below), do not re-run the refresh, and do not run `hermes
+   update`, `hermes setup`, or `hermes pm install`.
 3. Re-sign-in. The device flow in [PLAN.md §8](../plan/PLAN.md) mints a new token without a working
    CLI, and `keryx login` does the same once M2 lands.
-4. Delete the drill directory. If a real POST happened, its `answered` journal body holds a real
-   access token, so overwrite that file before you remove the tree: `: > "$KERYX_STATE_DIR/refresh-inflight.json"`,
-   then `rm -rf "$DRILL"`.
+4. Delete the drill directory. If a real POST happened, its `answered` journal body holds a real access
+   token, so overwrite that file before you remove the tree:
+   `: > "$KERYX_STATE_DIR/refresh-inflight.json"`, then `rm -rf "$DRILL"`.
 
 The old refresh token is not recoverable from any file on disk once it was spent. That is the
-unclosable window from [credential.md](../subsystems/credential.md), and a re-login is the whole
-remedy.
+unclosable window from [credential.md](../subsystems/credential.md), and a re-login is the whole remedy.
 
 ## The `.bak` rule
 
 Never restore an `auth.json.bak` that predates the first Keryx write. Re-sign-in instead.
 
-The reason, once: a `.bak` from before the first Keryx write holds the chain's previous refresh
-token, which that first write already spent, so restoring it can only buy one doomed redemption.
+The reason, once: a `.bak` from before the first Keryx write holds the chain's previous refresh token,
+which that first write already spent, so restoring it can only buy one doomed redemption.
 
-You can tell which kind you have without reading Python: a pre-Keryx file has no `credential_epoch`
-in it.
+You can tell which kind you have without reading Python: a pre-Keryx file has no `credential_epoch` in
+it.
 
 ```sh
 jq -r '.providers.nous.credential_epoch // "absent"' ~/.hermes/auth.json.bak
@@ -311,15 +349,15 @@ carries the same chain's previous token and no epoch to compare.
 
 ## What is not verified here
 
-- `keryx drill refresh` and `keryx drill boot` do not exist yet. The flags, the stub modes and the
-  `KERYX_DRILL_PAUSE` names are the contract this page needs from the code half of #10 and #9.
-- `KERYX_STATE_DIR` is not read anywhere in the tree today. `Refresher.StateDir` is a struct field,
-  and `cmd/keryx` is still a usage stub.
-- The stub's `posts.log` and its persisted chain under `$KERYX_STATE_DIR/stub/` are requirements, not
-  observations. The stub in #9 is described as `httptest`, which dies with the process that hosts it,
-  so a POST count that must survive a `SIGKILL` has to be on disk.
+- `keryx drill refresh`, `keryx drill boot`, `--portal-url`, `KERYX_DRILL_PAUSE` and `KERYX_STATE_DIR`
+  do not exist in the tree. They are the contract this page needs from the code half of #10. The stub
+  side of every command is real as of #34.
+- The flag spelling for the portal URL. The stub prints its URL and `status` reports `portal_base_url`,
+  but nothing reads a URL back in yet, so `--portal-url` is a guess with the right shape.
 - The exit code for a `sent` journal at boot. [PLAN.md §7](../plan/PLAN.md) maps 0, 2, 3, 4 and 5 and
-  names neither `ErrUnknownOutcome` nor an `unknown` exit, and no code maps it yet, so the rows assert
-  on `drill boot --json` fields instead.
-- The derived `credential_pool.nous[0]` row. Replay and refresh do not touch it yet, so no row
-  asserts it.
+  names neither `ErrUnknownOutcome` nor an `unknown` exit, and no code maps it yet, so the rows assert on
+  `drill boot --json` fields instead.
+- The derived `credential_pool.nous[0]` row. Replay and refresh do not touch it yet, so no row asserts
+  it.
+- A kill during the `.bak` write inside `Write`. It shares case 3's outcome, because the journal is
+  `answered` and the authority is untouched, but no row runs it.
