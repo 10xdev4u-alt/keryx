@@ -210,7 +210,7 @@ func (r *Refresher) Refresh(ctx context.Context, why Why, failedAccessToken stri
 // same state a live Hermes process also mutates: without it the write can land
 // after a peer's, or the unlink can remove the only record of an applied answer.
 func (r *Refresher) Replay() (Outcome, error) {
-	if err := r.validate(); err != nil {
+	if err := r.validateStore(); err != nil {
 		return OutcomeNone, err
 	}
 	r.mu.Lock()
@@ -343,6 +343,7 @@ func (r *Refresher) resolveJournalLocked(disk Credential, atBoot bool) (Credenti
 // redeem performs the one POST, with the sent journal durable before the request
 // leaves and the answer durable before it is interpreted.
 func (r *Refresher) redeem(ctx context.Context, c Credential) (Credential, error) {
+	drillPause(PauseBeforeSentJournal)
 	if err := WriteJournal(r.journalPath(), Journal{
 		Phase:              PhaseSent,
 		Epoch:              c.Epoch,
@@ -354,6 +355,7 @@ func (r *Refresher) redeem(ctx context.Context, c Credential) (Credential, error
 		// call sees the journal and refuses to POST, which is the safe side.
 		return Credential{}, fmt.Errorf("%w: journal sent: %v", ErrRetryable, err)
 	}
+	drillPause(PauseAfterSentJournal)
 
 	status, header, body, err := r.post(ctx, c.RefreshToken)
 	if err != nil {
@@ -380,6 +382,12 @@ func (r *Refresher) redeem(ctx context.Context, c Credential) (Credential, error
 		Mitigated:          header.Get("x-vercel-mitigated"),
 	}
 	journalErr := WriteJournal(r.journalPath(), answer)
+	if status == http.StatusOK && journalErr == nil {
+		// The answer is durable and the authority is not: this is the instant a
+		// boot replays from. A paused non-200 would find nothing, because the
+		// journal is unlinked immediately below.
+		drillPause(PauseAfterAnsweredJournal)
+	}
 
 	if status != http.StatusOK {
 		if err := RemoveJournal(r.journalPath()); err != nil && journalErr == nil {
@@ -471,6 +479,19 @@ func (r *Refresher) highWaterPath() string {
 }
 
 func (r *Refresher) validate() error {
+	if err := r.validateStore(); err != nil {
+		return err
+	}
+	if r.PortalURL == "" {
+		return errors.New("cred: no portal URL")
+	}
+	return nil
+}
+
+// validateStore is validate minus the portal. Replay only reads the journal and
+// applies it, so it has nothing to POST to and does not need a portal URL — the
+// drill's boot path is the caller that relies on this.
+func (r *Refresher) validateStore() error {
 	if r.AuthPath == "" {
 		return errors.New("cred: no authority path")
 	}
@@ -478,9 +499,6 @@ func (r *Refresher) validate() error {
 		// A journal written into the current directory is a journal nobody will
 		// find and a re-POST nobody will prevent.
 		return errors.New("cred: no state directory for the refresh journal")
-	}
-	if r.PortalURL == "" {
-		return errors.New("cred: no portal URL")
 	}
 	return nil
 }

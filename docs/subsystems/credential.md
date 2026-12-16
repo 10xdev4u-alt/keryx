@@ -62,6 +62,36 @@ plan's jitter exists to break a herd, and one-owner means there is no herd. One 
 belongs to one authority; a second authority sharing it has a lower epoch and is refused with the
 same restore-shaped `ErrEpochRegressed` by design — the state dir is per daemon, not per user.
 
+## The drill seam, and the two commands that drive it
+
+A crash drill has to kill at a named instant, not one a human times. `internal/cred/drill.go` adds one
+hook for that:
+
+| `KERYX_DRILL_PAUSE` | Blocks in | Durable when it fires |
+|---|---|---|
+| `before-sent-journal` | `redeem()`, before the `sent` journal write | nothing |
+| `after-sent-journal` | `redeem()`, after `sent`, before the POST | journal `sent` |
+| `after-answered-journal` | `redeem()`, after a 200's `answered` journal, before the authority write | journal `answered` |
+| `mid-authority-write` | `writeFileAtomic()`, after the temp file's fsync, before the rename; `auth.json` only | `.bak`, the complete temp |
+
+The hook prints one stderr line and blocks until it is killed. It cannot skip a write, reorder one, or
+return early, and it is inert unless the environment names the point, so a process with the hook is a
+process without it at a chosen instant. `drillBlock` is the function it waits in, and that name is in
+the guard's `seamNames`: only a `_test.go` may replace it.
+
+Two commands exist for [the runbook](../runbook/drill.md) and refuse to be useful anywhere else:
+
+- `keryx drill refresh --drill --portal-url <loopback> [--json]` forces one refresh. Without `--drill`,
+  a loopback portal, or `KERYX_STATE_DIR` under the temp dir it exits 4: those are the checks between a
+  drill and the real token endpoint.
+- `keryx drill boot [--json]` runs `Replay()`. It takes no portal because `Replay` never POSTs, which is
+  why `validateStore` exists apart from `validate`: boot needs a journal to read and nothing to post
+  to.
+
+Both print fingerprints and an epoch, never a token, because the output goes into a run log. Exit codes
+follow [PLAN.md §7](../plan/PLAN.md): 0 done, 2 a human decides (`ErrUnknownOutcome`, `ErrAbsent`,
+terminal), 5 a lock or a journal another process holds.
+
 ## Invariants, one test each
 
 - No POST while a journal for the current credential is unresolved.
@@ -82,7 +112,8 @@ same restore-shaped `ErrEpochRegressed` by design — the state dir is per daemo
 
 Read the stale mirror. Mint a token from `/api/anonymous/token` (the account is not anonymous and
 never will be). Retry a terminal code. Refresh on a status read. Treat a missing file as an empty
-credential. Write when the authority does not parse. Treat a reset or timeout as "not sent".
+credential. Write when the authority does not parse. Treat a reset or timeout as "not sent". Send a
+drill refresh to a portal that is not loopback, or from a state directory that is not throwaway.
 
 ## Open window, stated honestly
 

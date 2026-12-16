@@ -1,0 +1,209 @@
+#!/usr/bin/env bash
+# The mechanical form of docs/runbook/drill.md: issue #10's four kill points, one
+# negative case that looks like one of them, and the positive control.
+#
+# Every row starts from a fake authority — never `~/.hermes/auth.json` — and a
+# fresh stub on an ephemeral port, so this spends nothing and touches no real
+# credential. It builds the two binaries from the working tree, so it proves the
+# tree it runs in and not a stale `dist/`.
+#
+# Exit 0 means every assertion held. Each line prints the value it checked, which
+# is also the transcript to paste into the PR.
+set -uo pipefail
+cd "$(dirname "$0")/.." || exit 1
+
+D=$(mktemp -d "${TMPDIR:-/tmp}/keryx-drill-e2e.XXXXXX") || exit 1
+export HOME="$D/home"
+export KERYX_STATE_DIR="$D/state"
+AUTH="$HOME/.hermes/auth.json"
+SEED_ACCESS="seed-access"
+SEED_REFRESH="seed-refresh"
+
+mkdir -p "$HOME/.hermes" "$KERYX_STATE_DIR"
+go build -o "$D/keryx" ./cmd/keryx || exit 1
+go build -o "$D/stubd" ./internal/drill/stubd || exit 1
+
+fails=0
+ok() { printf 'ok    %s\n' "$*"; }
+no() { printf 'FAIL  %s\n' "$*"; fails=$((fails + 1)); }
+check() { # check <label> <want> <got>
+  if [ "$2" = "$3" ]; then ok "$1= $3"; else no "$1= $3 (want $2)"; fi
+}
+
+stubpid=""
+stop_stub() {
+  if [ -n "$stubpid" ]; then kill "$stubpid" 2>/dev/null; wait "$stubpid" 2>/dev/null; fi
+  stubpid=""
+}
+start_stub() {
+  stop_stub
+  : >"$D/stub.json"
+  # Port 0: the stub prints the port it got, so a busy 8687 cannot fail the drill.
+  "$D/stubd" -addr 127.0.0.1:0 -mode rotate -seed-from "$AUTH" >"$D/stub.json" 2>&1 &
+  stubpid=$!
+  for _ in $(seq 1 200); do [ -s "$D/stub.json" ] && break; sleep 0.02; done
+  PORTAL=$(jq -r .url "$D/stub.json")
+}
+cleanup() { stop_stub; rm -rf "$D"; }
+trap cleanup EXIT
+
+pristine() {
+  mkdir -p "$HOME/.hermes" "$KERYX_STATE_DIR"
+  printf '{"providers":{"nous":{"access_token":"%s","refresh_token":"%s","token_type":"Bearer","expires_at":"2030-01-01T00:00:00Z"}}}' \
+    "$SEED_ACCESS" "$SEED_REFRESH" >"$AUTH"
+  rm -rf "$KERYX_STATE_DIR"/* "$HOME/.hermes"/.keryx-* "$HOME/.hermes/auth.json.bak"
+  start_stub
+}
+
+fp() { jq -r '.providers.nous.refresh_token' "$AUTH" | tr -d '\n' | sha256sum | cut -c1-16 | sed 's/^/sha256:/'; }
+access_fp() { jq -r '.providers.nous.access_token' "$AUTH" | tr -d '\n' | sha256sum | cut -c1-16 | sed 's/^/sha256:/'; }
+epoch() { jq -r '.providers.nous.credential_epoch // "absent"' "$AUTH"; }
+phase() { jq -r '.phase' "$KERYX_STATE_DIR/refresh-inflight.json" 2>/dev/null || echo none; }
+posts() { curl -fsS "$PORTAL/drill/state" | jq -r .posts; }
+sfield() { curl -fsS "$PORTAL/drill/state" | jq -r ".$1"; }
+mode() { curl -fsS "$PORTAL/drill/mode?mode=$1" >/dev/null; }
+temps() { ls -a "$HOME/.hermes" | grep -c '^\.keryx-'; }
+
+keryx() { "$D/keryx" "$@"; }
+
+# A drill kills the process that holds auth.lock. The binary is started directly
+# in the background, so $! is keryx and `kill -9 $!` releases the flock. Wrapping
+# it in another subshell does not: the wrapper dies holding nothing, keryx keeps
+# the lock, and every later command in the row exits 5 — which reads as a bug in
+# the code rather than in the launch.
+start_refresh() { # start_refresh [pause-point]
+  local point=${1:-}
+  KERYX_DRILL_PAUSE="$point" "$D/keryx" drill refresh --drill --portal-url "$PORTAL" \
+    >"$D/run.log" 2>&1 &
+  child=$!
+}
+await_pause() {
+  for _ in $(seq 1 300); do grep -q 'drill pause' "$D/run.log" 2>/dev/null && return 0; sleep 0.02; done
+  no "no pause line appeared; run.log: $(cat "$D/run.log" 2>/dev/null)"
+  return 1
+}
+await_posts() {
+  for _ in $(seq 1 300); do [ "$(posts)" -ge "$1" ] && return 0; sleep 0.02; done
+  no "the stub never reached posts=$1"
+  return 1
+}
+kill_it() { kill -9 "$child"; wait "$child" 2>/dev/null; }
+boot_exit() { keryx drill boot --json >"$D/boot.json" 2>"$D/boot.err"; echo $?; }
+
+# ---- the control -------------------------------------------------------------
+echo "== C: control, two refreshes against one seeded stub"
+pristine
+F0=$(fp)
+start_refresh
+wait "$child"; check "C first exit" 0 $?
+check "C after first: epoch" 1 "$(epoch)"
+check "C after first: posts" 1 "$(posts)"
+check "C after first: fp is the stub's" "$(sfield refresh_fp)" "$(fp)"
+check "C after first: access_fp is the stub's" "$(sfield access_fp)" "$(access_fp)"
+start_refresh
+wait "$child"; check "C second exit" 0 $?
+check "C after second: epoch" 2 "$(epoch)"
+check "C after second: posts" 2 "$(posts)"
+check "C after second: fp is the stub's" "$(sfield refresh_fp)" "$(fp)"
+check "C after second: revoked" false "$(sfield revoked)"
+
+# ---- 1 ------------------------------------------------------------------------
+echo "== 1: kill before the sent journal"
+pristine
+F0=$(fp)
+start_refresh before-sent-journal
+await_pause || true
+check "1 at pause: phase" none "$(phase)"
+check "1 at pause: posts" 0 "$(posts)"
+check "1 at pause: epoch" absent "$(epoch)"
+kill_it
+check "1 after kill: phase" none "$(phase)"
+check "1 after kill: posts" 0 "$(posts)"
+check "1 next start (boot, nothing to replay): exit" 0 "$(boot_exit)"
+check "1 after boot: posts" 0 "$(posts)"
+start_refresh
+wait "$child"; check "1 refresh exit" 0 $?
+check "1 after refresh: epoch" 1 "$(epoch)"
+check "1 after refresh: posts" 1 "$(posts)"
+check "1 after refresh: fp is the stub's" "$(sfield refresh_fp)" "$(fp)"
+check "1 after refresh: access_fp is the stub's" "$(sfield access_fp)" "$(access_fp)"
+check "1 after refresh: journal" none "$(phase)"
+
+# ---- 2a -----------------------------------------------------------------------
+echo "== 2a: kill after sent, before the POST (the token is unspent)"
+pristine
+F0=$(fp)
+start_refresh after-sent-journal
+await_pause || true
+check "2a at pause: phase" sent "$(phase)"
+check "2a at pause: posts" 0 "$(posts)"
+check "2a at pause: stub still holds F0" "$F0" "$(sfield refresh_fp)"
+kill_it
+check "2a boot exit (human action)" 2 "$(boot_exit)"
+check "2a after boot: posts" 0 "$(posts)"
+check "2a after boot: phase" sent "$(phase)"
+check "2a after boot: epoch" absent "$(epoch)"
+check "2a after boot: fp" "$F0" "$(fp)"
+check "2a after boot: revoked" false "$(sfield revoked)"
+
+# ---- 2b -----------------------------------------------------------------------
+echo "== 2b: the stub rotated, the answer never arrived"
+pristine
+F0=$(fp)
+mode hang
+start_refresh
+await_posts 1 || true
+check "2b at kill: posts" 1 "$(posts)"
+check "2b at kill: the stub holds a token no file has" "true" "$([ "$(sfield refresh_fp)" != "$F0" ] && echo true)"
+kill_it
+check "2b after kill: phase" sent "$(phase)"
+check "2b after kill: fp is still F0" "$F0" "$(fp)"
+check "2b boot exit (human action)" 2 "$(boot_exit)"
+check "2b after boot: posts" 1 "$(posts)"
+check "2b after boot: phase" sent "$(phase)"
+check "2b after boot: revoked" false "$(sfield revoked)"
+
+# ---- 3 ------------------------------------------------------------------------
+echo "== 3: kill after the answered journal, before the authority write"
+pristine
+F0=$(fp)
+start_refresh after-answered-journal
+await_pause || true
+check "3 at pause: phase" answered "$(phase)"
+check "3 at pause: posts" 1 "$(posts)"
+check "3 at pause: epoch" absent "$(epoch)"
+check "3 at pause: no .bak yet" no "$([ -e "$AUTH.bak" ] && echo yes || echo no)"
+kill_it
+check "3 boot exit (replay)" 0 "$(boot_exit)"
+check "3 after boot: epoch" 1 "$(epoch)"
+check "3 after boot: posts" 1 "$(posts)"
+check "3 after boot: fp is the stub's" "$(sfield refresh_fp)" "$(fp)"
+check "3 after boot: access_fp is the stub's" "$(sfield access_fp)" "$(access_fp)"
+check "3 after boot: journal" none "$(phase)"
+
+# ---- 4 ------------------------------------------------------------------------
+echo "== 4: kill mid authority write, after the temp file's fsync"
+pristine
+F0=$(fp)
+start_refresh mid-authority-write
+await_pause || true
+check "4 at pause: phase" answered "$(phase)"
+check "4 at pause: posts" 1 "$(posts)"
+check "4 at pause: epoch" absent "$(epoch)"
+check "4 at pause: .bak is the pre-drill file" absent "$(jq -r '.providers.nous.credential_epoch // "absent"' "$AUTH.bak" 2>/dev/null || echo missing)"
+check "4 at pause: one complete temp beside the authority" 1 "$(temps)"
+kill_it
+check "4 boot exit (replay)" 0 "$(boot_exit)"
+check "4 after boot: epoch" 1 "$(epoch)"
+check "4 after boot: posts" 1 "$(posts)"
+check "4 after boot: fp is the stub's" "$(sfield refresh_fp)" "$(fp)"
+check "4 after boot: access_fp is the stub's" "$(sfield access_fp)" "$(access_fp)"
+check "4 after boot: .bak still reads absent" absent "$(jq -r '.providers.nous.credential_epoch // "absent"' "$AUTH.bak" 2>/dev/null || echo missing)"
+
+echo
+if [ "$fails" -eq 0 ]; then
+  echo "all rows green"
+  exit 0
+fi
+echo "$fails assertion(s) failed"
+exit 1

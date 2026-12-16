@@ -42,7 +42,7 @@ const (
 // failure the kernel will not produce on demand (a no-op flock, a replaced
 // inode). Assigning one from production code turns the boot proof into a no-op
 // that no test would notice.
-var seamNames = []string{"flock", "stillSameFile"}
+var seamNames = []string{"flock", "stillSameFile", "drillBlock"}
 
 // authEndpoint is the only path whose POST rotates the credential.
 const authEndpoint = "/api/oauth/token"

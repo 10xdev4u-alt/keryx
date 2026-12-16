@@ -255,3 +255,24 @@ func TestARawStringImportIsTheSamePackage(t *testing.T) {
 		}
 	}
 }
+
+func TestTheDrillBlockIsATestSeam(t *testing.T) {
+	// drillBlock is what KERYX_DRILL_PAUSE waits on. A production assignment
+	// would make every drill instant a no-op that still reports itself.
+	root := t.TempDir()
+	write(t, root, "internal/cred/drill.go", "package cred\n\nfunc init() { drillBlock = func() {} }\n")
+	got, err := Scan(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Rule != RuleSeamTestOnly {
+		t.Fatalf("violations = %v, want one seam-in-production", got)
+	}
+
+	// The declaration itself is not an assignment.
+	root = t.TempDir()
+	write(t, root, "internal/cred/drill.go", "package cred\n\nvar drillBlock = func() {}\n")
+	if got, err := Scan(root); err != nil || len(got) != 0 {
+		t.Fatalf("violations = %v err = %v, want none", got, err)
+	}
+}
