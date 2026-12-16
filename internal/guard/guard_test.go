@@ -132,3 +132,126 @@ func TestRepositoryIsClean(t *testing.T) {
 		t.Fatalf("repository breaks the one-owner rule:\n%s", b.String())
 	}
 }
+
+func TestStubPortalIsNotLinkedIntoProduction(t *testing.T) {
+	const imp = "\t\"github.com/10xdev4u-alt/keryx/internal/drill\""
+
+	t.Run("proxy importing it is a violation", func(t *testing.T) {
+		root := t.TempDir()
+		write(t, root, "internal/proxy/server.go", "package proxy\n\nimport (\n"+imp+"\n)\n")
+		got, err := Scan(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 1 || got[0].Rule != RuleDrillTestOnly {
+			t.Fatalf("violations = %v, want one drill-in-production", got)
+		}
+	})
+
+	t.Run("a test may import it", func(t *testing.T) {
+		root := t.TempDir()
+		write(t, root, "internal/cred/refresh_test.go", "package cred\n\nimport (\n"+imp+"\n)\n")
+		if got, err := Scan(root); err != nil || len(got) != 0 {
+			t.Fatalf("violations = %v err = %v, want none", got, err)
+		}
+	})
+
+	t.Run("stubd may import it", func(t *testing.T) {
+		root := t.TempDir()
+		write(t, root, "internal/drill/stubd/main.go", "package main\n\nimport (\n"+imp+"\n)\n")
+		if got, err := Scan(root); err != nil || len(got) != 0 {
+			t.Fatalf("violations = %v err = %v, want none", got, err)
+		}
+	})
+}
+
+func TestGuardDirectoryIsNotAWayPastTheStubRule(t *testing.T) {
+	// A non-test file in internal/guard used to be allowlisted, so a re-export
+	// there linked the stub into the binary with every rule green.
+	root := t.TempDir()
+	write(t, root, "internal/guard/export.go", "package guard\n\nimport (\n\t\"github.com/10xdev4u-alt/keryx/internal/drill\"\n)\n\nfunc Leak() *drill.Portal { return drill.NewPortal() }\n")
+	got, err := Scan(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Rule != RuleDrillTestOnly {
+		t.Fatalf("violations = %v, want one drill-in-production", got)
+	}
+}
+
+func TestAMentionIsNotAnImport(t *testing.T) {
+	root := t.TempDir()
+	// The line ends with the quoted path, so an import rule without the comment
+	// skip does call it a violation: this fixture pins the skip.
+	write(t, root, "internal/cred/store.go", "package cred\n\n// Do not import \"github.com/10xdev4u-alt/keryx/internal/drill\"\nfunc f() {}\n")
+	if got, err := Scan(root); err != nil || len(got) != 0 {
+		t.Fatalf("violations = %v err = %v, want none: a comment is not a link", got, err)
+	}
+}
+
+func TestATrailingCommentDoesNotHideAnImport(t *testing.T) {
+	const imp = "\t\"github.com/10xdev4u-alt/keryx/internal/drill\""
+
+	for _, body := range []string{
+		"package proxy\n\nimport (\n" + imp + " // the stub, test-only\n)\n",
+		"package proxy\n\nimport " + imp + " // the stub, test-only\n",
+	} {
+		root := t.TempDir()
+		write(t, root, "internal/proxy/server.go", body)
+		got, err := Scan(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 1 || got[0].Rule != RuleDrillTestOnly {
+			t.Fatalf("violations = %v, want one drill-in-production: a comment after an import spec must not hide it", got)
+		}
+	}
+}
+
+func TestASymlinkIsAViolation(t *testing.T) {
+	// Go resolves an explicit import through a directory symlink, so a
+	// committed symlink links code the walk never read. The rule reports one
+	// instead of following it: following needs loop detection, and the tree has
+	// no legitimate symlink to preserve.
+	outside := t.TempDir()
+	write(t, outside, "pkg/pkg.go", "package pkg\n")
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "internal"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "internal", "linked")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+
+	got, err := Scan(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Rule != RuleSymlink {
+		t.Fatalf("violations = %v, want one symlink", got)
+	}
+	if !strings.HasSuffix(got[0].File, filepath.Join("internal", "linked")) {
+		t.Fatalf("file = %q, want the link itself", got[0].File)
+	}
+}
+
+func TestARawStringImportIsTheSamePackage(t *testing.T) {
+	// Go allows a raw string literal as an import path, so an exact match on the
+	// double-quoted spelling links the stub and stays green.
+	const raw = "\t`github.com/10xdev4u-alt/keryx/internal/drill`"
+
+	for _, body := range []string{
+		"package proxy\n\nimport (\n" + raw + "\n)\n",
+		"package proxy\n\nimport " + raw + "\n",
+	} {
+		root := t.TempDir()
+		write(t, root, "internal/proxy/server.go", body)
+		got, err := Scan(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 1 || got[0].Rule != RuleDrillTestOnly {
+			t.Fatalf("violations = %v, want one drill-in-production: a raw-string import resolves the same package", got)
+		}
+	}
+}

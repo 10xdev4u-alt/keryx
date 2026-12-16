@@ -1,0 +1,96 @@
+# The stub portal
+
+`internal/drill` is a fake Nous Portal. It exists so the crash drills (#10) and the login tests
+(#11) can ask "did Keryx post twice?" and get an answer from a counter instead of from a log.
+
+Nothing in production imports it. The guard parses every non-test file outside `internal/drill` and
+fails the build if one imports it, because a binary that linked it would carry a second token
+endpoint.
+
+The stub imports `internal/cred` for `Fingerprint`, so a test in `package cred` cannot import the
+stub: Go refuses the test binary for an import cycle. Use `package cred_test` for a test that drives
+the real refresher against this stub.
+
+## What it accepts
+
+`POST /api/oauth/token`, form-encoded, exactly like the real endpoint:
+
+| Part | Value |
+|---|---|
+| `grant_type` | `refresh_token` |
+| `client_id` | `hermes-cli` |
+| `x-nous-refresh-token` header | the refresh token |
+
+A body field named `refresh_token` is ignored. The real portal reads the header only, and a stub that
+is more forgiving than the portal hides a client bug until the day of the cutover.
+
+A 200 answers the five fields the real portal answers: `access_token`, `refresh_token`, `token_type`,
+`expires_in`, `scope`. Every success rotates the refresh token; the previous one is spent.
+
+## The five lies
+
+`SetMode` (or `GET /drill/mode?mode=…` against `stubd`) chooses what the next POST does:
+
+| Mode | Answer | Rotates? |
+|---|---|---|
+| `rotate` | 200 with a new pair | yes |
+| `500` | 500, HTML body | no |
+| `500after` | 500, HTML body, *after* spending the token | **yes** |
+| `428` | 428, `challenge_required` | no |
+| `edge403` | 403 with `x-vercel-mitigated` | no |
+| `deny403` | 403 with `invalid_grant`, no edge header | no |
+| `hang` | nothing, until `Release` or the client gives up | **yes** |
+
+The distinction that matters is the last column. "The portal refused" must leave the token usable, or
+the retry is a reuse. "The portal consumed it and then went quiet" must never be retried, which is
+the whole reason the journal exists. `500after` is the case a proxy in front of the portal produces
+and the one `refresh.go` names when it says "retryable" is a bet: a 5xx that arrives after the grant
+was spent.
+
+**A drill on `500after` is expected to fail today.** Keryx unlinks the journal for any non-200
+(`internal/cred/refresh.go:384-391`) and returns `ErrRetryable`, so the next refresh re-posts the
+spent token and the stub revokes the chain. That is the defect the mode exists to show, tracked as
+#36; do not write a #10 case that assumes the journal already covers non-200 answers.
+
+A generated pair skips any name this chain already spent. A drill seeds from the authority under test,
+and a seed named like the next pair (`drill-refresh-2` while the stub is at generation 1) would
+otherwise come back as its own replacement, so the next refresh would be a reuse.
+
+A second POST with a spent token answers `refresh_token_reused` and revokes the chain: every later
+token fails too. That is the stub's model of the real penalty, and it is what makes the drill's
+"exactly one POST" assertion meaningful rather than tidy.
+
+`hang` never answers, not even when released: a released handler aborts the connection. An empty
+`200 OK` would be a portal answer that a drill records as success. A request in `hang` after a
+release, with no re-arm, therefore aborts at once rather than parking; re-arm (`SetMode` or
+`/drill/mode?mode=hang`) before a second cycle.
+
+## What it reports
+
+`GET /drill/state` is the assertion surface, and it carries fingerprints rather than tokens: a drill
+runs beside a live credential and its output ends up in issues.
+
+```json
+{"posts":1,"mode":"rotate","access_fp":"sha256:…","refresh_fp":"sha256:…","revoked":false}
+```
+
+`posts` counts every POST that reached the endpoint, including rejected ones. A drill asserts on this
+number, not on a log line. The fingerprints are `cred.Fingerprint` of the pair the stub holds, so a
+drill can compare them with the authority's own fingerprint without decoding anything.
+
+`GET /drill/mode?mode=…` switches mid-run and answers the same JSON; an unknown name is a 400 that
+lists the valid ones. `GET /drill/release` unblocks a parked `hang`.
+
+## Running it out of process
+
+The drill kills a real `keryx` process, so the stub has to outlive it:
+
+```
+go run ./internal/drill/stubd -addr 127.0.0.1:8687 -seed-from "$DRILL_HOME/.hermes/auth.json"
+{"access_fp":"sha256:…","mode":"rotate","port":"8687","refresh_fp":"sha256:…","url":"http://127.0.0.1:8687"}
+```
+
+Seed it from the authority under test, or the first POST answers `invalid_grant` and the drill proves
+nothing. `-seed-from` reads the file, so the token never appears in `ps`; the startup line carries
+fingerprints only. `-addr` must be loopback unless `-allow-remote` says otherwise, because the stub
+has no authentication and answers `/drill/mode` to anyone who asks.

@@ -1,0 +1,453 @@
+// Package drill is the stub Nous Portal the crash drills and the login tests
+// run against. It is the only other package allowed to mention the token
+// endpoint, and nothing in production imports it.
+//
+// It lies the way the real portal lies, in five specific ways:
+//
+//   - it rotates on every success, and the previous refresh token stops working;
+//   - a second attempt with a token it already spent answers refresh_token_reused
+//     and revokes the chain, which is what makes a second POST fatal rather than
+//     slow;
+//   - it can consume the token and then hang, so the client learns nothing about
+//     an outcome that already happened;
+//   - it can answer 500, 428, 403 with the Vercel edge header, or a terminal 403
+//     without rotating, so "the portal refused" and "the portal was never asked"
+//     are distinguishable;
+//   - it can rotate and *then* answer 500, which is the ambiguous case the
+//     journal exists for: the proxy in front of the portal failed after the
+//     grant was spent.
+//
+// It counts POSTs, and GET /drill/state reports the count, the chain's
+// fingerprints and whether it is burnt. Every claim of "exactly one refresh" in
+// a drill is that counter, not an impression.
+package drill
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
+
+	"github.com/10xdev4u-alt/keryx/internal/cred"
+)
+
+// Mode is what the next POST answers. Rotate is the honest portal.
+type Mode int
+
+const (
+	// Rotate answers 200 and rotates both tokens.
+	Rotate Mode = iota
+	// Answer500 answers 500 and does not rotate.
+	Answer500
+	// Answer500After rotates, then answers 500. This is the 5xx that arrives
+	// after the grant was spent, which refresh.go names as the reason
+	// "retryable" is a bet rather than a fact.
+	Answer500After
+	// Answer428 answers 428 and does not rotate.
+	Answer428
+	// Edge403 answers 403 with x-vercel-mitigated: the edge refused the
+	// request, the grant was never consulted. Retryable.
+	Edge403
+	// Deny403 answers 403 with invalid_grant and no edge header. Terminal.
+	Deny403
+	// HangAfterRotate rotates, then answers nothing until Release or the client
+	// gives up. The worst case: the rotation happened and the client cannot
+	// know.
+	HangAfterRotate
+)
+
+// modeNames is the flag and query vocabulary, and the only way to reach a Mode
+// from outside this package.
+var modeNames = map[string]Mode{
+	"rotate":   Rotate,
+	"500":      Answer500,
+	"500after": Answer500After,
+	"428":      Answer428,
+	"edge403":  Edge403,
+	"deny403":  Deny403,
+	"hang":     HangAfterRotate,
+}
+
+// ParseMode maps a flag value to a Mode.
+func ParseMode(s string) (Mode, bool) {
+	m, ok := modeNames[strings.ToLower(s)]
+	return m, ok
+}
+
+// State is what GET /drill/state reports: everything a drill asserts on,
+// readable from a shell. It carries fingerprints, never tokens: a drill runs
+// beside a live credential and its output ends up in issue comments.
+type State struct {
+	Posts              int    `json:"posts"`
+	Mode               string `json:"mode"`
+	AccessFingerprint  string `json:"access_fp"`
+	RefreshFingerprint string `json:"refresh_fp"`
+	Revoked            bool   `json:"revoked"`
+}
+
+// Portal is the stub's state and behaviour. It implements http.Handler.
+//
+// Use New for an in-process test, NewPortal for a server you run yourself
+// (the drill's stubd), so the same state machine is behind both.
+type Portal struct {
+	mu      sync.Mutex
+	mode    Mode
+	access  string
+	refresh string
+	spent   map[string]bool
+	revoked bool
+	posts   int
+	seq     int
+
+	// release is the gate a request in HangAfterRotate parks on, and gates is
+	// every gate handed out since the last Release. Re-arming swaps in a new
+	// gate; without the list, Release would close only the new one and leave a
+	// request parked on the old gate forever while reporting success.
+	//
+	// gates grows by one per re-arm without a release. A drill toggles a handful
+	// of times, and a gate is two words, so this is left unbounded rather than
+	// pruned: pruning means deciding a gate nobody parks on is dead, which is the
+	// distinction that caused the orphan in the first place.
+	release chan struct{}
+	gates   []chan struct{}
+}
+
+// NewPortal returns a portal seeded with a first-generation credential, without
+// starting a listener.
+func NewPortal() *Portal {
+	return &Portal{
+		mode:    Rotate,
+		access:  "drill-access-1",
+		refresh: "drill-refresh-1",
+		spent:   make(map[string]bool),
+		seq:     1,
+		release: make(chan struct{}),
+	}
+}
+
+// Seed replaces the chain, so a drill can copy a keryx-written authority into a
+// temp dir and start the stub holding the same refresh token.
+func (p *Portal) Seed(access, refresh string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.access, p.refresh = access, refresh
+	p.spent = make(map[string]bool)
+	p.revoked = false
+}
+
+// SetMode chooses what the next POST answers. An out-of-range Mode panics here
+// rather than answering 200 without rotating later: a Mode added without a case
+// must fail loudly at the seam, not quietly in the middle of a drill.
+//
+// Switching to HangAfterRotate re-arms the gate, so one stubd process can run
+// more than one crash cycle. The old gate stays in gates so Release can still
+// free anyone who was parked on it.
+func (p *Portal) SetMode(m Mode) {
+	if m < Rotate || m > HangAfterRotate {
+		panic(fmt.Sprintf("drill: unknown mode %d", m))
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.mode = m
+	if m == HangAfterRotate {
+		p.release = make(chan struct{})
+		p.gates = append(p.gates, p.release)
+	}
+}
+
+// Mode reports the current answer mode.
+func (p *Portal) Mode() Mode {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.mode
+}
+
+// Posts is how many POSTs reached the token endpoint, including rejected ones.
+func (p *Portal) Posts() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.posts
+}
+
+// Tokens returns the currently valid pair. It is for in-process tests that drive
+// the stub directly; the HTTP surface reports fingerprints instead.
+func (p *Portal) Tokens() (access, refresh string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.access, p.refresh
+}
+
+// Revoked reports whether a reuse attempt burned the chain. Once true, every
+// token is refused, as on the real portal.
+func (p *Portal) Revoked() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.revoked
+}
+
+// State is the snapshot GET /drill/state answers with.
+func (p *Portal) State() State {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return State{
+		Posts:              p.posts,
+		Mode:               modeName(p.mode),
+		AccessFingerprint:  cred.Fingerprint(p.access),
+		RefreshFingerprint: cred.Fingerprint(p.refresh),
+		Revoked:            p.revoked,
+	}
+}
+
+func modeName(m Mode) string {
+	for name, v := range modeNames {
+		if v == m {
+			return name
+		}
+	}
+	return "unknown"
+}
+
+// Release unblocks every handler parked in HangAfterRotate, including ones
+// parked before a re-arm, and is safe to call more than once and before anything
+// hangs.
+//
+// A released handler aborts its connection rather than answering: a client that
+// gave up must not later read "200 OK" for a POST the portal consumed and never
+// answered.
+func (p *Portal) Release() {
+	// Select and close under the same lock that closes a gate: releasing the
+	// lock first let two callers both take the default branch and the second
+	// close panicked ("close of closed channel").
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, g := range p.gates {
+		select {
+		case <-g:
+		default:
+			close(g)
+		}
+	}
+	p.gates = nil
+	// The gate handed out by NewPortal is not in gates until a re-arm, so close
+	// it here too; a released Gate must never be left open.
+	select {
+	case <-p.release:
+	default:
+		close(p.release)
+	}
+}
+
+// ServeHTTP routes the paths the stub answers: the token endpoint, the state
+// snapshot, the mode switch, the release gate, and a 404 for everything else.
+func (p *Portal) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	switch r.URL.Path {
+	case "/api/oauth/token":
+		p.serveToken(w, r)
+	case "/drill/state":
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(p.State())
+	case "/drill/mode":
+		// A drill has to switch mid-run: rotate once, then refuse, then hang.
+		if name := r.URL.Query().Get("mode"); name != "" {
+			m, ok := ParseMode(name)
+			if !ok {
+				answerError(w, http.StatusBadRequest, "unknown_mode", "mode is one of "+modeList())
+				return
+			}
+			p.SetMode(m)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(p.State())
+	case "/drill/release":
+		p.Release()
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(p.State())
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func modeList() string {
+	names := make([]string, 0, len(modeNames))
+	for name := range modeNames {
+		names = append(names, name)
+	}
+	sortStrings(names)
+	return strings.Join(names, ", ")
+}
+
+// sortStrings keeps the 400 body stable: a test that compares it must not depend
+// on map order.
+func sortStrings(s []string) {
+	for i := 1; i < len(s); i++ {
+		for j := i; j > 0 && s[j] < s[j-1]; j-- {
+			s[j], s[j-1] = s[j-1], s[j]
+		}
+	}
+}
+
+// Server is a Portal behind an httptest listener, for in-process tests.
+type Server struct {
+	*Portal
+	srv *httptest.Server
+}
+
+// New starts a portal on a loopback port and returns it with its URL.
+func New() *Server {
+	p := NewPortal()
+	srv := httptest.NewServer(p)
+	return &Server{Portal: p, srv: srv}
+}
+
+// URL is the base URL, e.g. http://127.0.0.1:41234.
+func (s *Server) URL() string { return s.srv.URL }
+
+// Close stops the listener and unblocks a hanging handler.
+func (s *Server) Close() {
+	s.Release()
+	s.srv.Close()
+}
+
+// Refresh posts a refresh request the way Keryx does: the token in
+// x-nous-refresh-token, grant_type and client_id in the form. The caller closes
+// the body.
+func (s *Server) Refresh(ctx context.Context, refreshToken string) (*http.Response, error) {
+	return PostRefresh(ctx, s.URL(), refreshToken, http.DefaultClient)
+}
+
+// PostRefresh is the same request against any base URL, so stubd can be driven
+// from a test or a shell-made client.
+func PostRefresh(ctx context.Context, baseURL, refreshToken string, c *http.Client) (*http.Response, error) {
+	form := url.Values{
+		"grant_type": {"refresh_token"},
+		"client_id":  {"hermes-cli"},
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/api/oauth/token",
+		strings.NewReader(form.Encode()))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("x-nous-refresh-token", refreshToken)
+	return c.Do(req)
+}
+
+func (p *Portal) serveToken(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+
+	p.mu.Lock()
+	p.posts++
+	p.mu.Unlock()
+
+	if err := r.ParseForm(); err != nil {
+		answerError(w, http.StatusBadRequest, "invalid_request", "body is not a form")
+		return
+	}
+	if r.PostForm.Get("grant_type") != "refresh_token" {
+		answerError(w, http.StatusBadRequest, "invalid_request", "grant_type must be refresh_token")
+		return
+	}
+	if r.PostForm.Get("client_id") != "hermes-cli" {
+		answerError(w, http.StatusBadRequest, "invalid_request", "unknown client_id")
+		return
+	}
+	token := r.Header.Get("x-nous-refresh-token")
+	if token == "" {
+		// The real portal takes it from the header only. A body-only request
+		// must fail loudly here too, or a client bug hides until cutover.
+		answerError(w, http.StatusBadRequest, "invalid_request", "missing x-nous-refresh-token")
+		return
+	}
+
+	p.mu.Lock()
+	switch {
+	case p.revoked:
+		p.mu.Unlock()
+		answerError(w, http.StatusBadRequest, "refresh_token_reused", "the chain was revoked")
+		return
+	case p.spent[token]:
+		p.revoked = true
+		p.mu.Unlock()
+		answerError(w, http.StatusBadRequest, "refresh_token_reused", "refresh token already used")
+		return
+	case token != p.refresh:
+		p.mu.Unlock()
+		answerError(w, http.StatusBadRequest, "invalid_grant", "refresh token is not current")
+		return
+	}
+
+	mode := p.mode
+	if mode == Rotate || mode == HangAfterRotate || mode == Answer500After {
+		p.spent[token] = true
+		// A drill seeds from the authority under test, and that seed can already
+		// be named like the next generated pair (seed "drill-refresh-2" while seq
+		// is 1). Handing back a token this chain already spent would make the next
+		// refresh a reuse, so skip every generated name that is spent.
+		for {
+			p.seq++
+			if !p.spent[fmt.Sprintf("drill-refresh-%d", p.seq)] {
+				break
+			}
+		}
+		p.access = fmt.Sprintf("drill-access-%d", p.seq)
+		p.refresh = fmt.Sprintf("drill-refresh-%d", p.seq)
+	}
+	access, refresh := p.access, p.refresh
+	release := p.release
+	p.mu.Unlock()
+
+	switch mode {
+	case Answer500, Answer500After:
+		// The last one rotated first: that is the 5xx a proxy returns after the
+		// grant was spent. Keryx currently classifies any 5xx as retryable and
+		// drops the journal, so the next refresh re-posts the spent token and
+		// revokes the chain. This mode is the instrument that shows that (#36);
+		// a drill on it is expected to FAIL until the journal covers non-200
+		// answers, and that failure is the finding, not a broken drill.
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusInternalServerError)
+		fmt.Fprint(w, "<html><body>Internal Server Error</body></html>")
+	case Answer428:
+		answerError(w, http.StatusPreconditionRequired, "challenge_required", "complete the challenge")
+	case Edge403:
+		w.Header().Set("x-vercel-mitigated", "challenge")
+		answerError(w, http.StatusForbidden, "", "edge refused the request")
+	case Deny403:
+		answerError(w, http.StatusForbidden, "invalid_grant", "the grant was revoked")
+	case HangAfterRotate:
+		// The token is already spent. Answer nothing while parked, and abort the
+		// connection once released: an empty 200 is a lie a drill would record.
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
+		panic(http.ErrAbortHandler)
+	default:
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{
+			"access_token":  access,
+			"refresh_token": refresh,
+			"token_type":    "Bearer",
+			"expires_in":    3600,
+			"scope":         "inference:invoke",
+		})
+	}
+}
+
+func answerError(w http.ResponseWriter, status int, code, description string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	body := map[string]string{"error_description": description}
+	if code != "" {
+		body["error"] = code
+	}
+	json.NewEncoder(w).Encode(body)
+}
