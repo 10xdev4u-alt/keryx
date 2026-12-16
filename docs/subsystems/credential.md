@@ -75,17 +75,19 @@ hook for that:
 | `mid-authority-write` | `writeFileAtomic()`, after the temp file's fsync, before the rename; `auth.json` only | `.bak`, the complete temp |
 
 The hook prints one stderr line and blocks until it is killed. It cannot skip a write, reorder one, or
-return early, and it is inert unless the environment names the point, so a process with the hook is a
-process without it at a chosen instant. It is also inert for a path outside the system temp directory,
-whatever the variable says: an inherited `KERYX_DRILL_PAUSE` cannot park a live `keryx serve` in
-`writeFileAtomic` on the real authority. `drillBlock` is the function it waits in, and that name is in
-the guard's `seamNames`: only a `_test.go` may replace it.
+return early, and it is inert unless two things hold: a drill armed it with `EnableDrillSeam(root)`
+after its own path checks, and the file about to be written is inside that root. `KERYX_DRILL_PAUSE`
+alone does nothing — not in `serve`, under any `TMPDIR` — so an inherited variable cannot park a live
+daemon in `writeFileAtomic` on the real authority. `drillBlock` is the function it waits in, and that
+name is in the guard's `seamNames`: only a `_test.go` may replace it.
 
 Two commands exist for [the runbook](../runbook/drill.md) and refuse to be useful anywhere else. Both
-write, so both exit 4 unless `HOME` and `KERYX_STATE_DIR` resolve under the temp dir and that temp dir
-is not the home directory: `TMPDIR=$HOME` would otherwise turn "throwaway" into "the real thing". The
-authority check is the one that keeps the easy mistake — the right state directory and the real
-`HOME` — from replacing the live credential while every other check stays green.
+write, so both exit 4 unless `KERYX_STATE_DIR` is a directory of its own under the temp dir and the
+authority is inside that directory's parent. That parent is the root, and it comes from the state
+directory rather than from `TMPDIR`: `TMPDIR=/` contains every home and every authority, so a root read
+from the environment cannot tell a sandbox from the real thing. The authority check is what keeps the
+easy mistake — the right state directory and the real `HOME` — from replacing the live credential while
+every other check stays green.
 
 - `keryx drill refresh --drill --portal-url <loopback> [--json]` forces one refresh. Without `--drill`
   or a loopback portal it exits 4, and those are the checks between a drill and the real token
@@ -94,9 +96,10 @@ authority check is the one that keeps the easy mistake — the right state direc
   why `validateStore` exists apart from `validate`: boot needs a journal to read and nothing to post
   to. It is still held to the path rule, because replay writes the authority.
 
-Both refuse a journal whose `refresh_fingerprint` is not the authority's: one state directory and one
-authority that disagree are a wrong pair of variables, and the resolver would otherwise delete the
-journal as stale.
+Both refuse a journal that is neither the authority's chain nor one the authority has moved past: a
+wrong pair of variables, where the resolver would otherwise delete the journal as stale. The
+discriminator is the epoch. A journal one rotation behind the authority — the answer was written and
+only the unlink was lost — is the state replay exists for, and is resolved normally.
 
 Both print fingerprints and an epoch, never a token, because the output goes into a run log. Exit codes
 follow [PLAN.md §7](../plan/PLAN.md): 0 done, 2 a human decides (`ErrUnknownOutcome`, `ErrAbsent`, a

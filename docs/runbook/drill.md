@@ -10,13 +10,16 @@ journal. [credential.md](../subsystems/credential.md) states that window and why
 A kill inside it loses the rotated token, and the drill has no case for it because no runbook action
 can make it correct.
 
-Everything here runs against the stub portal in `internal/drill/` (#34), on a temporary `HOME`, in a
-temporary state directory. **No case touches `portal.nousresearch.com`.** `AGENTS.md` forbids the real
-portal without `--drill` and a temporary state directory. Both drill commands write — the journal and,
-on replay, the authority — so both refuse with exit 4 unless `HOME` and `KERYX_STATE_DIR` resolve under
-the system temp dir ([PLAN.md §7](../plan/PLAN.md)). The check on `HOME` is the one that matters most:
-the right `KERYX_STATE_DIR` beside the real `HOME` keeps every other refusal green while `refresh`
-replaces the live credential with the stub's tokens.
+Everything here runs against the stub portal in `internal/drill/` (#34), in one temporary directory
+holding a temporary `HOME` and a temporary state directory. **No case touches `portal.nousresearch.com`.**
+`AGENTS.md` forbids the real portal without `--drill` and a temporary state directory. Both drill
+commands write — the journal and, on replay, the authority — so both refuse with exit 4 unless
+`KERYX_STATE_DIR` is a directory of its own under the temp dir and `HOME` is inside that directory's
+parent ([PLAN.md §7](../plan/PLAN.md)). The root is the parent of `KERYX_STATE_DIR`, not `TMPDIR`:
+`TMPDIR=/` contains every home and every authority, so a root read from the environment cannot tell a
+sandbox from the real thing. The check on `HOME` is the one that matters most: the right
+`KERYX_STATE_DIR` beside the real `HOME` keeps every other refusal green while `refresh` replaces the
+live credential with the stub's tokens.
 
 The three facts from [credential.md](../subsystems/credential.md) govern every row: the stored
 `access_token` is the inference bearer, refresh tokens are single-use and rotate, and the only copy of
@@ -57,16 +60,19 @@ have one.
 Confirm every run is pinned to the stub. Each command below passes `--portal-url "$STUB"`, and
 `stubd` refuses a non-loopback `-addr` unless it is given `-allow-remote`, so the only token endpoint
 in reach is the stub's. `keryx drill refresh` also refuses a `--portal-url` that is not loopback, and
-both commands refuse a `HOME` or state directory outside the temp dir, with exit 4
-([PLAN.md §7](../plan/PLAN.md)); every refusal is in `cmd/keryx/drill.go` and every one is tested.
+both commands refuse a state directory that is not inside a directory of its own under the temp dir,
+or a `HOME` outside that same parent, with exit 4 ([PLAN.md §7](../plan/PLAN.md)); every refusal is in
+`cmd/keryx/drill.go` and every one is tested.
 
-A journal that belongs to a different refresh-token chain than the authority is also exit 4: that is a
-wrong pair of `HOME` and `KERYX_STATE_DIR`, and the message names both fingerprints. The resolver
-would treat the journal as stale and delete it, which is the wrong answer for the chain that wrote it.
+A journal that is neither the authority's chain nor one the authority has moved past is also exit 4:
+that is a wrong pair of `HOME` and `KERYX_STATE_DIR`, and the message names both fingerprints and
+epochs. A journal one rotation behind the authority — the answer was written, only the unlink was lost
+— is the state replay exists for, and boot resolves it normally.
 
 Prove the two paths are inside the sandbox before you run anything that writes. `keryx` refuses a
-drill whose `HOME` or state directory is not throwaway, with exit 4 ([PLAN.md §7](../plan/PLAN.md));
-this check proves the same thing without pointing a drill at the real one to watch it fail.
+drill whose state directory or `HOME` breaks the rule above with exit 4
+([PLAN.md §7](../plan/PLAN.md)); this check proves the same thing without pointing a drill at the real
+one to watch it fail.
 
 ```sh
 case "$KERYX_STATE_DIR" in "$DRILL"/*) echo "state dir inside the sandbox";; *) echo "STOP: state dir outside";; esac
@@ -139,7 +145,9 @@ Wait for the pause line; never `sleep` a guessed number of seconds.
 until grep -q 'drill pause' "$DRILL/run.log" 2>/dev/null; do sleep 0.05; done
 ```
 
-The hook is a test-only seam and the guard allows it. `internal/guard/guard.go` fails the build when
+The command arms the seam after its path checks (`cred.EnableDrillSeam`); the environment variable
+alone is inert, so a daemon that never calls it ignores `KERYX_DRILL_PAUSE` under any `TMPDIR`. The
+hook is a test-only seam and the guard allows it. `internal/guard/guard.go` fails the build when
 anything outside a `_test.go` file *assigns* one of the names in `seamNames` (`RuleSeamTestOnly`), and
 that list carries `drillBlock`, the function the pause calls. A table test replaces `drillBlock` to
 read the disk at the instant and carry on; `TestPausePointsStopWhereTheRunbookSays` pins what is on
@@ -246,7 +254,9 @@ HOME="$DRILL_HOME" ./dist/keryx drill boot --json | jq .
 
 `drill boot` is the boot path and nothing else: it runs the same `Replay()` that `keryx serve` runs
 before it listens, prints the status snapshot, and exits. It writes the authority when it applies an
-answer, so it is held to the same throwaway rule as `refresh`. Rows 2a, 2b, 3 and 4 assert that the POST
+answer, so it is held to the same throwaway rule as `refresh`. One refusal exists here and not in
+`serve`: a journal that is neither this chain's nor superseded is exit 4 instead of being deleted as
+stale, because a drill's files are supposed to belong to the drill that is running. Rows 2a, 2b, 3 and 4 assert that the POST
 count did not move across it. An unresolved `sent` journal prints its snapshot and exits 2:
 `ErrUnknownOutcome` means a human decides, never a restart ([PLAN.md §7](../plan/PLAN.md)). A lock held
 by another process exits 5, which is restartable. The assertion is on the JSON and the counter; the
@@ -356,9 +366,10 @@ unclosable window from [credential.md](../subsystems/credential.md), and a re-lo
 The same page applies when the drill rewrote the authority instead of spending it: `auth.json` carries
 tokens the real chain never issued and an epoch it never reached, and `.bak` holds the real file. That
 was possible before the `HOME` check existed. The real refresh token was never posted — the request
-went to the stub — so it is unspent, but do not hand-restore `.bak` to prove it: the witness in
-`~/.local/state/keryx/credential-epoch` is what the daemon compares against, and a restore older than
-the witness is refused with zero POSTs anyway. Re-sign-in is the remedy that needs no reasoning.
+went to the stub — so it is unspent, but do not hand-restore `.bak` to prove it: if Keryx has refreshed
+on this machine, the witness in `~/.local/state/keryx/credential-epoch` is what the daemon compares
+against, and a restore older than the witness is refused with zero POSTs. Re-sign-in is the remedy that
+needs no reasoning, and the only one that is right on a machine with no witness.
 
 ## The `.bak` rule
 

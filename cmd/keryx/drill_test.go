@@ -14,13 +14,15 @@ import (
 	"github.com/10xdev4u-alt/keryx/internal/drill"
 )
 
-// drillHome makes a throwaway HOME with a Hermes-shaped authority and a state
-// directory under the system temp dir, which is what the commands insist on.
+// drillHome builds the runbook's sandbox: one throwaway directory holding home/
+// and state/ as siblings, so the root of the pair is the directory the drill
+// made rather than the home it will write into.
 func drillHome(t *testing.T, access, refresh string) (home, state string) {
 	t.Helper()
-	home = t.TempDir()
+	root := t.TempDir()
+	home = filepath.Join(root, "home")
+	state = filepath.Join(root, "state")
 	t.Setenv("HOME", home)
-	state = filepath.Join(home, "state")
 	t.Setenv("KERYX_STATE_DIR", state)
 	if err := os.MkdirAll(filepath.Join(home, ".hermes"), 0o700); err != nil {
 		t.Fatal(err)
@@ -237,10 +239,18 @@ func realHome(t *testing.T) string {
 	if err != nil {
 		t.Skipf("no home directory: %v", err)
 	}
-	if ok, _ := cred.UnderTemp(home); ok {
-		t.Skipf("the real home %q is under the temp dir, so it cannot stand in for it", home)
-	}
 	return home
+}
+
+// seedAuthority writes the authority with the epoch Keryx would have written, so
+// a test can build the "the write landed, the unlink was lost" state.
+func seedAuthority(t *testing.T, home, access, refresh string, epoch int64) {
+	t.Helper()
+	body := fmt.Sprintf(`{"providers":{"nous":{"access_token":%q,"refresh_token":%q,"token_type":"Bearer","expires_at":%q,"credential_epoch":%d}}}`,
+		access, refresh, time.Now().Add(time.Hour).UTC().Format(time.RFC3339), epoch)
+	if err := os.WriteFile(authPath(home), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // TestDrillRefusesAStateDirOutsideTheSandbox: the refusal must happen before the
@@ -275,6 +285,25 @@ func TestDrillRefusesTheRealAuthority(t *testing.T) {
 	code, _, errOut := runDrillOut(t, "boot")
 	if code != 4 {
 		t.Fatalf("exit = %d, want 4: a drill may not write the real authority", code)
+	}
+	if !strings.Contains(errOut, "HOME") {
+		t.Fatalf("the refusal did not name HOME: %q", errOut)
+	}
+}
+
+// TestDrillRefusesTheRealAuthorityWhenTMPDIRIsRoot is round 2's M1: a root read
+// from TMPDIR made "/" the sandbox and accepted everything. The root is the
+// state directory's parent now, so the variable cannot widen it.
+func TestDrillRefusesTheRealAuthorityWhenTMPDIRIsRoot(t *testing.T) {
+	home := realHome(t)
+	state := filepath.Join(t.TempDir(), "state")
+	t.Setenv("TMPDIR", "/")
+	t.Setenv("HOME", home)
+	t.Setenv("KERYX_STATE_DIR", state)
+
+	code, _, errOut := runDrillOut(t, "boot")
+	if code != 4 {
+		t.Fatalf("exit = %d, want 4: TMPDIR=/ must not make the real home throwaway", code)
 	}
 	if !strings.Contains(errOut, "HOME") {
 		t.Fatalf("the refusal did not name HOME: %q", errOut)
@@ -337,6 +366,72 @@ func TestDrillRefreshOnA500IsRestartable(t *testing.T) {
 	}
 }
 
+// TestDrillBootAppliesTheJournalBeforeIt is round 2's M2: the answer was written
+// and only the unlink was lost, so the authority carries the answer's chain at
+// the next epoch while the journal names the pre-rotation token. That is the
+// state Replay exists for; the drill must not refuse it.
+func TestDrillBootAppliesTheJournalBeforeIt(t *testing.T) {
+	home, state := drillHome(t, "old-access", "old-refresh")
+	seedAuthority(t, home, "new-access", "new-refresh", 1)
+
+	if err := cred.WriteJournal(cred.JournalPath(state), cred.Journal{
+		Phase:              cred.PhaseAnswered,
+		Epoch:              0,
+		SentAt:             time.Now().Add(-time.Second),
+		AnsweredAt:         time.Now(),
+		RefreshFingerprint: cred.Fingerprint("old-refresh"),
+		Status:             200,
+		Body:               `{"access_token":"new-access","refresh_token":"new-refresh","token_type":"Bearer","scope":"inference:invoke","expires_in":3600}`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	code, out, errOut := runDrillOut(t, "boot", "--json")
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0: %q %q", code, out, errOut)
+	}
+	snap := decode(t, out)
+	if snap["epoch"] != float64(1) {
+		t.Fatalf("epoch = %v, want 1", snap["epoch"])
+	}
+	// The resolver discards a journal whose chain the authority has moved past
+	// (refresh.go: "a different refresh token means a re-login or a peer
+	// rotation"), so the outcome is none, not already_applied.
+	if snap["outcome"] != string(cred.OutcomeNone) {
+		t.Fatalf("outcome = %v, want %q", snap["outcome"], cred.OutcomeNone)
+	}
+	if _, err := os.Stat(cred.JournalPath(state)); !os.IsNotExist(err) {
+		t.Fatalf("the superseded journal survived: %v", err)
+	}
+	c, err := cred.Read(authPath(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.AccessToken != "new-access" || c.RefreshToken != "new-refresh" {
+		t.Fatalf("the authority was rewritten: access=%q refresh=%q", c.AccessToken, c.RefreshToken)
+	}
+}
+
+// TestDrillBootDiscardsASentJournalTheAuthorityMovedPast: a peer rotated after
+// this POST was sent, so the same token is on disk at a later epoch and the POST
+// provably was not accepted. The resolver discards the file; boot must too.
+func TestDrillBootDiscardsASentJournalTheAuthorityMovedPast(t *testing.T) {
+	home, state := drillHome(t, "old-access", "old-refresh")
+	seedAuthority(t, home, "new-access", "new-refresh", 1)
+	writeSent(t, state, "old-refresh")
+
+	code, out, errOut := runDrillOut(t, "boot", "--json")
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0: %q %q", code, out, errOut)
+	}
+	if _, err := os.Stat(cred.JournalPath(state)); !os.IsNotExist(err) {
+		t.Fatalf("the superseded journal survived: %v", err)
+	}
+	if got := decode(t, out)["epoch"]; got != float64(1) {
+		t.Fatalf("epoch = %v, want 1", got)
+	}
+}
+
 // TestDrillRefusesAJournalForAnotherChain: one state directory and one authority
 // that disagree are a wrong pair of variables. The resolver would delete the
 // journal as stale; the drill stops instead, because the file is the only record
@@ -391,9 +486,9 @@ func TestDrillHumanOutputSaysAbsent(t *testing.T) {
 	}
 }
 
-// TestThrowawayPaths: the containment rule follows symlinks, and it refuses a
-// temp dir that is the home directory, because TMPDIR=$HOME would otherwise turn
-// "throwaway" into "the real thing".
+// TestThrowawayPaths: the containment rule follows symlinks, the root is the
+// state directory's parent, and that parent may be neither the temp root itself
+// nor anything under HOME.
 func TestThrowawayPaths(t *testing.T) {
 	dir := t.TempDir()
 	root, err := cred.Resolve(dir)
@@ -427,12 +522,35 @@ func TestThrowawayPaths(t *testing.T) {
 		t.Fatalf("checkThrowaway(%q) = nil, want a refusal", outside)
 	}
 
-	t.Run("temp dir inside home", func(t *testing.T) {
+	t.Run("state dir is the temp root", func(t *testing.T) {
+		if _, err := drillRoot(os.TempDir()); err == nil {
+			t.Fatalf("drillRoot(%q) = nil, want a refusal: /tmp is shared by every drill", os.TempDir())
+		}
+	})
+
+	t.Run("state dir sits directly in the temp root", func(t *testing.T) {
+		if _, err := drillRoot(filepath.Join(os.TempDir(), "keryx-state")); err == nil {
+			t.Fatalf("drillRoot() = nil, want a refusal: the root would be /tmp itself")
+		}
+	})
+
+	t.Run("state dir under HOME", func(t *testing.T) {
 		home := t.TempDir()
 		t.Setenv("HOME", home)
-		t.Setenv("TMPDIR", home)
-		if _, err := throwawayRoot(); err == nil {
-			t.Fatalf("throwawayRoot() with TMPDIR=$HOME = nil, want a refusal")
+		if _, err := drillRoot(filepath.Join(home, "run", "state")); err == nil {
+			t.Fatalf("drillRoot() = nil, want a refusal: a drill writes into a directory it made")
+		}
+	})
+
+	t.Run("TMPDIR=/ does not widen the root", func(t *testing.T) {
+		state := filepath.Join(t.TempDir(), "state")
+		t.Setenv("TMPDIR", "/")
+		got, err := drillRoot(state)
+		if err != nil {
+			t.Fatalf("drillRoot(%q) with TMPDIR=/ = %v, want the sandbox", state, err)
+		}
+		if got == "/" {
+			t.Fatalf("drillRoot(%q) = %q: TMPDIR must not choose the root", state, got)
 		}
 	})
 }

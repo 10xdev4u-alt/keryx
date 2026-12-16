@@ -2,9 +2,12 @@
 // nothing else.
 //
 // Both of them write, so both refuse to run unless HOME and KERYX_STATE_DIR are
-// throwaway. `refresh` can also spend a token, so it refuses without --drill and
-// a loopback portal URL. Exit 4 is misuse (PLAN.md §7), and every refusal is a
-// way a drill could reach the real credential or the real portal.
+// throwaway. The root they are checked against is the directory that holds
+// KERYX_STATE_DIR, not the temp dir: TMPDIR=/ is an ancestor of every home and
+// every authority, so a root taken from the environment cannot tell a sandbox
+// from the real thing. `refresh` can also spend a token, so it refuses without
+// --drill and a loopback portal URL. Exit 4 is misuse (PLAN.md §7), and every
+// refusal is a way a drill could reach the real credential or the real portal.
 //
 // `boot` cannot spend anything: it replays a journal and never POSTs, and it
 // takes no portal for that reason. It still writes the authority when it applies
@@ -31,8 +34,9 @@ const drillUsage = `usage:
   keryx drill refresh --drill --portal-url http://127.0.0.1:8687 [--json]
   keryx drill boot [--json]
 
-Both commands write, so both refuse to run unless HOME and KERYX_STATE_DIR are
-throwaway: the authority is $HOME/.hermes/auth.json and the journal is in
+Both commands write, so both refuse to run unless KERYX_STATE_DIR is a directory
+of its own under the temp dir and HOME (the authority) is inside that same
+directory: the authority is $HOME/.hermes/auth.json and the journal is in
 KERYX_STATE_DIR. refresh also requires --drill and a loopback --portal-url,
 because it can spend a token. boot replays a journal and never POSTs, so it
 needs no portal.
@@ -91,10 +95,12 @@ func runDrillRefresh(args []string, out, errOut io.Writer) int {
 		fmt.Fprintf(errOut, "keryx drill refresh: %v\n", err)
 		return 4
 	}
-	stateDir, authPath, code := drillPaths(errOut)
+	root, stateDir, authPath, code := drillPaths(errOut)
 	if code != 0 {
 		return code
 	}
+	// Armed only after every refusal: a variable alone must not be enough.
+	cred.EnableDrillSeam(root)
 
 	r := &cred.Refresher{AuthPath: authPath, StateDir: stateDir, PortalURL: *portalURL}
 	// The drill's refresh is always forced: the point is to redeem a token, not
@@ -110,71 +116,76 @@ func runDrillBoot(args []string, out, errOut io.Writer) int {
 	if err := fs.Parse(args); err != nil {
 		return 4
 	}
-	stateDir, authPath, code := drillPaths(errOut)
+	root, stateDir, authPath, code := drillPaths(errOut)
 	if code != 0 {
 		return code
 	}
+	cred.EnableDrillSeam(root)
 
 	r := &cred.Refresher{AuthPath: authPath, StateDir: stateDir}
 	outcome, err := r.Replay()
 	return report("boot", r, outcome, err, *asJSON, out, errOut)
 }
 
-// drillPaths returns the state directory and authority path, or an exit code.
+// drillPaths returns the drill root, the state directory and the authority path,
+// or an exit code.
 //
-// Both paths must resolve under the throwaway root, which is the system temp dir
-// with the home directory ruled out. The state directory check is what keeps a
-// journal from outliving the run; the authority check is what keeps an easy
-// paste — the right KERYX_STATE_DIR and the real HOME — from replacing the live
-// credential with the stub's tokens while every other refusal stays green.
-func drillPaths(errOut io.Writer) (stateDir, authPath string, code int) {
+// The root is the parent of KERYX_STATE_DIR, and the authority must be inside it.
+// That is the shape the runbook already builds — one mktemp -d holding home/ and
+// state/ — and it is the only part of the pair the operator chose for this drill.
+// The state check keeps a journal from outliving the run; the authority check
+// keeps an easy paste (the right KERYX_STATE_DIR, the real HOME) from replacing
+// the live credential while every other refusal stays green.
+func drillPaths(errOut io.Writer) (root, stateDir, authPath string, code int) {
 	stateDir = os.Getenv("KERYX_STATE_DIR")
 	if stateDir == "" {
 		fmt.Fprintln(errOut, "keryx drill: KERYX_STATE_DIR must be set; it is where the journal lives")
-		return "", "", 4
+		return "", "", "", 4
 	}
-	root, err := throwawayRoot()
+	root, err := drillRoot(stateDir)
 	if err != nil {
 		fmt.Fprintf(errOut, "keryx drill: %v\n", err)
-		return "", "", 4
+		return "", "", "", 4
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		fmt.Fprintf(errOut, "keryx drill: %v\n", err)
-		return "", "", 4
+		return "", "", "", 4
 	}
 	authPath = filepath.Join(home, ".hermes", "auth.json")
 	if err := checkThrowaway("HOME (the authority's directory)", filepath.Dir(authPath), root); err != nil {
 		fmt.Fprintf(errOut, "keryx drill: %v\n", err)
-		fmt.Fprintln(errOut, "keryx drill: set HOME to a throwaway directory; docs/runbook/drill.md shows the sandbox")
-		return "", "", 4
-	}
-	if err := checkThrowaway("KERYX_STATE_DIR", stateDir, root); err != nil {
-		fmt.Fprintf(errOut, "keryx drill: %v\n", err)
-		return "", "", 4
+		fmt.Fprintf(errOut, "keryx drill: set HOME to a directory inside %s; docs/runbook/drill.md shows the sandbox\n", root)
+		return "", "", "", 4
 	}
 	if _, err := os.Stat(filepath.Dir(authPath)); err != nil {
 		fmt.Fprintf(errOut, "keryx drill: %v\nkeryx drill: create %s and put the seed authority in it\n", err, filepath.Dir(authPath))
-		return "", "", 4
+		return "", "", "", 4
 	}
 	// After the checks, so a refusal leaves nothing behind: a directory created
 	// before the refusal is a directory exit 4 did not mean to make.
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		fmt.Fprintf(errOut, "keryx drill: %v\n", err)
-		return "", "", 4
+		return "", "", "", 4
 	}
 	if err := checkJournalChain(authPath, stateDir); err != nil {
 		fmt.Fprintf(errOut, "keryx drill: %v\n", err)
-		return "", "", 4
+		return "", "", "", 4
 	}
-	return stateDir, authPath, 0
+	return root, stateDir, authPath, 0
 }
 
-// checkJournalChain refuses a journal that belongs to a different refresh-token
-// chain than the authority. Both variables are throwaway, so the pair can still
-// be mismatched, and the resolver treats a journal for another chain as stale —
-// it deletes it. The drill can see the mismatch before that happens, and a wrong
-// pair of variables should stop the run, not be resolved by it.
+// checkJournalChain refuses a journal that is neither this authority's chain nor
+// one the authority has moved past.
+//
+// A journal is one rotation behind the authority in the state Replay exists for:
+// the answer was written and only the unlink was lost, so the journal names the
+// pre-rotation token at the POST's epoch while the authority carries the answer
+// at the next epoch. That is legitimate, and the discriminator is the epoch, not
+// the fingerprint. A mismatch at or ahead of the authority's epoch is a wrong
+// pair of HOME and KERYX_STATE_DIR: the resolver would delete the file as stale,
+// and the drill refuses instead, because the file is the only record preventing
+// a re-POST for the chain that wrote it.
 func checkJournalChain(authPath, stateDir string) error {
 	j, ok, err := cred.ReadJournal(cred.JournalPath(stateDir))
 	if err != nil || !ok {
@@ -187,23 +198,37 @@ func checkJournalChain(authPath, stateDir string) error {
 		// An absent or unparseable authority is likewise the operation's.
 		return nil
 	}
-	if got := cred.Fingerprint(c.RefreshToken); got != j.RefreshFingerprint {
-		return fmt.Errorf(
-			"the journal in %s is for refresh chain %s, the authority is %s; HOME and KERYX_STATE_DIR name different drills",
-			stateDir, j.RefreshFingerprint, got)
+	if cred.Fingerprint(c.RefreshToken) == j.RefreshFingerprint {
+		return nil
 	}
-	return nil
+	if c.EpochSet && c.Epoch > j.Epoch {
+		return nil
+	}
+	return fmt.Errorf(
+		"the journal in %s is for refresh chain %s at epoch %s, and the authority is %s at epoch %s; HOME and KERYX_STATE_DIR name different drills",
+		stateDir, j.RefreshFingerprint, epochString(true, j.Epoch), cred.Fingerprint(c.RefreshToken), epochString(c.EpochSet, c.Epoch))
 }
 
-// throwawayRoot is the containment root: the system temp dir, resolved, and
-// refused when it is the home directory or inside it.
+// drillRoot is the directory this drill may write into: the parent of the state
+// directory the operator named.
 //
-// TMPDIR=$HOME would otherwise turn every "under the temp dir" check into "under
-// HOME", which is the one thing these commands must never accept.
-func throwawayRoot() (string, error) {
+// It comes from KERYX_STATE_DIR rather than from TMPDIR on purpose. TMPDIR=/ is an
+// ancestor of every home directory and every authority, so a root read from the
+// environment cannot separate a sandbox from the real thing; the directory that
+// holds the state dir is the one path the operator chose for this run. The root
+// must be a directory of its own under the temp dir, not the temp root itself:
+// two drills sharing /tmp would share one journal.
+func drillRoot(stateDir string) (string, error) {
 	tmp, err := cred.Resolve(os.TempDir())
 	if err != nil {
 		return "", err
+	}
+	root, err := cred.Resolve(filepath.Dir(stateDir))
+	if err != nil {
+		return "", fmt.Errorf("KERYX_STATE_DIR %q cannot be resolved: %v", stateDir, err)
+	}
+	if root == tmp || !cred.Within(tmp, root) {
+		return "", fmt.Errorf("KERYX_STATE_DIR %q must be a directory inside a directory of its own under %s, not directly in it", stateDir, tmp)
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -213,10 +238,19 @@ func throwawayRoot() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if cred.Within(homeReal, tmp) {
-		return "", fmt.Errorf("the temp dir %s is the home directory or inside it; a drill cannot tell throwaway from real", tmp)
+	if cred.Within(homeReal, root) {
+		return "", fmt.Errorf("KERYX_STATE_DIR %q is under HOME %s; a drill writes only into a directory it made", stateDir, homeReal)
 	}
-	return tmp, nil
+	return root, nil
+}
+
+// epochString renders an epoch the way the snapshot contract does: "absent" when
+// the file carries none, because every runbook row distinguishes the two.
+func epochString(set bool, epoch int64) string {
+	if !set {
+		return "absent"
+	}
+	return strconv.FormatInt(epoch, 10)
 }
 
 // checkThrowaway refuses a path that does not resolve under root. Resolution
@@ -241,13 +275,8 @@ func report(command string, r *cred.Refresher, outcome cred.Outcome, err error, 
 			return 4
 		}
 	} else {
-		// Every row in the runbook distinguishes `absent` from `1`, so the
-		// human output has to be able to say it too.
-		epoch := "absent"
-		if snap.EpochSet {
-			epoch = strconv.FormatInt(snap.Epoch, 10)
-		}
-		fmt.Fprintf(out, "command: %s\noutcome: %s\nepoch: %s\njournal: %s\n", snap.Command, snap.Outcome, epoch, snap.Journal)
+		fmt.Fprintf(out, "command: %s\noutcome: %s\nepoch: %s\njournal: %s\n",
+			snap.Command, snap.Outcome, epochString(snap.EpochSet, snap.Epoch), snap.Journal)
 		if snap.Error != "" {
 			fmt.Fprintf(out, "error: %s\n", snap.Error)
 		}

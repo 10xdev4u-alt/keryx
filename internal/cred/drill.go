@@ -5,10 +5,12 @@
 // names an instant, the process announces it and blocks until it is killed at
 // that point. It cannot skip a write, reorder one, or return early.
 //
-// The seam only fires for a path under the system temp dir. That is the same rule
-// the drill commands enforce on HOME and KERYX_STATE_DIR, and it is why a stray
-// `export KERYX_DRILL_PAUSE=...` cannot park a real `keryx serve` in the middle
-// of writing the live authority: the live authority is not under /tmp.
+// Two things must both be true before the hook does anything: a drill must have
+// called EnableDrillSeam with its own throwaway root, and the file about to be
+// written must be inside that root. The environment variable alone is inert, so
+// a stray `export KERYX_DRILL_PAUSE=...` cannot park a live `keryx serve` inside
+// writeFileAtomic on the real authority — under any TMPDIR, because the root is
+// not read from the environment.
 //
 // A test may replace drillBlock to snapshot the disk at the instant and continue;
 // that name is in the guard's seam list, so only a _test.go may assign it.
@@ -42,6 +44,19 @@ const (
 // DrillPauseEnv names the instant to stop at.
 const DrillPauseEnv = "KERYX_DRILL_PAUSE"
 
+// drillRoot is the directory a drill armed the seam for; empty means no drill
+// has armed it. Enabled before the refresh starts and read on the same
+// goroutine's path, so it needs no lock: arming after a refresh has begun is not
+// a supported order.
+var drillRoot string
+
+// EnableDrillSeam arms the seam for writes under root, and disarms it when root
+// is empty. Only the drill command calls it, after its own path checks; nothing
+// in a serving path does, which is what makes DrillPauseEnv inert there.
+func EnableDrillSeam(root string) {
+	drillRoot = root
+}
+
 // drillBlock is what a pause does once it has announced itself. Production
 // blocks until the drill's SIGKILL. A test replaces it to read the disk at that
 // instant and carry on; assigning it from a non-test file is a guard violation.
@@ -51,43 +66,27 @@ var drillBlock = func() {
 	}
 }
 
-// drillPause stops the process at point when DrillPauseEnv names it and path is
-// throwaway, and returns immediately otherwise.
+// drillPause stops the process at point when a drill armed the seam, the
+// environment names that point, and path is inside the armed root. Otherwise it
+// returns immediately and writes nothing: a daemon must not log a line per
+// authority write because someone exported a variable.
 func drillPause(point, path string) {
-	if os.Getenv(DrillPauseEnv) != point {
+	if drillRoot == "" || os.Getenv(DrillPauseEnv) != point {
 		return
 	}
-	ok, err := UnderTemp(path)
-	if err != nil || !ok {
-		// Not an error: the environment names a point the caller is not running
-		// in. Say so on a different prefix than "drill pause", or a drill whose
-		// wait greps for that line would kill at a pause that never happened.
-		fmt.Fprintf(os.Stderr, "not pausing at %s: %s is not under the temp dir\n", point, path)
+	real, err := Resolve(path)
+	if err != nil || !Within(drillRoot, real) {
+		// A drill is running and its own write is outside the root it armed:
+		// that is a bug in the command, and silence would make the drill wait
+		// for a line that never comes. A different prefix keeps the drill's
+		// `drill pause` wait from matching a pause that did not happen.
+		fmt.Fprintf(os.Stderr, "not pausing at %s: %s is outside the drill root %s\n", point, path, drillRoot)
 		return
 	}
 	// stderr, not stdout: a drill greps this line out of the run log while the
 	// command's own JSON goes to stdout.
 	fmt.Fprintf(os.Stderr, "drill pause: %s\n", point)
 	drillBlock()
-}
-
-// UnderTemp reports whether path is inside the system temp dir after resolving
-// symlinks. A path that does not exist yet resolves through its nearest existing
-// parent, so a caller can check before creating anything.
-//
-// This is the one definition of "throwaway" in the tree: the drill commands use
-// it on HOME, KERYX_STATE_DIR and the authority, and the seam uses it on the file
-// it is about to write.
-func UnderTemp(path string) (bool, error) {
-	real, err := Resolve(path)
-	if err != nil {
-		return false, err
-	}
-	root, err := Resolve(os.TempDir())
-	if err != nil {
-		return false, err
-	}
-	return Within(root, real), nil
 }
 
 // Resolve resolves every symlink in path, tolerating components that do not

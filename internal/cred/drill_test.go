@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -64,6 +65,8 @@ func TestPausePointsStopWhereTheRunbookSays(t *testing.T) {
 		t.Run(tc.point, func(t *testing.T) {
 			t.Setenv(DrillPauseEnv, tc.point)
 			dir := t.TempDir()
+			EnableDrillSeam(dir)
+			t.Cleanup(func() { EnableDrillSeam("") })
 			auth := writeAuth(t, dir, "old-access", "old-refresh", testNow().Add(time.Hour), 0)
 			// The pre-Keryx file has no epoch at all, as a Hermes-written copy
 			// does not: the rows in the runbook start from `absent`.
@@ -154,7 +157,10 @@ func restoreDrillBlock() func() {
 
 func TestPauseIsInertUnlessTheEnvironmentNamesIt(t *testing.T) {
 	t.Setenv(DrillPauseEnv, PauseMidAuthorityWrite)
-	path := filepath.Join(t.TempDir(), "auth.json")
+	dir := t.TempDir()
+	EnableDrillSeam(dir)
+	t.Cleanup(func() { EnableDrillSeam("") })
+	path := filepath.Join(dir, "auth.json")
 
 	for _, point := range []string{
 		PauseBeforeSentJournal,
@@ -181,16 +187,64 @@ func TestPauseIsInertUnlessTheEnvironmentNamesIt(t *testing.T) {
 	}
 }
 
-// TestPauseIsInertOutsideTheTempDir is what keeps one stray `export` from parking
-// a real daemon mid-write: the variable names the point, and the path is the
-// reason the pause still will not fire.
-func TestPauseIsInertOutsideTheTempDir(t *testing.T) {
+// TestPauseIsInertUntilADrillEnablesIt is the environment-variable half: a
+// daemon that never calls EnableDrillSeam ignores KERYX_DRILL_PAUSE, under any
+// TMPDIR, so a stray `export` cannot park it mid-write.
+func TestPauseIsInertUntilADrillEnablesIt(t *testing.T) {
+	EnableDrillSeam("")
+	t.Cleanup(func() { EnableDrillSeam("") })
+	t.Setenv(DrillPauseEnv, PauseMidAuthorityWrite)
+
+	fired := false
+	drillBlock = func() { fired = true }
+	defer func() { drillBlock = restoreDrillBlock() }()
+
+	got := captureStderr(t, func() {
+		drillPause(PauseMidAuthorityWrite, filepath.Join(t.TempDir(), "auth.json"))
+	})
+	if fired {
+		t.Fatal("a pause fired before any drill armed the seam")
+	}
+	if got != "" {
+		t.Fatalf("an unarmed seam wrote to stderr: %q", got)
+	}
+}
+
+// captureStderr runs fn with os.Stderr on a pipe and returns what it wrote. The
+// seam's only observable effect besides blocking is its stderr line, so a test
+// that says "nothing happened" has to read it.
+func captureStderr(t *testing.T, fn func()) string {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := os.Stderr
+	os.Stderr = w
+	defer func() { os.Stderr = old }()
+	fn()
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	out, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(out)
+}
+
+// TestPauseIsInertOutsideTheDrillRoot is the path half: armed for one sandbox, a
+// write anywhere else is not this drill's, and the pause must not fire.
+func TestPauseIsInertOutsideTheDrillRoot(t *testing.T) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		t.Skipf("no home directory: %v", err)
 	}
-	if ok, _ := UnderTemp(home); ok {
-		t.Skipf("the real home %q is under the temp dir", home)
+	root := t.TempDir()
+	EnableDrillSeam(root)
+	t.Cleanup(func() { EnableDrillSeam("") })
+	if Within(root, home) {
+		t.Skipf("the real home %q is inside %q", home, root)
 	}
 	t.Setenv(DrillPauseEnv, PauseMidAuthorityWrite)
 
@@ -199,7 +253,7 @@ func TestPauseIsInertOutsideTheTempDir(t *testing.T) {
 	drillPause(PauseMidAuthorityWrite, filepath.Join(home, ".hermes", "auth.json"))
 	drillBlock = restoreDrillBlock()
 	if fired {
-		t.Fatal("a pause fired for the real authority: the seam must be inert outside the temp dir")
+		t.Fatal("a pause fired for the real authority: the seam must be inert outside the drill root")
 	}
 }
 
@@ -211,6 +265,8 @@ func TestAnsweredPauseOnlyFiresForA200(t *testing.T) {
 		t.Run(strconv.Itoa(status), func(t *testing.T) {
 			t.Setenv(DrillPauseEnv, PauseAfterAnsweredJournal)
 			dir := t.TempDir()
+			EnableDrillSeam(dir)
+			t.Cleanup(func() { EnableDrillSeam("") })
 			auth := writeAuth(t, dir, "old-access", "old-refresh", testNow().Add(time.Hour), 0)
 			portal := newPortal(t, func(w http.ResponseWriter, r *http.Request) {
 				w.WriteHeader(status)
