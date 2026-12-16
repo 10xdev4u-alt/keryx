@@ -16,11 +16,20 @@ import (
 // excludes nobody, and still looks right to every test this package can run
 // against itself.
 func AuthLockPath(authPath string) string {
-	base := filepath.Base(authPath)
-	if ext := filepath.Ext(base); ext != "" && ext != base {
-		return strings.TrimSuffix(authPath, ext) + ".lock"
+	authPath = strings.TrimRight(authPath, string(filepath.Separator))
+	if authPath == "" {
+		return ".lock"
 	}
-	return authPath + ".lock"
+	base := filepath.Base(authPath)
+	// pathlib treats a leading-dot name as having no suffix, so ".auth" gets
+	// one appended rather than replaced.
+	stem := strings.TrimSuffix(base, filepath.Ext(base))
+	if stem == "" {
+		stem = base
+	}
+	// Join, not concatenation: filepath.Dir normalizes the separator and Join
+	// keeps a relative authority relative.
+	return filepath.Join(filepath.Dir(authPath), stem+".lock")
 }
 
 // WithAuthLock runs fn while holding the authority's lock, which is the only way
@@ -28,18 +37,21 @@ func AuthLockPath(authPath string) string {
 // ignores the error has not run fn, and nothing can redeem a token outside fn.
 //
 // wait bounds how long to wait for a peer; zero means try once.
-func WithAuthLock(authPath string, wait time.Duration, fn func() error) error {
+func WithAuthLock(authPath string, wait time.Duration, fn func() error) (err error) {
+	if fn == nil {
+		return errors.New("cred: nil critical section")
+	}
 	l, err := acquireLock(AuthLockPath(authPath), wait)
 	if err != nil {
 		return err
 	}
-	fnErr := fn()
-	relErr := l.release()
-	if fnErr != nil {
-		if relErr != nil {
-			return errors.Join(fnErr, relErr)
+	// Deferred, not sequential: a panic inside fn must not leave the flock held
+	// by the only process that can release it. net/http recovers handler panics,
+	// so the process survives and would then blame a peer for its own lock.
+	defer func() {
+		if relErr := l.release(); relErr != nil {
+			err = errors.Join(err, relErr)
 		}
-		return fnErr
-	}
-	return relErr
+	}()
+	return fn()
 }

@@ -60,6 +60,12 @@ func acquireLock(lockPath string, wait time.Duration) (*authLock, error) {
 		case errors.Is(err, syscall.EWOULDBLOCK):
 			// EWOULDBLOCK and EAGAIN are the same errno here, so one check
 			// covers both spellings.
+		case errors.Is(err, syscall.ENOLCK), errors.Is(err, syscall.EOPNOTSUPP):
+			// The share refuses locking outright. That is the same starting fact
+			// as a fake flock — exclusion is impossible here — so it gets the
+			// same sentinel, and a boot check that exits on ErrNoLock exits.
+			f.Close()
+			return nil, fmt.Errorf("%w: flock is unsupported here: %v", ErrNoLock, err)
 		default:
 			f.Close()
 			return nil, fmt.Errorf("flock %s: %w", lockPath, err)
@@ -85,7 +91,7 @@ func (l *authLock) release() error {
 		return errLockReleased
 	}
 	f := l.f
-	l.f = nil
+	l.f = nil // before Close: a descriptor we no longer own is never retried
 	return f.Close()
 }
 
@@ -111,7 +117,11 @@ func sameInode(f *os.File, path string) bool {
 }
 
 // ProveExclusion is the boot check: take the lock, then require a second
-// exclusive lock from a second descriptor to be refused. A filesystem where
+// exclusive lock from a second descriptor to be refused. The two descriptors are
+// in one process: a filesystem that emulated flock per process instead of per
+// open file description would pass this, but every real kernel is
+// per-description, and the drill against a live Hermes process is what covers
+// the cruder failures. A filesystem where
 // flock is a no-op lets the second lock in and this returns ErrNoLock; the
 // daemon must exit rather than run unprotected.
 //

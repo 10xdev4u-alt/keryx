@@ -265,8 +265,20 @@ func TestProveExclusionDoesNotTouchTheLockFile(t *testing.T) {
 }
 
 func TestProveExclusionRefusesToRunOnAnAuthorityPathThatIsALock(t *testing.T) {
-	if err := ProveExclusion("/home/u/.hermes/auth.lock", time.Second); err == nil {
-		t.Fatal("the boot proof accepted a path that is already a lock file")
+	// A path under t.TempDir(), not a plausible-looking home: with /home/u
+	// missing, the guard could be deleted and the proof would still fail, on
+	// ENOENT, and this test would pass while proving nothing.
+	p := filepath.Join(t.TempDir(), "auth.lock")
+	if err := os.WriteFile(p, []byte("424242\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := ProveExclusion(p, time.Second)
+	if err == nil || !strings.Contains(err.Error(), "already a lock path") {
+		t.Fatalf("err = %v, want the guard to refuse a lock path as the authority", err)
+	}
+	b, readErr := os.ReadFile(p)
+	if readErr != nil || string(b) != "424242\n" {
+		t.Fatalf("the refused proof touched the file: %q %v", b, readErr)
 	}
 }
 
@@ -350,6 +362,95 @@ func TestWithAuthLockDoesNotRunWhenLocked(t *testing.T) {
 	}
 	if ran {
 		t.Fatal("fn ran without the lock")
+	}
+}
+
+func TestWithAuthLockReleasesAfterAPanic(t *testing.T) {
+	a := authPath(t)
+	func() {
+		defer func() { _ = recover() }()
+		_ = WithAuthLock(a, 0, func() error { panic("boom") })
+	}()
+	l, err := acquireLock(AuthLockPath(a), 0)
+	if err != nil {
+		t.Fatalf("after a panic the lock is still held: %v", err)
+	}
+	_ = l.release()
+}
+
+func TestWithAuthLockRefusesANilSection(t *testing.T) {
+	a := authPath(t)
+	if err := WithAuthLock(a, 0, nil); err == nil {
+		t.Fatal("a nil critical section was accepted")
+	}
+	l, err := acquireLock(AuthLockPath(a), 0)
+	if err != nil {
+		t.Fatalf("the nil section took the lock: %v", err)
+	}
+	_ = l.release()
+}
+
+func TestAcquireReportsAnUnsupportedFilesystemAsNoLock(t *testing.T) {
+	for _, errno := range []error{syscall.ENOLCK, syscall.EOPNOTSUPP} {
+		real := flock
+		flock = func(int, int) error { return errno }
+		err := WithAuthLock(authPath(t), 0, func() error {
+			t.Fatal("fn ran on a filesystem that cannot lock")
+			return nil
+		})
+		flock = real
+		if !errors.Is(err, ErrNoLock) {
+			t.Fatalf("flock=%v: err = %v, want ErrNoLock", errno, err)
+		}
+	}
+}
+
+func TestAcquireRetriesAnInterruptedFlock(t *testing.T) {
+	real := flock
+	calls := 0
+	flock = func(fd, how int) error {
+		calls++
+		if calls == 1 {
+			return syscall.EINTR
+		}
+		return real(fd, how)
+	}
+	t.Cleanup(func() { flock = real })
+
+	l, err := acquireLock(AuthLockPath(authPath(t)), 0)
+	if err != nil {
+		t.Fatalf("err = %v, want the interrupted flock retried", err)
+	}
+	if calls < 2 {
+		t.Fatalf("flock calls = %d, want at least 2", calls)
+	}
+	_ = l.release()
+}
+
+func TestReleaseRaceYieldsOneSuccess(t *testing.T) {
+	p := AuthLockPath(authPath(t))
+	l, err := acquireLock(p, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const racers = 4
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	ok := 0
+	for range racers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := l.release(); err == nil {
+				mu.Lock()
+				ok++
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	if ok != 1 {
+		t.Fatalf("%d goroutines released the same lock successfully, want 1", ok)
 	}
 }
 
