@@ -404,6 +404,13 @@ func TestTheDrillRootIsAssignedOnlyByItsSetter(t *testing.T) {
 			body: "package cred\n\nfunc f() { drillRoot = &drillRoot }\n",
 			want: 1,
 		},
+		{
+			// An increment is an assignment with no `=` for the other cases.
+			name: "an increment",
+			file: "internal/cred/lock_unix.go",
+			body: "package cred\n\nfunc f() { flock++ }\n",
+			want: 1,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

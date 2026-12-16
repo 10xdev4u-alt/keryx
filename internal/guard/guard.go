@@ -161,6 +161,9 @@ func seamAssignments(rel, body string) []Violation {
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, rel, body, parser.SkipObjectResolution)
 	if err != nil {
+		// No package name is available, so this fallback is not package-scoped:
+		// a broken file in an unrelated package can be reported. It fails
+		// closed, which is the right direction for a rule about a credential.
 		var out []Violation
 		for i, line := range strings.Split(body, "\n") {
 			if !strings.HasPrefix(strings.TrimSpace(line), "//") && assignsSeam(line) {
@@ -228,6 +231,11 @@ func (v *seamVisitor) Visit(n ast.Node) ast.Visitor {
 			v.checkAssigned(x.Key)
 			v.checkAssigned(x.Value)
 		}
+	case *ast.IncDecStmt:
+		// flock++ is an assignment with no `=` for the other cases to see. No
+		// current seam compiles with one, but the rule is about what the file
+		// says, not about what this version of the package happens to type-check.
+		v.checkAssigned(x.X)
 	case *ast.UnaryExpr:
 		id, ok := x.X.(*ast.Ident)
 		if x.Op == token.AND && ok && isSeam(id.Name) {
