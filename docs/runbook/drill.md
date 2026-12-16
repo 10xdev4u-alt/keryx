@@ -401,9 +401,11 @@ carries the same chain's previous token and no epoch to compare.
 `make drill` runs the control, all four kill points, and the refusal row against the stub and asserts
 every value in the table above: 68 assertions in one process, reproducible from a clean checkout. The
 exit codes it exercises are the ones [PLAN.md §7](../plan/PLAN.md) names: 0 for a completed replay or
-a refresh, 2 for an unresolved `sent` journal or an absent credential, and 5 for a refusal that spent
-nothing. A lock held by another process also exits 5; no row holds one, because the command waits 30
-seconds for it by default.
+a refresh, 2 for an unresolved `sent` journal or an absent credential, and 5 for a refusal. Row R's
+`500` arrives before the portal rotates, so that refusal spent nothing; a `500` **after** a rotation
+exits 5 as well and does not, which is [#36](https://github.com/10xdev4u-alt/keryx/issues/36). A lock
+held by another process also exits 5; no row holds one, because the command waits 30 seconds for it by
+default.
 
 Still not verified:
 

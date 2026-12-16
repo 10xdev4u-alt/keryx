@@ -162,6 +162,18 @@ func drillPaths(errOut io.Writer) (root, stateDir, authPath string, code int) {
 		fmt.Fprintf(errOut, "keryx drill: %v\nkeryx drill: create %s and put the seed authority in it\n", err, filepath.Dir(authPath))
 		return "", "", "", 4
 	}
+	// The directory can be inside the root while auth.json itself is a link out
+	// of it: the write replaces the link, but the read follows it, so the seed
+	// would be the live credential and the drill would report a rotation of it.
+	realAuth, err := cred.Resolve(authPath)
+	if err != nil {
+		fmt.Fprintf(errOut, "keryx drill: %v\n", err)
+		return "", "", "", 4
+	}
+	if !cred.Within(root, realAuth) {
+		fmt.Fprintf(errOut, "keryx drill: %s resolves to %s, outside the drill root %s; the authority must be a file in the sandbox\n", authPath, realAuth, root)
+		return "", "", "", 4
+	}
 	// After the checks, so a refusal leaves nothing behind: a directory created
 	// before the refusal is a directory exit 4 did not mean to make.
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {

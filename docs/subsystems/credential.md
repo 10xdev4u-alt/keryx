@@ -108,9 +108,12 @@ only the unlink was lost — is the state replay exists for, and is resolved nor
 
 Both print fingerprints and an epoch, never a token, because the output goes into a run log. Exit codes
 follow [PLAN.md §7](../plan/PLAN.md): 0 done, 2 a human decides (`ErrUnknownOutcome`, `ErrAbsent`, a
-terminal refusal), 5 another owner holds the lock or the portal refused without spending anything
-(`ErrRetryable`). A journal from a crashed run is 2, not 5: the drill cannot see a peer, and a live
-refresh and a dead one leave the same file.
+terminal refusal), 5 another owner holds the lock or the portal answered without a grant
+(`ErrRetryable`). Exit 5 does **not** by itself mean the token was unspent: a `500` **after** the portal
+rotated answers `ErrRetryable` too, and that case is [#36](https://github.com/10xdev4u-alt/keryx/issues/36),
+where a restart re-POSTs a spent token. Row R's `500` arrives before rotation, so that row is safe; the
+code cannot know for a status alone. A journal from a crashed run is 2, not 5: the drill cannot see a
+peer, and a live refresh and a dead one leave the same file.
 
 ## Invariants, one test each
 

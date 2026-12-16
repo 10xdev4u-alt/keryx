@@ -542,6 +542,29 @@ func TestThrowawayPaths(t *testing.T) {
 		}
 	})
 
+	t.Run("authority is a link out of the root", func(t *testing.T) {
+		home, _ := drillHome(t, "old-access", "old-refresh")
+		realAuth := filepath.Join(t.TempDir(), "auth.json")
+		if err := os.WriteFile(realAuth, []byte(`{"providers":{"nous":{"access_token":"live","refresh_token":"live"}}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		auth := authPath(home)
+		if err := os.Remove(auth); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(realAuth, auth); err != nil {
+			t.Skipf("cannot create a symlink here: %v", err)
+		}
+
+		code, _, errOut := runDrillOut(t, "boot")
+		if code != 4 {
+			t.Fatalf("exit = %d, want 4: a linked authority is not the sandbox's", code)
+		}
+		if !strings.Contains(errOut, "outside the drill root") {
+			t.Fatalf("the refusal did not name the escape: %q", errOut)
+		}
+	})
+
 	t.Run("state dir is a link out of the root", func(t *testing.T) {
 		sandbox, elsewhere := t.TempDir(), t.TempDir()
 		link := filepath.Join(sandbox, "state")
