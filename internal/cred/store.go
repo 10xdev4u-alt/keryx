@@ -31,6 +31,12 @@ type Credential struct {
 	Scope        string
 	ExpiresAt    time.Time
 	Epoch        int64
+	// ObtainedAt and ExpiresIn are what Hermes writes beside expires_at when it
+	// refreshes. They are write-only here: Parse does not read them back, so a
+	// zero value means "not written this time" and a restore cannot invent a
+	// timestamp it never had.
+	ObtainedAt time.Time
+	ExpiresIn  int64
 	// EpochSet reports whether the file carried a credential_epoch at all.
 	// Absent is not the same as zero: a pre-keryx file has no epoch, and a
 	// journal cannot be older than the first epoch written.
