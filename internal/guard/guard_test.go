@@ -104,6 +104,30 @@ func TestX(t *testing.T) {
 	}
 }
 
+// TestTheSeamRuleDoesNotDependOnTheScanRoot is R5-L1: the rule compared a
+// root-relative path prefix, so scanning `internal/` instead of `.` silently
+// stopped applying it. The package name is not relative to anything.
+func TestTheSeamRuleDoesNotDependOnTheScanRoot(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, "internal/cred/refresh.go", "package cred\n\nfunc init() { drillRoot = \"/\" }\n")
+
+	got, err := Scan(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("violations from the repo root = %v, want one", got)
+	}
+
+	got, err = Scan(filepath.Join(root, "internal"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("violations from internal/ = %v, want one: the rule must not depend on where the scan starts", got)
+	}
+}
+
 func TestSeamDeclarationIsNotAnAssignment(t *testing.T) {
 	root := t.TempDir()
 	write(t, root, "internal/cred/lock_unix.go", `package cred
@@ -358,6 +382,27 @@ func TestTheDrillRootIsAssignedOnlyByItsSetter(t *testing.T) {
 			file: "internal/proxy/server.go",
 			body: "package proxy\n\nfunc f() { flock = nil }\n",
 			want: 0,
+		},
+		{
+			// A range statement assigns through Key/Value, not Lhs.
+			name: "a range statement",
+			file: "internal/cred/refresh.go",
+			body: "package cred\n\nfunc arm() {\n\tfor _, drillRoot = range []string{\"/\"} {\n\t}\n}\n",
+			want: 1,
+		},
+		{
+			// `:=` shadows the seam with a new local; it does not arm it.
+			name: "a shadowing declaration",
+			file: "internal/cred/refresh.go",
+			body: "package cred\n\nfunc f() {\n\tdrillRoot := \"/\"\n\t_ = drillRoot\n}\n",
+			want: 0,
+		},
+		{
+			// One statement, two findings about it: the report is one line.
+			name: "an assignment and its address on one line",
+			file: "internal/cred/other.go",
+			body: "package cred\n\nfunc f() { drillRoot = &drillRoot }\n",
+			want: 1,
 		},
 	}
 	for _, tc := range cases {

@@ -67,8 +67,10 @@ var seamOwners = map[string]struct{ file, fn string }{
 
 // seamPackage is the only package the seam names mean anything in. A file in
 // another package may have its own `flock`; reporting it would be a false
-// positive that teaches the reader to ignore the rule.
-var seamPackage = filepath.Join("internal", "cred") + string(filepath.Separator)
+// positive that teaches the reader to ignore the rule. It is the parsed package
+// name rather than a path prefix: a prefix is relative to the tree being
+// scanned, so scanning `internal/` would silently stop applying the rule.
+const seamPackage = "cred"
 
 // authEndpoint is the only path whose POST rotates the credential.
 const authEndpoint = "/api/oauth/token"
@@ -153,7 +155,7 @@ func scanFile(rel, body string) []Violation {
 // `drillRoot = "/"` in an init function are the same shape, and the first one is
 // the feature. The tree knows the enclosing function, so the rule asks it.
 func seamAssignments(rel, body string) []Violation {
-	if strings.HasSuffix(rel, "_test.go") || !strings.HasPrefix(rel, seamPackage) {
+	if strings.HasSuffix(rel, "_test.go") {
 		return nil
 	}
 	fset := token.NewFileSet()
@@ -166,6 +168,9 @@ func seamAssignments(rel, body string) []Violation {
 			}
 		}
 		return out
+	}
+	if f.Name.Name != seamPackage {
+		return nil
 	}
 	v := &seamVisitor{fset: fset, rel: rel}
 	ast.Walk(v, f)
@@ -208,32 +213,50 @@ func (v *seamVisitor) Visit(n ast.Node) ast.Visitor {
 		v.funcs = append(v.funcs, seamFunc{})
 		pushed = true
 	case *ast.AssignStmt:
-		for _, lhs := range x.Lhs {
-			id, ok := lhs.(*ast.Ident)
-			if !ok || !isSeam(id.Name) {
-				continue
+		// `:=` declares a new local, which shadows the seam rather than arming
+		// it; only `=` and `+=` are assignments to the package variable.
+		if x.Tok != token.DEFINE {
+			for _, lhs := range x.Lhs {
+				v.checkAssigned(lhs)
 			}
-			if v.mayAssign(id.Name) {
-				continue
-			}
-			pos := v.fset.Position(id.Pos())
-			v.out = append(v.out, Violation{
-				RuleSeamTestOnly, v.rel, pos.Line,
-				fmt.Sprintf("%s assigned in %s", id.Name, describeOwner(v.owner())),
-			})
+		}
+	case *ast.RangeStmt:
+		// `for _, drillRoot = range xs` is an assignment the AssignStmt case
+		// never sees: the statement is a RangeStmt, and its targets are Key and
+		// Value rather than Lhs.
+		if x.Tok == token.ASSIGN {
+			v.checkAssigned(x.Key)
+			v.checkAssigned(x.Value)
 		}
 	case *ast.UnaryExpr:
 		id, ok := x.X.(*ast.Ident)
 		if x.Op == token.AND && ok && isSeam(id.Name) {
-			pos := v.fset.Position(id.Pos())
-			v.out = append(v.out, Violation{
-				RuleSeamTestOnly, v.rel, pos.Line,
-				fmt.Sprintf("the address of %s is taken in %s; assign it where its owner can see it", id.Name, describeOwner(v.owner())),
-			})
+			v.report(id.Pos(), fmt.Sprintf("the address of %s is taken in %s; assign it where its owner can see it", id.Name, describeOwner(v.owner())))
 		}
 	}
 	v.push = append(v.push, pushed)
 	return v
+}
+
+// checkAssigned reports expr if it is a seam assigned outside its owner.
+func (v *seamVisitor) checkAssigned(expr ast.Expr) {
+	id, ok := expr.(*ast.Ident)
+	if !ok || !isSeam(id.Name) || v.mayAssign(id.Name) {
+		return
+	}
+	v.report(id.Pos(), fmt.Sprintf("%s assigned in %s", id.Name, describeOwner(v.owner())))
+}
+
+// report appends one violation per line and rule: `drillRoot = &drillRoot` is
+// two findings about the same statement, and a doubled line reads like a bug.
+func (v *seamVisitor) report(pos token.Pos, text string) {
+	line := v.fset.Position(pos).Line
+	for _, got := range v.out {
+		if got.Line == line {
+			return
+		}
+	}
+	v.out = append(v.out, Violation{RuleSeamTestOnly, v.rel, line, text})
 }
 
 // mayAssign reports whether this function is the seam's declared owner.
