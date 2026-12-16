@@ -140,6 +140,13 @@ func writeFileAtomic(path string, data []byte) error {
 	if err := f.Close(); err != nil {
 		return err
 	}
+	if filepath.Base(path) == "auth.json" {
+		// The temp file is complete and fsynced; the rename has not happened. A
+		// kill here leaves the authority at its old epoch and the next boot with
+		// a journal it can replay. Only auth.json: a pause on a smaller write
+		// would be an instant the drill says nothing about.
+		drillPause(PauseMidAuthorityWrite, path)
+	}
 	if err := os.Rename(tmp, path); err != nil {
 		return err
 	}

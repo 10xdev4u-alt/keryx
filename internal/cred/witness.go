@@ -1,0 +1,96 @@
+// The high-water witness.
+//
+// It is the last epoch this program applied for one refresh-token chain, kept
+// outside reach of a restore of the authority: auth.json.bak holds a previous,
+// spent refresh token, and restoring it would otherwise look like an ordinary
+// older file. It lives beside the journal rather than in the authority because a
+// backup restores the authority and nothing else.
+//
+// The chain is the fingerprint of the refresh token. A re-login mints a new
+// token and drops the epoch, so its witness must not refuse the new chain; a
+// pre-keryx .bak carries the previous token of the same chain, so it must.
+package cred
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+)
+
+func (r *Refresher) highWaterPath() string {
+	return filepath.Join(r.StateDir, "credential-epoch")
+}
+
+// highWater is the last epoch this program applied for one refresh-token chain,
+// kept outside reach of a restore of the authority: auth.json.bak holds a
+// previous, spent refresh token, and restoring it would otherwise look like an
+// ordinary older file.
+//
+// The chain is the fingerprint of the refresh token. A re-login mints a new
+// token and drops the epoch, so its witness must not refuse the new chain; a
+// pre-keryx .bak carries the previous token of the same chain, so it must.
+type highWater struct {
+	Epoch       int64  `json:"epoch"`
+	Fingerprint string `json:"refresh_fingerprint,omitempty"`
+}
+
+// recordHighWater keeps a chain's witness monotonic and replaces it when the
+// chain changes. A late journal replay must not lower a witness a newer apply
+// raised; a re-login's first apply must not be refused by the old chain's.
+func (r *Refresher) recordHighWater(c Credential) error {
+	fp := Fingerprint(c.RefreshToken)
+	if data, err := os.ReadFile(r.highWaterPath()); err == nil {
+		var hw highWater
+		if err := json.Unmarshal(data, &hw); err != nil {
+			return fmt.Errorf("high-water epoch is not JSON: %v", err)
+		}
+		// Same chain: only move forward. A different chain, including a legacy
+		// file written before fingerprints existed, replaces the witness.
+		if hw.Fingerprint == fp && hw.Epoch >= c.Epoch {
+			return nil
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	data, err := json.Marshal(highWater{Epoch: c.Epoch, Fingerprint: fp})
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(r.highWaterPath(), append(data, '\n'))
+}
+
+// refuseRestore stops when the authority carries a lower epoch than one already
+// applied for its chain. An unset epoch is not automatically a restore: a fresh
+// Hermes login rebuilds providers.nous from a whitelist and drops the key. The
+// fingerprint decides which case it is. A new chain passes; the same chain with
+// its epoch dropped is a pre-keryx .bak, whose token has been spent.
+func (r *Refresher) refuseRestore(c Credential) error {
+	data, err := os.ReadFile(r.highWaterPath())
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("%w: read high-water epoch: %v", ErrUnknownOutcome, err)
+	}
+	var hw highWater
+	if err := json.Unmarshal(data, &hw); err != nil {
+		return fmt.Errorf("%w: high-water epoch is not JSON: %v", ErrUnknownOutcome, err)
+	}
+	if !c.EpochSet {
+		if hw.Fingerprint != Fingerprint(c.RefreshToken) {
+			// Another chain (or a pre-fingerprint witness): the witness is not
+			// about this authority. Pass without unlinking, so a later restore
+			// of the old chain is still caught.
+			return nil
+		}
+		return fmt.Errorf("%w: the authority has no epoch but its refresh token is the one already refreshed to epoch %d; this is a pre-keryx backup",
+			ErrEpochRegressed, hw.Epoch)
+	}
+	if c.Epoch < hw.Epoch {
+		return fmt.Errorf("%w: the authority carries epoch %d but %d was already applied; a backup or snapshot was restored, and its refresh token is spent",
+			ErrEpochRegressed, c.Epoch, hw.Epoch)
+	}
+	return nil
+}

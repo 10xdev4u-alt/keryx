@@ -1,8 +1,9 @@
 // Command keryx owns one Nous Portal credential and serves it on loopback.
 //
-// At M0 the binary exists so CI has something real to build and test. The
-// subcommands below are deliberately unimplemented: the stub portal and the
+// The serving subcommands are still unimplemented: the stub portal and the
 // crash drills (M1) land before anything that can spend a rotating token.
+// `drill` is real, and it is how docs/runbook/drill.md kills the refresh at each
+// instant that costs a token.
 package main
 
 import (
@@ -22,6 +23,8 @@ usage:
   keryx serve   [--addr 127.0.0.1:8686]
   keryx status  [--json] [--drill]
   keryx watch
+  keryx drill   refresh --drill --portal-url URL [--json]
+  keryx drill   boot [--json]                    (docs/runbook/drill.md)
   keryx help
 
 Not implemented yet: login (M2), serve (M3), status and watch (M4).
@@ -43,6 +46,8 @@ func run(args []string, out io.Writer) int {
 	case "help", "-h", "--help":
 		fmt.Fprintln(out, usage)
 		return 0
+	case "drill":
+		return runDrill(args[1:], out, os.Stderr)
 	case "login", "serve", "status", "watch":
 		fmt.Fprintf(out, "keryx %s: not implemented in M0 (see docs/plan/PLAN.md §12)\n", args[0])
 		return 4

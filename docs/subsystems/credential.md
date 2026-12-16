@@ -62,6 +62,59 @@ plan's jitter exists to break a herd, and one-owner means there is no herd. One 
 belongs to one authority; a second authority sharing it has a lower epoch and is refused with the
 same restore-shaped `ErrEpochRegressed` by design — the state dir is per daemon, not per user.
 
+## The drill seam, and the two commands that drive it
+
+A crash drill has to kill at a named instant, not one a human times. `internal/cred/drill.go` adds one
+hook for that:
+
+| `KERYX_DRILL_PAUSE` | Blocks in | Durable when it fires |
+|---|---|---|
+| `before-sent-journal` | `redeem()`, before the `sent` journal write | nothing |
+| `after-sent-journal` | `redeem()`, after `sent`, before the POST | journal `sent` |
+| `after-answered-journal` | `redeem()`, after a 200's `answered` journal, before the authority write | journal `answered` |
+| `mid-authority-write` | `writeFileAtomic()`, after the temp file's fsync, before the rename; `auth.json` only | `.bak`, the complete temp |
+
+The hook prints one stderr line and blocks until it is killed. It cannot skip a write, reorder one, or
+return early, and it is inert unless two things hold: a drill armed it with `EnableDrillSeam(root)`
+after its own path checks, and the file about to be written is inside that root. `KERYX_DRILL_PAUSE`
+alone does nothing — not in `serve`, under any `TMPDIR` — so an inherited variable cannot park a live
+daemon in `writeFileAtomic` on the real authority. `drillBlock` is the function it waits in, and that
+name is in the guard's `seamNames`: only a `_test.go` may replace it. `drillRoot` is there too, with
+one exception the rule reads from the syntax tree: the free function `EnableDrillSeam`, in
+`internal/cred/drill.go`, is the single production place that may assign it, because arming after the
+path checks is the whole feature. The rule keys on the file and the receiver as well as the name, so a
+method that happens to be called `EnableDrillSeam` is not the setter, and taking the seam's address is
+reported too.
+
+Two commands exist for [the runbook](../runbook/drill.md) and refuse to be useful anywhere else. Both
+write, so both exit 4 unless `KERYX_STATE_DIR` is a directory of its own under the temp dir and the
+authority is inside that directory's parent. That parent is the root, and it comes from the state
+directory rather than from `TMPDIR`: `TMPDIR=/` contains every home and every authority, so a root read
+from the environment cannot tell a sandbox from the real thing. The authority check is what keeps the
+easy mistake — the right state directory and the real `HOME` — from replacing the live credential while
+every other check stays green.
+
+- `keryx drill refresh --drill --portal-url <loopback> [--json]` forces one refresh. Without `--drill`
+  or a loopback portal it exits 4, and those are the checks between a drill and the real token
+  endpoint.
+- `keryx drill boot [--json]` runs `Replay()`. It takes no portal because `Replay` never POSTs, which is
+  why `validateStore` exists apart from `validate`: boot needs a journal to read and nothing to post
+  to. It is still held to the path rule, because replay writes the authority.
+
+Both refuse a journal that is neither the authority's chain nor one the authority has moved past: a
+wrong pair of variables, where the resolver would otherwise delete the journal as stale. The
+discriminator is the epoch. A journal one rotation behind the authority — the answer was written and
+only the unlink was lost — is the state replay exists for, and is resolved normally.
+
+Both print fingerprints and an epoch, never a token, because the output goes into a run log. Exit codes
+follow [PLAN.md §7](../plan/PLAN.md): 0 done, 2 a human decides (`ErrUnknownOutcome`, `ErrAbsent`, a
+terminal refusal), 5 another owner holds the lock or the portal answered without a grant
+(`ErrRetryable`). Exit 5 does **not** by itself mean the token was unspent: a `500` **after** the portal
+rotated answers `ErrRetryable` too, and that case is [#36](https://github.com/10xdev4u-alt/keryx/issues/36),
+where a restart re-POSTs a spent token. Row R's `500` arrives before rotation, so that row is safe; the
+code cannot know for a status alone. A journal from a crashed run is 2, not 5: the drill cannot see a
+peer, and a live refresh and a dead one leave the same file.
+
 ## Invariants, one test each
 
 - No POST while a journal for the current credential is unresolved.
@@ -82,7 +135,8 @@ same restore-shaped `ErrEpochRegressed` by design — the state dir is per daemo
 
 Read the stale mirror. Mint a token from `/api/anonymous/token` (the account is not anonymous and
 never will be). Retry a terminal code. Refresh on a status read. Treat a missing file as an empty
-credential. Write when the authority does not parse. Treat a reset or timeout as "not sent".
+credential. Write when the authority does not parse. Treat a reset or timeout as "not sent". Send a
+drill refresh to a portal that is not loopback, or from a state directory that is not throwaway.
 
 ## Open window, stated honestly
 

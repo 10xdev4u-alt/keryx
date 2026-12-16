@@ -104,6 +104,30 @@ func TestX(t *testing.T) {
 	}
 }
 
+// TestTheSeamRuleDoesNotDependOnTheScanRoot is R5-L1: the rule compared a
+// root-relative path prefix, so scanning `internal/` instead of `.` silently
+// stopped applying it. The package name is not relative to anything.
+func TestTheSeamRuleDoesNotDependOnTheScanRoot(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, "internal/cred/refresh.go", "package cred\n\nfunc init() { drillRoot = \"/\" }\n")
+
+	got, err := Scan(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("violations from the repo root = %v, want one", got)
+	}
+
+	got, err = Scan(filepath.Join(root, "internal"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("violations from internal/ = %v, want one: the rule must not depend on where the scan starts", got)
+	}
+}
+
 func TestSeamDeclarationIsNotAnAssignment(t *testing.T) {
 	root := t.TempDir()
 	write(t, root, "internal/cred/lock_unix.go", `package cred
@@ -253,5 +277,157 @@ func TestARawStringImportIsTheSamePackage(t *testing.T) {
 		if len(got) != 1 || got[0].Rule != RuleDrillTestOnly {
 			t.Fatalf("violations = %v, want one drill-in-production: a raw-string import resolves the same package", got)
 		}
+	}
+}
+
+func TestTheDrillBlockIsATestSeam(t *testing.T) {
+	// drillBlock is what KERYX_DRILL_PAUSE waits on. A production assignment
+	// would make every drill instant a no-op that still reports itself.
+	root := t.TempDir()
+	write(t, root, "internal/cred/drill.go", "package cred\n\nfunc init() { drillBlock = func() {} }\n")
+	got, err := Scan(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Rule != RuleSeamTestOnly {
+		t.Fatalf("violations = %v, want one seam-in-production", got)
+	}
+
+	// The declaration itself is not an assignment.
+	root = t.TempDir()
+	write(t, root, "internal/cred/drill.go", "package cred\n\nvar drillBlock = func() {}\n")
+	if got, err := Scan(root); err != nil || len(got) != 0 {
+		t.Fatalf("violations = %v err = %v, want none", got, err)
+	}
+}
+
+func TestTheDrillRootIsAssignedOnlyByItsSetter(t *testing.T) {
+	// drillRoot arms the seam. A production assignment anywhere but the setter
+	// makes KERYX_DRILL_PAUSE fire for paths no drill checked, and an earlier
+	// rule could not see the difference between that and the setter line.
+	cases := []struct {
+		name string
+		file string
+		body string
+		want int
+	}{
+		{
+			name: "init in the declaring file",
+			file: "internal/cred/drill.go",
+			body: "package cred\n\nvar drillRoot string\n\nfunc init() { drillRoot = \"/\" }\n",
+			want: 1,
+		},
+		{
+			name: "another file in the package",
+			file: "internal/cred/refresh.go",
+			body: "package cred\n\nfunc init() {\n\tdrillRoot = \"/\"\n}\n",
+			want: 1,
+		},
+		{
+			name: "a function literal hiding the name",
+			file: "internal/cred/refresh.go",
+			body: "package cred\n\nvar f = func() { drillRoot = \"/\" }\n",
+			want: 1,
+		},
+		{
+			name: "the setter has to assign",
+			file: "internal/cred/drill.go",
+			body: "package cred\n\nvar drillRoot string\n\nfunc EnableDrillSeam(root string) {\n\tdrillRoot = root\n}\n",
+			want: 0,
+		},
+		{
+			name: "a test may assign",
+			file: "internal/cred/drill_test.go",
+			body: "package cred\n\nfunc TestX(t *testing.T) { drillRoot = t.TempDir() }\n",
+			want: 0,
+		},
+		{
+			// The name alone is a master key: a method with the setter's name in
+			// another file arms the seam and passes every test.
+			name: "a method with the setter's name",
+			file: "internal/cred/lock_unix.go",
+			body: "package cred\n\nfunc (r *Refresher) EnableDrillSeam() { drillRoot = \"/\" }\n",
+			want: 1,
+		},
+		{
+			name: "the setter's name in the wrong file",
+			file: "internal/cred/other.go",
+			body: "package cred\n\nfunc EnableDrillSeam(root string) { drillRoot = root }\n",
+			want: 1,
+		},
+		{
+			// Receivers are part of the key: a method named EnableDrillSeam on a
+			// type is not the command's entry point, even in the right file.
+			name: "the setter's name as a method in its file",
+			file: "internal/cred/drill.go",
+			body: "package cred\n\nfunc (r *Refresher) EnableDrillSeam() { drillRoot = \"/\" }\n",
+			want: 1,
+		},
+		{
+			name: "a seam without an owner",
+			file: "internal/cred/lock_unix.go",
+			body: "package cred\n\nfunc EnableDrillSeam() { flock = nil }\n",
+			want: 1,
+		},
+		{
+			name: "the address of a seam",
+			file: "internal/cred/other.go",
+			body: "package cred\n\nfunc f() { p := &drillRoot; _ = p }\n",
+			want: 1,
+		},
+		{
+			// Another package's `flock` is not this seam; reporting it would
+			// teach the reader that the rule is noise.
+			name: "another package's own name",
+			file: "internal/proxy/server.go",
+			body: "package proxy\n\nfunc f() { flock = nil }\n",
+			want: 0,
+		},
+		{
+			// A range statement assigns through Key/Value, not Lhs.
+			name: "a range statement",
+			file: "internal/cred/refresh.go",
+			body: "package cred\n\nfunc arm() {\n\tfor _, drillRoot = range []string{\"/\"} {\n\t}\n}\n",
+			want: 1,
+		},
+		{
+			// `:=` shadows the seam with a new local; it does not arm it.
+			name: "a shadowing declaration",
+			file: "internal/cred/refresh.go",
+			body: "package cred\n\nfunc f() {\n\tdrillRoot := \"/\"\n\t_ = drillRoot\n}\n",
+			want: 0,
+		},
+		{
+			// One statement, two findings about it: the report is one line.
+			name: "an assignment and its address on one line",
+			file: "internal/cred/other.go",
+			body: "package cred\n\nfunc f() { drillRoot = &drillRoot }\n",
+			want: 1,
+		},
+		{
+			// An increment is an assignment with no `=` for the other cases.
+			name: "an increment",
+			file: "internal/cred/lock_unix.go",
+			body: "package cred\n\nfunc f() { flock++ }\n",
+			want: 1,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			write(t, root, tc.file, tc.body)
+			got, err := Scan(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != tc.want {
+				t.Fatalf("violations = %v, want %d", got, tc.want)
+			}
+			for _, v := range got {
+				if v.Rule != RuleSeamTestOnly {
+					t.Fatalf("rule = %q, want %q", v.Rule, RuleSeamTestOnly)
+				}
+			}
+		})
 	}
 }

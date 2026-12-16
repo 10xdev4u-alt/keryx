@@ -12,7 +12,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -210,7 +209,7 @@ func (r *Refresher) Refresh(ctx context.Context, why Why, failedAccessToken stri
 // same state a live Hermes process also mutates: without it the write can land
 // after a peer's, or the unlink can remove the only record of an applied answer.
 func (r *Refresher) Replay() (Outcome, error) {
-	if err := r.validate(); err != nil {
+	if err := r.validateStore(); err != nil {
 		return OutcomeNone, err
 	}
 	r.mu.Lock()
@@ -343,6 +342,7 @@ func (r *Refresher) resolveJournalLocked(disk Credential, atBoot bool) (Credenti
 // redeem performs the one POST, with the sent journal durable before the request
 // leaves and the answer durable before it is interpreted.
 func (r *Refresher) redeem(ctx context.Context, c Credential) (Credential, error) {
+	drillPause(PauseBeforeSentJournal, r.journalPath())
 	if err := WriteJournal(r.journalPath(), Journal{
 		Phase:              PhaseSent,
 		Epoch:              c.Epoch,
@@ -354,6 +354,7 @@ func (r *Refresher) redeem(ctx context.Context, c Credential) (Credential, error
 		// call sees the journal and refuses to POST, which is the safe side.
 		return Credential{}, fmt.Errorf("%w: journal sent: %v", ErrRetryable, err)
 	}
+	drillPause(PauseAfterSentJournal, r.journalPath())
 
 	status, header, body, err := r.post(ctx, c.RefreshToken)
 	if err != nil {
@@ -380,6 +381,12 @@ func (r *Refresher) redeem(ctx context.Context, c Credential) (Credential, error
 		Mitigated:          header.Get("x-vercel-mitigated"),
 	}
 	journalErr := WriteJournal(r.journalPath(), answer)
+	if status == http.StatusOK && journalErr == nil {
+		// The answer is durable and the authority is not: this is the instant a
+		// boot replays from. A paused non-200 would find nothing, because the
+		// journal is unlinked immediately below.
+		drillPause(PauseAfterAnsweredJournal, r.journalPath())
+	}
 
 	if status != http.StatusOK {
 		if err := RemoveJournal(r.journalPath()); err != nil && journalErr == nil {
@@ -462,22 +469,20 @@ func definitelyNotSent(err error) bool {
 	return strings.Contains(err.Error(), "build request")
 }
 
-func (r *Refresher) journalPath() string {
-	return filepath.Join(r.StateDir, "refresh-inflight.json")
+// JournalPath is where the refresh journal lives for one state directory. The
+// drill commands read the same path the daemon writes: a literal repeated in a
+// second file is a rename away from silently reading nothing.
+func JournalPath(stateDir string) string {
+	return filepath.Join(stateDir, "refresh-inflight.json")
 }
 
-func (r *Refresher) highWaterPath() string {
-	return filepath.Join(r.StateDir, "credential-epoch")
+func (r *Refresher) journalPath() string {
+	return JournalPath(r.StateDir)
 }
 
 func (r *Refresher) validate() error {
-	if r.AuthPath == "" {
-		return errors.New("cred: no authority path")
-	}
-	if r.StateDir == "" {
-		// A journal written into the current directory is a journal nobody will
-		// find and a re-POST nobody will prevent.
-		return errors.New("cred: no state directory for the refresh journal")
+	if err := r.validateStore(); err != nil {
+		return err
 	}
 	if r.PortalURL == "" {
 		return errors.New("cred: no portal URL")
@@ -485,74 +490,17 @@ func (r *Refresher) validate() error {
 	return nil
 }
 
-// highWater is the last epoch this program applied for one refresh-token chain,
-// kept outside reach of a restore of the authority: auth.json.bak holds a
-// previous, spent refresh token, and restoring it would otherwise look like an
-// ordinary older file.
-//
-// The chain is the fingerprint of the refresh token. A re-login mints a new
-// token and drops the epoch, so its witness must not refuse the new chain; a
-// pre-keryx .bak carries the previous token of the same chain, so it must.
-type highWater struct {
-	Epoch       int64  `json:"epoch"`
-	Fingerprint string `json:"refresh_fingerprint,omitempty"`
-}
-
-// recordHighWater keeps a chain's witness monotonic and replaces it when the
-// chain changes. A late journal replay must not lower a witness a newer apply
-// raised; a re-login's first apply must not be refused by the old chain's.
-func (r *Refresher) recordHighWater(c Credential) error {
-	fp := Fingerprint(c.RefreshToken)
-	if data, err := os.ReadFile(r.highWaterPath()); err == nil {
-		var hw highWater
-		if err := json.Unmarshal(data, &hw); err != nil {
-			return fmt.Errorf("high-water epoch is not JSON: %v", err)
-		}
-		// Same chain: only move forward. A different chain, including a legacy
-		// file written before fingerprints existed, replaces the witness.
-		if hw.Fingerprint == fp && hw.Epoch >= c.Epoch {
-			return nil
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
+// validateStore is validate minus the portal. Replay only reads the journal and
+// applies it, so it has nothing to POST to and does not need a portal URL — the
+// drill's boot path is the caller that relies on this.
+func (r *Refresher) validateStore() error {
+	if r.AuthPath == "" {
+		return errors.New("cred: no authority path")
 	}
-	data, err := json.Marshal(highWater{Epoch: c.Epoch, Fingerprint: fp})
-	if err != nil {
-		return err
-	}
-	return writeFileAtomic(r.highWaterPath(), append(data, '\n'))
-}
-
-// refuseRestore stops when the authority carries a lower epoch than one already
-// applied for its chain. An unset epoch is not automatically a restore: a fresh
-// Hermes login rebuilds providers.nous from a whitelist and drops the key. The
-// fingerprint decides which case it is. A new chain passes; the same chain with
-// its epoch dropped is a pre-keryx .bak, whose token has been spent.
-func (r *Refresher) refuseRestore(c Credential) error {
-	data, err := os.ReadFile(r.highWaterPath())
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("%w: read high-water epoch: %v", ErrUnknownOutcome, err)
-	}
-	var hw highWater
-	if err := json.Unmarshal(data, &hw); err != nil {
-		return fmt.Errorf("%w: high-water epoch is not JSON: %v", ErrUnknownOutcome, err)
-	}
-	if !c.EpochSet {
-		if hw.Fingerprint != Fingerprint(c.RefreshToken) {
-			// Another chain (or a pre-fingerprint witness): the witness is not
-			// about this authority. Pass without unlinking, so a later restore
-			// of the old chain is still caught.
-			return nil
-		}
-		return fmt.Errorf("%w: the authority has no epoch but its refresh token is the one already refreshed to epoch %d; this is a pre-keryx backup",
-			ErrEpochRegressed, hw.Epoch)
-	}
-	if c.Epoch < hw.Epoch {
-		return fmt.Errorf("%w: the authority carries epoch %d but %d was already applied; a backup or snapshot was restored, and its refresh token is spent",
-			ErrEpochRegressed, c.Epoch, hw.Epoch)
+	if r.StateDir == "" {
+		// A journal written into the current directory is a journal nobody will
+		// find and a re-POST nobody will prevent.
+		return errors.New("cred: no state directory for the refresh journal")
 	}
 	return nil
 }

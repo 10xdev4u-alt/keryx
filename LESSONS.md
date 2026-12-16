@@ -51,3 +51,15 @@ delete it if it has one.
   force-push, so "five rounds, all closed" was the only trace of the rounds that found the surviving
   bug — enforced by `docs/audit/reviews/pr-<n>.md` plus `scripts/pr-review-log.sh`, which refuses a
   file without its marker (a comment it cannot find again is a comment it posts twice).
+- **A seam that can return early is not a seam** — because a drill hook that skipped the write it
+  announces would make the row that asserts it a lie — enforced by `drillBlock` blocking until the
+  kill and by `TestPausePointsStopWhereTheRunbookSays`, which reads the disk at each of the four
+  points.
+- **A background job's pid is not always the process you kill** — because a shell function wraps the
+  binary, so `kill -9 $!` left keryx alive holding `auth.lock` and every later step of the drill
+  exited 5, which reads as a bug in the code — enforced by `scripts/drill-e2e.sh` starting the binary
+  directly and by the runbook's note on `exec`.
+- **Require the acknowledgement only of the command that can spend** — because `drill boot` never
+  POSTs, so a `--drill` and `--portal-url` that it did not use made the documented command fail and
+  invited someone to relax the flags on `refresh` — enforced by `validateStore` and
+  `TestDrillRefusals` ("boot does not take a portal").
