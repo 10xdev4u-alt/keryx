@@ -40,7 +40,7 @@ machine. The exit codes are [PLAN.md §7](../plan/PLAN.md):
 |---|---|
 | `0` | stored; the line names the authority, its epoch and the access token's expiry |
 | `2` | refused: the human denied it, the code expired, the grant has no refresh token or no usable expiry, or the authority on disk cannot be read. Nothing was written |
-| `4` | misuse: a non-https portal, a portal that is or resolves to a local address without `--drill`, `--drill` without a throwaway sandbox, or a filesystem without working `flock` |
+| `4` | misuse: a non-https portal, a portal that is or resolves to a local address without `--drill` (a local or private `HTTPS_PROXY` is refused too), `--drill` without a throwaway sandbox, or a filesystem without working `flock` |
 | `5` | the lock is held by another process, or the portal did not answer. Nothing was written; safe to retry |
 
 `--no-browser` never tries to open one. `--timeout 15m` bounds the wait and matches the code's own

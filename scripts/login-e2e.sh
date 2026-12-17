@@ -128,6 +128,10 @@ check "misuse: --drill without a portal" "$?" "4"
 check "misuse: plaintext portal without --drill" "$?" "4"
 "$D/keryx" login --portal-url https://localhost --paste </dev/null >/dev/null 2>&1
 check "misuse: loopback portal without --drill" "$?" "4"
+# 127.1 passes the URL check and reaches the dialer, which is where the peer
+# predicate lives. This row is the wiring, not the predicate.
+"$D/keryx" login --portal-url https://127.1:1 --no-browser --timeout 5s >/dev/null 2>&1
+check "misuse: a portal that resolves to this machine" "$?" "4"
 
 if [ "$fails" -ne 0 ]; then
   printf '%d assertion(s) failed\n' "$fails"

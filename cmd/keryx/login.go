@@ -128,7 +128,7 @@ func runLogin(args []string, in io.Reader, out, errOut io.Writer) int {
 	} else {
 		// A drill portal is loopback by design; an overridden real one must not
 		// reach this machine by a spelling the URL check cannot see.
-		grant, err = deviceLogin(portal, *noBrowser, *timeout, out, !*drill && *portalURL != "")
+		grant, err = deviceLogin(portal, *noBrowser, *timeout, out, refuseLocalPeerFor(*drill, *portalURL))
 	}
 	if err != nil {
 		return loginFailure(err, *timeout, errOut)
@@ -141,6 +141,13 @@ func runLogin(args []string, in io.Reader, out, errOut io.Writer) int {
 	fmt.Fprintf(out, "keryx: stored %s at epoch %d; the access token expires %s\n",
 		authPath, stored.Epoch, stored.ExpiresAt.UTC().Format(time.RFC3339))
 	return 0
+}
+
+// refuseLocalPeerFor is the one decision a login makes about the peer check: a
+// drill's stub is loopback by design, and only an overridden portal is the one
+// that could otherwise be a stub on this machine.
+func refuseLocalPeerFor(drill bool, portalOverride string) bool {
+	return !drill && portalOverride != ""
 }
 
 // deviceLogin runs the RFC 8628 flow and returns the credential it minted.
@@ -214,7 +221,7 @@ func loginFailure(err error, timeout time.Duration, errOut io.Writer) int {
 	case errors.Is(err, cred.ErrLocalPeer):
 		// The URL passed the syntactic check. This one saw the address.
 		fmt.Fprintf(errOut, "keryx login: %v\n", err)
-		fmt.Fprintln(errOut, "keryx login: an overridden portal must be reachable on the public internet; a portal on this machine is a --drill")
+		fmt.Fprintln(errOut, "keryx login: an overridden portal must be reachable on the public internet, and this check sees the address actually dialed; a local or private HTTPS proxy is refused too, and a portal on this machine is a --drill")
 		return 4
 	case errors.Is(err, cred.ErrLockReplaced):
 		// A race, not a broken filesystem: the lock we got is on an inode that

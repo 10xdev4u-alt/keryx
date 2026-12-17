@@ -102,7 +102,10 @@ func (d *DeviceFlow) client() *http.Client {
 	}
 	// A login waits on a human, not on the network: one request must not hang
 	// forever, but the poll's own deadline is the caller's context.
-	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport := &http.Transport{Proxy: http.ProxyFromEnvironment}
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		transport = base.Clone()
+	}
 	if d.RefuseLocalPeer {
 		dialer := &net.Dialer{Timeout: 30 * time.Second, Control: refuseLocalPeer}
 		transport.DialContext = dialer.DialContext
