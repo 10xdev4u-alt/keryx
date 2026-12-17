@@ -131,7 +131,8 @@ keryx login
 
 **When the counter is exhausted instead**, the top value may be the authority's rather than the
 witness's. `ErrEpochExhausted` names both because the command cannot tell which one you meant to keep;
-check `credential_epoch` in the file and the epoch in the witness, then move the one at the top:
+check `credential_epoch` in the file and the epoch in the witness, then move whichever is at the top,
+one at a time; if both are, a second refusal names the remaining file:
 
 ```sh
 state=${KERYX_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/keryx}
@@ -140,9 +141,10 @@ mv "$state/credential-epoch" "$state/credential-epoch.exhausted-$(date +%s)"   #
 keryx login
 ```
 
-Moving the authority spends the chain it carried: only do it when that file is the one whose counter is
-at the top, and keep it for forensics. The login then writes epoch 1, or the witness's next epoch when
-the witness still names the pasted chain.
+keryx will not use that file again, and its token may be spent — the top was reached by editing the
+counter, so nothing was redeemed at it, but the portal's state is not knowable from here. Only move it
+when it is the file whose counter is at the top, and keep it for forensics. The login then writes
+epoch 1, or the witness's next epoch when the witness still names the pasted chain.
 
 Moving either file is the decision the program will not make for you; the command only names them.
 Moving a *readable* witness with neither corrupt bytes nor an exhausted counter to explain it is how a

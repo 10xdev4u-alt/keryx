@@ -311,7 +311,10 @@ func TestEpochExhaustedNamesTheCursor(t *testing.T) {
 	// so a whole-output search would pass without the advice naming both.
 	var advice string
 	for _, line := range strings.Split(errOut.String(), "\n") {
-		if strings.Contains(line, "counter cannot advance") {
+		// A phrase only the advice has: the error line also says "counter cannot
+		// advance", so keying on that would let a future error naming both files
+		// satisfy the test without any advice.
+		if strings.Contains(line, "move the state file") {
 			advice = line
 		}
 	}
