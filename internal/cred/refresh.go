@@ -560,6 +560,19 @@ func NewPortalClient() *http.Client {
 	}
 }
 
+// NewDrillClient is the portal client for a drill: the same bounds and the same
+// no-redirect rule, but no proxy. A drill's portal is on this machine, and
+// http.ProxyFromEnvironment exempts only the literal "localhost" and loopback
+// IPs, not the other local spellings the drill accepts ("0.0.0.0", "LOCALHOST.")
+// — so an exported HTTP_PROXY would otherwise send the refresh token to it.
+func NewDrillClient() *http.Client {
+	c := NewPortalClient()
+	tr := c.Transport.(*http.Transport).Clone()
+	tr.Proxy = nil
+	c.Transport = tr
+	return c
+}
+
 // Fingerprint is what the journal records instead of the token: enough to tell
 // two tokens apart in a log or a forensic read, not enough to redeem one.
 func Fingerprint(token string) string {

@@ -44,25 +44,116 @@ func Write(path string, c Credential) error {
 		return fmt.Errorf("%w: %d is older than %d", ErrEpochRegressed, c.Epoch, existing.Epoch)
 	}
 
-	var top map[string]json.RawMessage
-	if err := json.Unmarshal(data, &top); err != nil {
-		return fmt.Errorf("refuse to write %s: %w: %v", path, ErrUnknown, err)
-	}
-	if top == nil {
-		return fmt.Errorf("refuse to write %s: %w: document is null", path, ErrUnknown)
-	}
-	var providers map[string]json.RawMessage
-	if err := json.Unmarshal(top["providers"], &providers); err != nil {
-		return fmt.Errorf("refuse to write %s: %w: providers: %v", path, ErrUnknown, err)
-	}
-	var nous map[string]json.RawMessage
-	if err := json.Unmarshal(providers["nous"], &nous); err != nil {
-		return fmt.Errorf("refuse to write %s: %w: providers.nous: %v", path, ErrUnknown, err)
+	// Render before the backup: it is the step that can still refuse, and a
+	// refusal must not churn .bak with a copy of a file it then leaves alone.
+	out, err := renderAuthority(path, data, c, false)
+	if err != nil {
+		return err
 	}
 
 	// The previous valid file, byte for byte, is the only backup worth having.
 	if err := writeFileAtomic(path+".bak", data); err != nil {
 		return fmt.Errorf("backup %s: %w", path+".bak", err)
+	}
+
+	if err := writeFileAtomic(path, out); err != nil {
+		return fmt.Errorf("write %s: %w", path, err)
+	}
+	return nil
+}
+
+// Create writes an authority where there is none. A first login is the one
+// caller that legitimately has no file to build on; every later write goes
+// through Write, whose backup and epoch checks are the ones that matter.
+//
+// The path must not exist. Creating over a file would either discard an
+// authority or overwrite one that cannot be parsed, and both are the mistake
+// Write refuses to make.
+func Create(path string, c Credential) error {
+	if c.Epoch == 0 {
+		return fmt.Errorf("%w: a write must carry an epoch of at least 1", ErrEpochUnset)
+	}
+	if _, err := os.Stat(path); err == nil {
+		return fmt.Errorf("refuse to create %s: it already exists; that is a write", path)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("%w: stat %s: %v", ErrUnknown, path, err)
+	}
+	out, err := renderAuthority(path, []byte(`{"providers":{}}`), c, false)
+	if err != nil {
+		return err
+	}
+	if err := writeFileAtomic(path, out); err != nil {
+		return fmt.Errorf("write %s: %w", path, err)
+	}
+	return nil
+}
+
+// Insert adds providers.nous to an existing document that has none.
+//
+// A login is the only caller: an auth.json that carries another provider is a
+// file to build on, not a file to refuse, and Create cannot do that job because
+// it refuses an existing path. Everything outside providers.nous is preserved,
+// the previous document is the `.bak`, and a doc that already carries a nous
+// entry is a Write.
+//
+// The path must exist. ErrAbsent means there is no file at all, which is the
+// caller's signal to Create.
+func Insert(path string, c Credential) error {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("%w: %s does not exist", ErrAbsent, path)
+	}
+	if err != nil {
+		return fmt.Errorf("%w: read %s: %v", ErrUnknown, path, err)
+	}
+	if c.Epoch == 0 {
+		return fmt.Errorf("%w: a write must carry an epoch of at least 1", ErrEpochUnset)
+	}
+	if _, err := Parse(data); err == nil {
+		return fmt.Errorf("refuse to insert into %s: it already carries providers.nous; that is a write", path)
+	} else if !errors.Is(err, ErrAbsent) {
+		return fmt.Errorf("refuse to write %s: %w", path, err)
+	}
+	// Insert is the one writer that turns a file with another active provider
+	// into an authority this program can boot: the boot contract requires
+	// active_provider == "nous", and the login exists to make Nous usable.
+	out, err := renderAuthority(path, data, c, true)
+	if err != nil {
+		return err
+	}
+	if err := writeFileAtomic(path+".bak", data); err != nil {
+		return fmt.Errorf("backup %s: %w", path+".bak", err)
+	}
+	if err := writeFileAtomic(path, out); err != nil {
+		return fmt.Errorf("write %s: %w", path, err)
+	}
+	return nil
+}
+
+// renderAuthority fills providers.nous in data with c and returns the document.
+// Everything outside providers.nous is preserved byte for byte as JSON.
+// forceActive sets active_provider to nous even when the document named another
+// one; only Insert does, because it creates the entry that makes nous usable.
+func renderAuthority(path string, data []byte, c Credential, forceActive bool) ([]byte, error) {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(data, &top); err != nil {
+		return nil, fmt.Errorf("refuse to write %s: %w: %v", path, ErrUnknown, err)
+	}
+	if top == nil {
+		return nil, fmt.Errorf("refuse to write %s: %w: document is null", path, ErrUnknown)
+	}
+	var providers map[string]json.RawMessage
+	if err := json.Unmarshal(top["providers"], &providers); err != nil {
+		return nil, fmt.Errorf("refuse to write %s: %w: providers: %v", path, ErrUnknown, err)
+	}
+	var nous map[string]json.RawMessage
+	if err := json.Unmarshal(providers["nous"], &nous); err != nil && len(providers["nous"]) != 0 {
+		return nil, fmt.Errorf("refuse to write %s: %w: providers.nous: %v", path, ErrUnknown, err)
+	}
+	if nous == nil {
+		// A file with no providers.nous yet is a first login, not a broken one:
+		// Create hands over `{"providers":{}}`. A nil map cannot be assigned to.
+		nous = map[string]json.RawMessage{}
 	}
 
 	setString(nous, "access_token", c.AccessToken)
@@ -90,28 +181,33 @@ func Write(path string, c Credential) error {
 	if c.ExpiresIn > 0 {
 		setInt(nous, "expires_in", c.ExpiresIn)
 		setInt(nous, "agent_key_expires_in", c.ExpiresIn)
+	} else {
+		// A nonpositive lifetime is what a past `expires_at` derives to, and it is
+		// a supported input: a human can paste a grant that expired a minute ago
+		// while on the phone with support. Keeping the previous file's positive
+		// TTLs while writing the new expiry and obtained_at would leave two
+		// lifetimes in one entry, and Hermes's readers believe either.
+		delete(nous, "expires_in")
+		delete(nous, "agent_key_expires_in")
 	}
 	setInt(nous, "credential_epoch", c.Epoch)
 
+	var err error
 	if providers, err = withValue(providers, "nous", nous); err != nil {
-		return fmt.Errorf("encode providers.nous: %w", err)
+		return nil, fmt.Errorf("encode providers.nous: %w", err)
 	}
 	if top, err = withValue(top, "providers", providers); err != nil {
-		return fmt.Errorf("encode providers: %w", err)
+		return nil, fmt.Errorf("encode providers: %w", err)
 	}
-	if _, ok := top["active_provider"]; !ok {
+	if _, ok := top["active_provider"]; forceActive || !ok {
 		setString(top, "active_provider", "nous")
 	}
 
 	out, err := json.MarshalIndent(top, "", "  ")
 	if err != nil {
-		return fmt.Errorf("encode %s: %w", path, err)
+		return nil, fmt.Errorf("encode %s: %w", path, err)
 	}
-	out = append(out, '\n')
-	if err := writeFileAtomic(path, out); err != nil {
-		return fmt.Errorf("write %s: %w", path, err)
-	}
-	return nil
+	return append(out, '\n'), nil
 }
 
 // writeFileAtomic writes data to a temp file in the same directory, fsyncs it,

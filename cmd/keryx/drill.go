@@ -26,6 +26,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 
 	"github.com/10xdev4u-alt/keryx/internal/cred"
 )
@@ -102,7 +103,7 @@ func runDrillRefresh(args []string, out, errOut io.Writer) int {
 	// Armed only after every refusal: a variable alone must not be enough.
 	cred.EnableDrillSeam(root)
 
-	r := &cred.Refresher{AuthPath: authPath, StateDir: stateDir, PortalURL: *portalURL}
+	r := &cred.Refresher{AuthPath: authPath, StateDir: stateDir, PortalURL: *portalURL, Client: cred.NewDrillClient()}
 	// The drill's refresh is always forced: the point is to redeem a token, not
 	// to observe a ticker's due check.
 	_, outcome, err := r.Refresh(context.Background(), cred.WhyForce, "")
@@ -316,14 +317,26 @@ func loopbackURL(raw string) error {
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return fmt.Errorf("--portal-url %q is not http or https", raw)
 	}
-	host := u.Hostname()
-	if host == "localhost" {
-		return nil
-	}
-	if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
+	if !loopbackHost(u) {
 		return fmt.Errorf("--portal-url %q is not loopback; a drill must not reach the real portal", raw)
 	}
 	return nil
+}
+
+// loopbackHost reports whether the URL names this machine. One predicate,
+// because a login refuses loopback without --drill and a drill requires it; two
+// spellings would disagree.
+//
+// The spellings are the ones a resolver treats as local: "localhost" in any
+// case and with a trailing dot, a loopback IP, and the unspecified address
+// (dialling 0.0.0.0 or :: reaches this machine).
+func loopbackHost(u *url.URL) bool {
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && (ip.IsLoopback() || ip.IsUnspecified())
 }
 
 func snapshot(command string, r *cred.Refresher, outcome cred.Outcome, err error) drillSnapshot {

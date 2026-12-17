@@ -8,7 +8,7 @@ import (
 
 func TestVersionPrintsNameAndVersion(t *testing.T) {
 	var out bytes.Buffer
-	if code := run([]string{"version"}, &out); code != 0 {
+	if code := run([]string{"version"}, strings.NewReader(""), &out, &bytes.Buffer{}); code != 0 {
 		t.Fatalf("exit = %d, want 0", code)
 	}
 	got := out.String()
@@ -22,7 +22,7 @@ func TestVersionPrintsNameAndVersion(t *testing.T) {
 
 func TestNoArgumentsPrintsUsage(t *testing.T) {
 	var out bytes.Buffer
-	if code := run(nil, &out); code != 0 {
+	if code := run(nil, strings.NewReader(""), &out, &bytes.Buffer{}); code != 0 {
 		t.Fatalf("exit = %d, want 0", code)
 	}
 	if !strings.Contains(out.String(), "usage:") {
@@ -32,7 +32,7 @@ func TestNoArgumentsPrintsUsage(t *testing.T) {
 
 func TestUnknownCommandIsMisuse(t *testing.T) {
 	var out bytes.Buffer
-	if code := run([]string{"doctor"}, &out); code != 4 {
+	if code := run([]string{"doctor"}, strings.NewReader(""), &out, &bytes.Buffer{}); code != 4 {
 		t.Fatalf("exit = %d, want 4", code)
 	}
 	if !strings.Contains(out.String(), "unknown command") {
@@ -41,9 +41,9 @@ func TestUnknownCommandIsMisuse(t *testing.T) {
 }
 
 func TestUnimplementedCommandsSayWhichMilestone(t *testing.T) {
-	for _, cmd := range []string{"login", "serve", "status", "watch"} {
+	for _, cmd := range []string{"serve", "status", "watch"} {
 		var out bytes.Buffer
-		if code := run([]string{cmd}, &out); code != 4 {
+		if code := run([]string{cmd}, strings.NewReader(""), &out, &bytes.Buffer{}); code != 4 {
 			t.Errorf("%s: exit = %d, want 4", cmd, code)
 		}
 		if !strings.Contains(out.String(), "not implemented") {

@@ -52,7 +52,7 @@ func acquireLock(lockPath string, wait time.Duration) (*authLock, error) {
 			// different file and ErrNoLock never fires.
 			if !stillSameFile(f, lockPath) {
 				f.Close()
-				return nil, fmt.Errorf("%w: %s was replaced while being locked", ErrNoLock, lockPath)
+				return nil, fmt.Errorf("%w: %s", ErrLockReplaced, lockPath)
 			}
 			return &authLock{f: f}, nil
 		case errors.Is(err, syscall.EINTR):

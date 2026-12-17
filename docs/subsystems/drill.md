@@ -7,9 +7,10 @@ Nothing in production imports it. The guard parses every non-test file outside `
 fails the build if one imports it, because a binary that linked it would carry a second token
 endpoint.
 
-The stub imports `internal/cred` for `Fingerprint`, so a test in `package cred` cannot import the
-stub: Go refuses the test binary for an import cycle. Use `package cred_test` for a test that drives
-the real refresher against this stub.
+The stub imports `internal/cred` for `Fingerprint`, so a test inside `package cred` cannot import it:
+Go refuses the test binary for an import cycle. Tests in `package cred` therefore drive the real
+refresher and the real device flow against their own small `httptest` portal
+(`refresh_test.go`, `device_test.go`); this stub is for tests outside it, such as `cmd/keryx`.
 
 ## What it accepts
 
@@ -26,6 +27,25 @@ is more forgiving than the portal hides a client bug until the day of the cutove
 
 A 200 answers the five fields the real portal answers: `access_token`, `refresh_token`, `token_type`,
 `expires_in`, `scope`. Every success rotates the refresh token; the previous one is spent.
+
+## The device flow
+
+`POST /api/oauth/device/code` answers the RFC 8628 fields with `interval: 1`, so a test does not wait a
+minute for its first poll. `POST /api/oauth/token` then accepts
+`grant_type=urn:ietf:params:oauth:grant-type:device_code&client_id&device_code`:
+
+| Switch | Effect |
+|---|---|
+| `SetDevicePending(n)` | the next `n` polls answer `authorization_pending`; the default is 1, so every login test spends time in the state a real approval sits in |
+| `SetDeviceDenied(true)` | every poll answers `access_denied` |
+| an unknown `device_code` | `invalid_grant`, the code an expired device code gets |
+
+The grant advances the chain and answers the same five fields a refresh does. It does not go through
+`SetMode`: the modes are about a token that is being redeemed, and a login redeems nothing. It skips
+the authority's current token as well as the spent ones, because a login replaces the chain instead of
+spending it, and it clears a `revoked` flag: a device grant is a new chain, while a replayed token
+from the old one still reports reuse. Device polls count in `posts` because they reach the token
+endpoint, so a login test asserts on two.
 
 ## The five lies
 

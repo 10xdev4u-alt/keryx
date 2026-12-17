@@ -115,6 +115,106 @@ where a restart re-POSTs a spent token. Row R's `500` arrives before rotation, s
 code cannot know for a status alone. A journal from a crashed run is 2, not 5: the drill cannot see a
 peer, and a live refresh and a dead one leave the same file.
 
+## Login
+
+`keryx login` is the second writer of the authority, and the only one that can put a credential where
+there was none. It never posts a refresh token and never touches the journal. It replaces the witness,
+for the repair described below and for no other reason.
+
+**Device flow.** An overridden portal must be reachable on the public internet: the URL check refuses
+a loopback spelling it can see, and every dial refuses an address that resolves to loopback, the
+unspecified address, a private range, or a link-local one. `127.1`, `0x7f.1` and a hosts entry are the
+spellings only the resolver knows; a local portal is what `--drill` is for. Behind an HTTPS proxy the
+check sees the proxy's address, which is the connection this process makes — so a login through a
+local, private, unspecified or link-local proxy is refused too. Such a proxy has to be unset for an
+overridden portal, or replaced by one on a public address; a public proxy is accepted. No hop of a
+login is followed: a 307 or 308 keeps the form body, so following one would resend the device code to
+a host nobody chose. A `--drill` login reads no proxy at all, because its stub is on this machine and
+`http.ProxyFromEnvironment` exempts only the literal `localhost` and loopback addresses — not the
+other local spellings the drill accepts.
+
+`POST {portal}/api/oauth/device/code`, form `client_id=hermes-cli&scope=inference:invoke`,
+answers `device_code`, `user_code`, `verification_uri`, `verification_uri_complete`, `expires_in`,
+`interval`. The poll is `POST /api/oauth/token` with
+`grant_type=urn:ietf:params:oauth:grant-type:device_code&client_id&device_code`. `authorization_pending`
+waits one interval; `slow_down` adds five seconds, as RFC 8628 requires; a 5xx or a transport failure is
+retried with a growing delay, because a device code is consumed only by a successful grant and the retry
+spends nothing. `expired_token` and `invalid_grant` exit 2, and `access_denied` exits 2. The interval
+has a one-second floor: a portal that asks to be polled in a tight loop is a portal that rate-limits.
+
+**`--paste` sends nothing.** It reads JSON from stdin and accepts two shapes: a whole `auth.json` (the
+`providers` key decides which shape it is) or the token object the endpoint answers. Only
+`providers.nous` is imported from either: a pasted document's other providers are not carried over,
+and the existing file's other providers are preserved. Expiry is `expires_at`, else the access token's own `exp` claim, else
+`now+expires_in`; a grant with none of the three is refused, because inventing an expiry is the one
+thing a credential store must never do. `expires_in` is accepted as a number or a numeric string
+(the portal has sent both) and is always **derived** from the expiry rather than copied beside it: a
+paste can carry both fields and disagree, and a file whose two lifetimes disagree is one Hermes's
+readers resolve differently. A grant whose `scope` is present and does not include
+`inference:invoke` is refused: it would be stored and could not serve. An expiry in the past is
+stored, not refused: a valid refresh token renews it on the next tick, and refusing would turn a
+clock skew into a second login.
+
+**Store.** Under `auth.lock`, so a login and a refresh cannot interleave. An existing authority is the
+next epoch; an absent one is `Create` at epoch 1, with the directory made `0700`; a file that exists
+but carries no `providers.nous` — only another provider, say — gets the entry added at epoch 1, its
+other providers preserved, and `active_provider` set to `nous`, which is what the boot contract reads
+(`Insert`). An unreadable one is `ErrUnknown` and is **not**
+overwritten, because it is the evidence of what happened. A grant carrying
+the refresh token the authority already holds is `ErrLoginRefused` and written nowhere: pasting the
+file's own token back would raise the epoch while the chain stayed spent. A pasted **document** whose
+`credential_epoch` is older than the authority's is refused too (`ErrEpochRegressed`): that is the
+shape of the `.bak` this store keeps, a snapshot whose token the refresh that produced the current one
+has already spent, and storing it would make the witness name that spent chain. With no authority to
+compare against, the witness is: a stamped document below the witness's epoch for a different chain
+is refused the same way, because the daemon already applied a higher one. A document for the chain the
+witness names is the repair, not a snapshot. A document with no epoch is a Hermes-era file and is
+allowed, because there is nothing to compare. The bare-token shape carries no epoch and is a fresh
+grant. A portal that re-issued an unchanged refresh token would hit
+this refusal too, and a fresh approval would mint the same token and be refused again: the rule
+cannot tell such a portal from a spent file. It cannot be logged into over an existing authority, so
+the only path is to move that authority aside and let the login `Create` at epoch 1 — safe precisely
+because the token never rotated. `.bak` is the previous authority byte for byte. `agent_key` and `agent_key_expires_at` mirror the access token and
+its expiry, because Hermes and OpenCode read the mirror.
+
+**The witness.** A login reads the witness before it writes and replaces it after, both inside the
+authority lock.
+
+Read first, because a witness the login cannot parse has to stop it *before* the authority is
+durable: the repair it promises is the replacement, and a credential stored without one is refused by
+the daemon on the same bytes. That is `ErrUnknownOutcome`, exit 2, nothing written.
+
+Replaced after, because that is the repair path. The witness is keyed on the epoch, so a login over a
+restored file — authority at 1, witness at 5 — would otherwise store epoch 2 and be refused forever:
+the next refresh compares 2 against 5 and never reaches a check that would let a new chain through.
+A login is a deliberate replacement of the credential, so it is the one writer allowed to reset the
+witness.
+
+What that replacement does and does not keep: a restore of the file the login replaced is still
+refused, because it carries a lower epoch than the new witness. A restore of an *older* snapshot that
+carries an epoch above the new chain's is another chain at a higher epoch, and costs one POST — the
+same open window this page describes above, and why the runbook says a restored file is spent.
+
+A refresh cannot tell a new chain from a restore, because both arrive at a lower epoch than the
+witness; that is exactly why the repair is a login, which knows it is a deliberate replacement, and
+not a refresh. The witness is written after the authority, never before: a witness naming a chain the
+authority does not carry would refuse the file beside it. If the witness cannot be written, the login
+reports `ErrStoredUnwitnessed` and says exactly that. The credential is real and serves; what is
+missing is the restore refusal, because a witness that is absent or older than the authority cannot
+refuse anything. Running the login again once the directory is writable writes it.
+
+The login and the daemon must resolve the same state directory, or the daemon never sees the witness
+the login wrote. One resolver does it (`cred.StateDir`): `KERYX_STATE_DIR`, else
+`$XDG_STATE_HOME/keryx`, else `~/.local/state/keryx`. The override is unvalidated by design — that is
+how the drill points at a sandbox — so a `KERYX_STATE_DIR` left exported after a drill session sends a
+real login's witness into the sandbox.
+
+Nothing in a login prints a token. The URI, the user code, the epoch and the expiry are the whole
+transcript, so the output can go into an issue. `--drill` is the only way `--portal-url` may name a
+loopback portal, and it is held to the same sandbox rule as the drill commands; without it a
+`--portal-url` must be https. The procedure is [docs/runbook/login.md](../runbook/login.md), and
+`make login-e2e` is its mechanical form against the stub.
+
 ## Invariants, one test each
 
 - No POST while a journal for the current credential is unresolved.
@@ -125,6 +225,9 @@ peer, and a live refresh and a dead one leave the same file.
 - An unparseable store is `unknown` and is **never overwritten**.
 - Restoring `.bak` reports `epoch_regressed` and refuses to POST (high-water epoch, not the file).
 - A reset after the POST is `unknown`, never "not sent"; only a dial failure clears the record.
+- A login over an existing authority is the next epoch, never a reset.
+- A login over an unreadable authority is refused and the file is unchanged.
+- A grant with no usable expiry, or a scope without `inference:invoke`, is refused.
 
 ## Failure vocabulary
 
