@@ -6,7 +6,7 @@ They are short on purpose: a reference that duplicates the plan rots faster than
 | Subsystem | Page | Source (M1+) |
 |---|---|---|
 | Credential store, refresh, journal, login | [credential.md](credential.md) | `internal/cred/` |
-| HTTP proxy: gating, streaming, retry, shim | [proxy.md](proxy.md) | `internal/proxy/`, `internal/portal/` |
+| HTTP proxy: gating, streaming, retry, shim | [proxy.md](proxy.md) | `internal/proxy/` |
 | `status`, `watch`, sign-in page, `/health` | [ui.md](ui.md) | `internal/ui/`, `internal/cred/status.go` |
 | Stub portal for the drills and login tests | [drill.md](drill.md) | `internal/drill/` |
 

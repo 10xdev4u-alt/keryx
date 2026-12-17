@@ -1,12 +1,13 @@
 # Proxy subsystem
 
-Source: `internal/proxy/`, `internal/portal/`. Plan: [PLAN.md §5–6](../plan/PLAN.md). Hermes origin:
+Source: `internal/proxy/`. Plan: [PLAN.md §5–6](../plan/PLAN.md). Hermes origin:
 `~/.hermes/hermes-agent/hermes_cli/proxy/` (read-only reference).
 
 ## Shape
 
 One process on `127.0.0.1:8686`, OpenAI-compatible, no config file. `--addr` is the only knob and a
-non-loopback value is a startup error.
+non-loopback value is a startup error; so is any spelling other than `localhost`, `127.0.0.1`, or
+`::1`, because that is the whole set the Host gate answers to.
 
 | Route | Behaviour |
 |---|---|
@@ -16,17 +17,43 @@ non-loopback value is a startup error.
 | `GET /health` | **disk only**; no network, no refresh |
 | anything else | `404` JSON, no upstream contact |
 
+`/health` lands with M4; until then it is one of the local `404`s, not a disk read.
+
 ## Gating (why this is not a generic proxy)
 
 Only the paths above are forwarded. Anything that needs a browser challenge, a different auth method,
 or a header we cannot supply is refused locally with a clear code — a proxy that forwards blindly
 discovers the kill criteria as production 500s.
 
+The gate runs in this order, and every refusal is a local answer: no upstream request is built.
+
+| Check | Refusal | Code |
+|---|---|---|
+| `Host` is one of the three loopback names, on the bound port | `403` | `host_not_allowed` |
+| method and path are one of the four routes | `404` | `not_found` |
+| `Origin`, if present, is `http` and the same authority as `Host` | `403` | `origin_not_allowed` |
+| `Sec-Fetch-Site`, if present, is `none` or `same-origin` | `403` | `fetch_site_not_allowed` |
+| the body is at most 10 MB | `413` | `request_too_large` |
+| the authority yields an access token | `503` | `credential_unavailable` |
+| the portal answers | `502` | `upstream_unavailable` |
+
+Refusals use the OpenAI error envelope, because the callers are OpenAI SDKs:
+`{"error":{"message":"…","type":"…"}}`.
+
+A wrong method and an unknown path are the same `404`, deliberately: a `405` would list the methods to
+a caller that has no business knowing them. `Host` is checked first because a DNS-rebinding page
+arrives on the right address; only the name in `Host` says who asked.
+
 ## Headers
 
-- Drop hop-by-hop, `authorization`, and the client's `Accept-Encoding`; send
-  `Accept-Encoding: identity`.
-- Preserve the fields the SSE shim depends on: `content-type`, `cache-control`, `transfer-encoding`.
+- Drop hop-by-hop, the client's `authorization`, `cookie`, `forwarded`, and `x-forwarded-*`, and its
+  `Accept-Encoding`; send `Accept-Encoding: identity`. The portal authenticates with the bearer token,
+  so a cookie or a caller-chosen forwarding address buys the request nothing, and the address is a
+  claim about who asked that this process is in a position to answer. The tail scan reads text, not a
+  client's compression choice.
+- Preserve `content-type` and `cache-control`. Do not copy `transfer-encoding` or `content-length`:
+  both describe a hop, and the stream path may append a frame. The server computes the length from
+  the bytes actually written.
 - Response headers are filtered, not copied wholesale. `Origin` must match the request authority and
   `http`, or the request is refused before it reaches upstream.
 
@@ -46,7 +73,9 @@ detects that and appends the frame **only** on a clean EOF with no `[DONE]` seen
 
 ## Timeouts
 
-- Upstream: 10 s connect, **no read deadline**, bounded idle-conn pool.
+- Upstream: 10 s connect, **no read deadline**, no transport replay of a POST, bounded idle-conn pool.
+- A drill passes `proxy.NewDrillClient`: the stub portal is on this machine, and an exported proxy in
+  the environment would receive the bearer token Go's selector does not exempt.
 - Refresh: 10 s connect, 75 s total. The journal is durable before the POST, so the deadline is safe.
 - Client disconnect cancels the *response*, never a refresh already sent (`WithoutCancel` around the
   refresh, as magpie does at `provider/account.go:1611-1630`).
