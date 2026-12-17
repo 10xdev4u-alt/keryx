@@ -45,7 +45,9 @@ func TestParseLoginGrantTakesTheExpiryFromTheJWT(t *testing.T) {
 func TestParseLoginGrantPrefersExpiresAtOverTheJWT(t *testing.T) {
 	now := testNow()
 	exp := now.Add(2 * time.Hour)
-	data := fmt.Sprintf(`{"access_token":%q,"refresh_token":"r","expires_at":%q}`,
+	// expires_in disagrees with expires_at on purpose: the file must carry one
+	// lifetime, and expires_at is the field Hermes reads.
+	data := fmt.Sprintf(`{"access_token":%q,"refresh_token":"r","expires_at":%q,"expires_in":3600}`,
 		jwtWithExp(now.Add(time.Hour)), exp.Format(time.RFC3339))
 
 	c, err := ParseLoginGrant([]byte(data), now)
@@ -70,6 +72,22 @@ func TestParseLoginGrantFallsBackToExpiresIn(t *testing.T) {
 		t.Fatal(err)
 	}
 	if want := now.Add(20 * time.Minute); !c.ExpiresAt.Equal(want) {
+		t.Fatalf("ExpiresAt = %s, want %s", c.ExpiresAt, want)
+	}
+}
+
+func TestParseLoginGrantAcceptsExpiresInAsAString(t *testing.T) {
+	now := testNow()
+	// The portal has sent expires_in both ways; refresh.go has coerceTTL for the
+	// same reason. A login that took only one spelling would fail the whole flow.
+	c, err := ParseLoginGrant([]byte(`{"access_token":"opaque","refresh_token":"r","expires_in":"3600"}`), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.ExpiresIn != 3600 {
+		t.Fatalf("ExpiresIn = %d, want 3600", c.ExpiresIn)
+	}
+	if want := now.Add(time.Hour); !c.ExpiresAt.Equal(want) {
 		t.Fatalf("ExpiresAt = %s, want %s", c.ExpiresAt, want)
 	}
 }
@@ -120,6 +138,7 @@ func TestParseLoginGrantRefusesWhatCannotServe(t *testing.T) {
 func TestStoreLoginCreatesTheAuthorityAndItsDirectory(t *testing.T) {
 	home := filepath.Join(t.TempDir(), "home")
 	auth := filepath.Join(home, ".hermes", "auth.json")
+	state := filepath.Join(home, ".local", "state", "keryx")
 	now := testNow()
 	exp := now.Add(time.Hour)
 	c := Credential{
@@ -130,7 +149,7 @@ func TestStoreLoginCreatesTheAuthorityAndItsDirectory(t *testing.T) {
 		ExpiresAt:    exp,
 	}
 
-	stored, err := StoreLogin(auth, c, 0, now)
+	stored, err := StoreLogin(auth, state, c, 0, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -171,6 +190,11 @@ func TestStoreLoginCreatesTheAuthorityAndItsDirectory(t *testing.T) {
 	if nous.Epoch != 1 {
 		t.Fatalf("credential_epoch = %d, want 1", nous.Epoch)
 	}
+
+	witness := readWitness(t, state)
+	if witness.Epoch != 1 || witness.Fingerprint != Fingerprint("refresh-1") {
+		t.Fatalf("witness = %+v, want epoch 1 for the new chain", witness)
+	}
 }
 
 func TestStoreLoginIsTheNextEpochAndKeepsTheBackup(t *testing.T) {
@@ -180,7 +204,7 @@ func TestStoreLoginIsTheNextEpochAndKeepsTheBackup(t *testing.T) {
 
 	now := testNow()
 	c := Credential{AccessToken: jwtWithExp(now.Add(time.Hour)), RefreshToken: "new-refresh", ExpiresAt: now.Add(time.Hour)}
-	stored, err := StoreLogin(auth, c, 0, now)
+	stored, err := StoreLogin(auth, filepath.Join(dir, "state"), c, 0, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -205,7 +229,7 @@ func TestStoreLoginRefusesAnUnreadableAuthority(t *testing.T) {
 	now := testNow()
 	c := Credential{AccessToken: "a", RefreshToken: "r", ExpiresAt: now.Add(time.Hour)}
 
-	_, err := StoreLogin(auth, c, 0, now)
+	_, err := StoreLogin(auth, filepath.Join(dir, "state"), c, 0, now)
 	if !errors.Is(err, ErrUnknown) {
 		t.Fatalf("err = %v, want ErrUnknown: a half-written file is evidence, not a base", err)
 	}
@@ -215,9 +239,10 @@ func TestStoreLoginRefusesAnUnreadableAuthority(t *testing.T) {
 	}
 }
 
-func TestStoreLoginWaitsOnTheAuthorityLock(t *testing.T) {
+func TestStoreLoginRefusesWhileTheLockIsHeld(t *testing.T) {
 	dir := t.TempDir()
 	auth := filepath.Join(dir, "auth.json")
+	state := filepath.Join(dir, "state")
 	lock, err := acquireLock(AuthLockPath(auth), 0)
 	if err != nil {
 		t.Fatal(err)
@@ -226,11 +251,99 @@ func TestStoreLoginWaitsOnTheAuthorityLock(t *testing.T) {
 
 	now := testNow()
 	c := Credential{AccessToken: "a", RefreshToken: "r", ExpiresAt: now.Add(time.Hour)}
-	if _, err := StoreLogin(auth, c, 0, now); !errors.Is(err, ErrLocked) {
+	if _, err := StoreLogin(auth, state, c, 0, now); !errors.Is(err, ErrLocked) {
 		t.Fatalf("err = %v, want ErrLocked", err)
 	}
 	if _, err := os.Stat(auth); !os.IsNotExist(err) {
 		t.Fatal("a login that could not take the lock wrote the authority anyway")
+	}
+}
+
+// TestLoginRepairsARestoredAuthority is the reason the witness is replaced: a
+// login over a restored file has to raise the epoch a stale witness refuses,
+// or the runbook's named repair is a dead end.
+func TestLoginRepairsARestoredAuthority(t *testing.T) {
+	now := testNow()
+	dir := t.TempDir()
+	state := filepath.Join(dir, "state")
+	if err := os.MkdirAll(state, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// A restore: the authority is back at epoch 1, while the witness remembers
+	// epoch 5 for the chain that was current before the restore.
+	auth := writeAuth(t, dir, "restored-access", "restored-refresh", now.Add(time.Hour), 1)
+	seedWitness(t, state, highWater{Epoch: 5, Fingerprint: Fingerprint("spent-refresh")})
+
+	c := Credential{AccessToken: "fresh-access", RefreshToken: "fresh-refresh", ExpiresAt: now.Add(time.Hour)}
+	stored, err := StoreLogin(auth, state, c, 0, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Epoch != 2 {
+		t.Fatalf("epoch = %d, want 2 (the restored file's epoch plus one)", stored.Epoch)
+	}
+	r := &Refresher{AuthPath: auth, StateDir: state}
+	if err := r.refuseRestore(stored); err != nil {
+		t.Fatalf("the login did not repair the restore: %v", err)
+	}
+	if got := readWitness(t, state); got.Epoch != 2 || got.Fingerprint != Fingerprint("fresh-refresh") {
+		t.Fatalf("witness = %+v, want the new chain at epoch 2", got)
+	}
+	// The repair must not disable the protection it repaired.
+	old := Credential{AccessToken: "restored-access", RefreshToken: "restored-refresh", ExpiresAt: now.Add(time.Hour), Epoch: 1, EpochSet: true}
+	if err := r.refuseRestore(old); !errors.Is(err, ErrEpochRegressed) {
+		t.Fatalf("restoring the spent file after the login gave %v, want ErrEpochRegressed", err)
+	}
+}
+
+func readWitness(t *testing.T, stateDir string) highWater {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(stateDir, "credential-epoch"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hw highWater
+	if err := json.Unmarshal(raw, &hw); err != nil {
+		t.Fatal(err)
+	}
+	return hw
+}
+
+func seedWitness(t *testing.T, stateDir string, hw highWater) {
+	t.Helper()
+	raw, err := json.Marshal(hw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFileAtomic(filepath.Join(stateDir, "credential-epoch"), append(raw, '\n')); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestStoreLoginReportsAWitnessItCouldNotWrite: the authority is the credential;
+// the witness is the repair. A login that stored the first and not the second has
+// to say so instead of claiming an epoch_regressed repair it did not make.
+func TestStoreLoginReportsAWitnessItCouldNotWrite(t *testing.T) {
+	now := testNow()
+	dir := t.TempDir()
+	state := filepath.Join(dir, "state")
+	// A directory where the witness file belongs makes the rename fail after the
+	// authority is already written; nothing else in the store is disturbed.
+	if err := os.MkdirAll(filepath.Join(state, "credential-epoch"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	auth := filepath.Join(dir, "auth.json")
+	c := Credential{AccessToken: "fresh-access", RefreshToken: "fresh-refresh", ExpiresAt: now.Add(time.Hour)}
+
+	stored, err := StoreLogin(auth, state, c, 0, now)
+	if !errors.Is(err, ErrStoredUnwitnessed) {
+		t.Fatalf("err = %v, want ErrStoredUnwitnessed", err)
+	}
+	if stored.Epoch != 1 {
+		t.Fatalf("stored epoch = %d, want 1: the authority is real", stored.Epoch)
+	}
+	if got, readErr := Read(auth); readErr != nil || got.RefreshToken != "fresh-refresh" {
+		t.Fatalf("authority = %+v, %v; want the pasted grant stored", got, readErr)
 	}
 }
 

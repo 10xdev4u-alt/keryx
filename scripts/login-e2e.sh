@@ -55,7 +55,7 @@ OUT=$("$D/keryx" login --drill --portal-url "$PORTAL" --no-browser --timeout 30s
 code=$?
 check "device: exit" "$code" "0"
 check "device: stored the portal's access token" "$(fp)" "$(state_field access_fp)"
-check "device: agent_key mirrors the access token" "$(nous agent_key)" "$(nous access_token)"
+check "device: agent_key mirrors the access token" "$(jq -r '.providers.nous | (.agent_key == .access_token)' "$AUTH")" "true"
 check "device: epoch is the first" "$(nous credential_epoch)" "1"
 case "$OUT" in
   *DRILL-CODE*) ok "device: printed the human code" ;;
@@ -66,18 +66,21 @@ case "$OUT" in
   *) ok "device: no token in the output" ;;
 esac
 
-# One row: --paste sends no request. A fresh JWT with an exp, and the store must
-# take the expiry from it rather than invent one.
+# One row: --paste sends no request at all. The stub is running, the portal URL
+# points at it, and the POST counter must not move. A fresh JWT with an exp: the
+# store must take the expiry from the token rather than invent one.
 rm -f "$AUTH" "$AUTH.bak"
+POSTS_BEFORE=$(state_field posts)
 EXP=$(( $(date +%s) + 3600 ))
 JWTHEAD=$(printf '{"alg":"none","typ":"JWT"}' | base64 -w0 | tr '+/' '-_' | tr -d '=')
 JWTPAY=$(printf '{"exp":%d,"scope":"inference:invoke"}' "$EXP" | base64 -w0 | tr '+/' '-_' | tr -d '=')
 JWT="$JWTHEAD.$JWTPAY."
 OUT=$(printf '{"access_token":"%s","refresh_token":"pasted-refresh","token_type":"Bearer","scope":"inference:invoke"}' "$JWT" \
-  | "$D/keryx" login --paste 2>&1)
+  | "$D/keryx" login --drill --portal-url "$PORTAL" --paste 2>&1)
 code=$?
 check "paste: exit" "$code" "0"
-check "paste: agent_key mirrors the access token" "$(nous agent_key)" "$JWT"
+check "paste: no request was sent" "$(state_field posts)" "$POSTS_BEFORE"
+check "paste: agent_key mirrors the access token" "$(jq -r '.providers.nous | (.agent_key == .access_token)' "$AUTH")" "true"
 check "paste: expires_at is the JWT exp" "$(nous expires_at)" "$(date -u -d "@$EXP" +%Y-%m-%dT%H:%M:%SZ)"
 check "paste: refresh token stored" "$(nous refresh_token)" "pasted-refresh"
 

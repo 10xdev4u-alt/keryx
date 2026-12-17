@@ -133,16 +133,32 @@ has a one-second floor: a portal that asks to be polled in a tight loop is a por
 `providers` key decides, so a document with both shapes keeps its other providers) or the token object
 the endpoint answers. Expiry is `expires_at`, else the access token's own `exp` claim, else
 `now+expires_in`; a grant with none of the three is refused, because inventing an expiry is the one
-thing a credential store must never do. A grant whose `scope` is present and does not include
-`inference:invoke` is refused: it would be stored and could not serve.
+thing a credential store must never do. `expires_in` is accepted as a number or a numeric string
+(the portal has sent both) and is always **derived** from the expiry rather than copied beside it: a
+paste can carry both fields and disagree, and a file whose two lifetimes disagree is one Hermes's
+readers resolve differently. A grant whose `scope` is present and does not include
+`inference:invoke` is refused: it would be stored and could not serve. An expiry in the past is
+stored, not refused: a valid refresh token renews it on the next tick, and refusing would turn a
+clock skew into a second login.
 
 **Store.** Under `auth.lock`, so a login and a refresh cannot interleave. An existing authority is the
 next epoch; an absent one is `Create` at epoch 1, with the directory made `0700`; an unreadable one is
 `ErrUnknown` and is **not** overwritten, because it is the evidence of what happened. `.bak` is the
 previous authority byte for byte. `agent_key` and `agent_key_expires_at` mirror the access token and
-its expiry, because Hermes and OpenCode read the mirror. A login does **not** write the witness: it
-lives in the daemon's state directory, which a login does not know, and the next refresh replaces it
-when the chain changes.
+its expiry, because Hermes and OpenCode read the mirror.
+
+A login **replaces the witness**, and that is the repair path. The witness is keyed on the epoch, so a
+login over a restored file — authority at 1, witness at 5 — would otherwise store epoch 2 and be
+refused forever: the next refresh compares 2 against 5 and never reaches a check that would let a new
+chain through. A login is a deliberate replacement of the credential, so it is the one writer allowed
+to reset the witness; a restore *after* that login is still refused, because the new witness's epoch
+is higher than the restored file's. The witness is written after the authority, never before: a
+witness naming a chain the authority does not carry would refuse the file beside it. If the witness
+cannot be written, the login reports `ErrStoredUnwitnessed` and says the credential is stored but the
+next refresh will refuse until the state directory is writable.
+
+The login and the daemon must resolve the same state directory, or the daemon never sees the witness
+the login wrote: `KERYX_STATE_DIR`, else `$XDG_STATE_HOME/keryx`, else `~/.local/state/keryx`.
 
 Nothing in a login prints a token. The URI, the user code, the epoch and the expiry are the whole
 transcript, so the output can go into an issue. `--drill` is the only way `--portal-url` may name a

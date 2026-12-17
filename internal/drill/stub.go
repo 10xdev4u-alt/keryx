@@ -115,6 +115,7 @@ type Portal struct {
 	devicePolls   int
 	devicePending int
 	deviceDenied  bool
+	deviceGranted bool
 
 	// release is the gate a request in HangAfterRotate parks on, and gates is
 	// every gate handed out since the last Release. Re-arming swaps in a new
@@ -156,6 +157,7 @@ func (p *Portal) SetDevicePending(n int) {
 	defer p.mu.Unlock()
 	p.devicePending = n
 	p.devicePolls = 0
+	p.deviceGranted = false
 }
 
 // SetDeviceDenied makes every poll answer access_denied, the human's refusal.
@@ -505,6 +507,12 @@ func (p *Portal) serveDeviceCode(w http.ResponseWriter, r *http.Request) {
 		answerError(w, http.StatusBadRequest, "invalid_request", "unknown client_id")
 		return
 	}
+	// The real portal only issues a code that can invoke inference. A stub that
+	// ignored this would let a client that omits the scope pass here and fail live.
+	if !strings.Contains(r.PostForm.Get("scope"), "inference:invoke") {
+		answerError(w, http.StatusBadRequest, "invalid_scope", "scope must include inference:invoke")
+		return
+	}
 	p.mu.Lock()
 	code, user := p.deviceCode, p.userCode
 	p.mu.Unlock()
@@ -539,12 +547,20 @@ func (p *Portal) serveDevicePoll(w http.ResponseWriter, r *http.Request) {
 		answerError(w, http.StatusBadRequest, "invalid_grant", "unknown device code")
 		return
 	}
+	if p.deviceGranted {
+		// A real device code is single-use. A stub that grants twice would let a
+		// client that polls after success look correct.
+		p.mu.Unlock()
+		answerError(w, http.StatusBadRequest, "invalid_grant", "the device code was already used")
+		return
+	}
 	if p.devicePolls < p.devicePending {
 		p.devicePolls++
 		p.mu.Unlock()
 		answerError(w, http.StatusBadRequest, "authorization_pending", "not approved yet")
 		return
 	}
+	p.deviceGranted = true
 	access, refresh := p.mintLocked()
 	p.mu.Unlock()
 

@@ -78,14 +78,22 @@ expiry, and that is safe to paste into an issue.
 
 ## After it succeeds
 
+`keryx status` is the surface for this, and it lands in M4. Until then, read the file:
+
 ```sh
-keryx status --json
+jq '.providers.nous | {credential_epoch, expires_at, agent_key, scope}' ~/.hermes/auth.json
+jq . ~/.local/state/keryx/credential-epoch
 ```
 
-The epoch is one higher than the file it replaced, `agent_key` mirrors the access token, and
-`expires_at` is the JWT's own `exp`. The witness outside the authority still names the old chain;
-the next refresh replaces it, because a login does not know the daemon's state directory and must not
-invent one.
+The epoch is one higher than the file it replaced, `agent_key` equals `access_token`, and
+`expires_at` is the JWT's own `exp`. The witness now names the new chain at the new epoch. That
+replacement is what makes this page's first row true for `epoch_regressed`: without it, a login over
+a restored file would store an epoch below the witness and every later refresh would refuse it.
+
+The login must write the witness the daemon reads, so both resolve the state directory the same way:
+`KERYX_STATE_DIR`, else `$XDG_STATE_HOME/keryx`, else `~/.local/state/keryx`. If the witness cannot
+be written, the command says the credential is stored but the next refresh will refuse until the
+directory is writable; fix the permissions and run it again.
 
 ## Proving the paths without a credential
 

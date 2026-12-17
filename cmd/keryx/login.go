@@ -65,7 +65,7 @@ func runLogin(args []string, in io.Reader, out, errOut io.Writer) int {
 	if *portalURL != "" {
 		portal = *portalURL
 	}
-	var authPath string
+	var authPath, stateDir string
 	if *drill {
 		if *portalURL == "" {
 			fmt.Fprintln(errOut, "keryx login: --drill requires --portal-url, so a drill cannot reach the real portal by omission")
@@ -75,12 +75,12 @@ func runLogin(args []string, in io.Reader, out, errOut io.Writer) int {
 			fmt.Fprintf(errOut, "keryx login: %v\n", err)
 			return 4
 		}
-		root, _, path, code := drillPaths(errOut)
+		root, dir, path, code := drillPaths(errOut)
 		if code != 0 {
 			return code
 		}
 		cred.EnableDrillSeam(root)
-		authPath = path
+		authPath, stateDir = path, dir
 	} else {
 		if *portalURL != "" {
 			if err := httpsURL(portal); err != nil {
@@ -95,6 +95,7 @@ func runLogin(args []string, in io.Reader, out, errOut io.Writer) int {
 			return 4
 		}
 		authPath = filepath.Join(home, ".hermes", "auth.json")
+		stateDir = loginStateDir(home)
 	}
 
 	var (
@@ -102,13 +103,18 @@ func runLogin(args []string, in io.Reader, out, errOut io.Writer) int {
 		err   error
 	)
 	if *paste {
-		data, readErr := io.ReadAll(io.LimitReader(in, 1<<20))
+		const pasteCap = 1 << 20
+		data, readErr := io.ReadAll(io.LimitReader(in, pasteCap+1))
 		if readErr != nil {
 			fmt.Fprintf(errOut, "keryx login: read the pasted grant: %v\n", readErr)
 			return 4
 		}
 		if len(data) == 0 {
 			fmt.Fprintln(errOut, "keryx login: --paste read nothing from standard input")
+			return 4
+		}
+		if len(data) > pasteCap {
+			fmt.Fprintf(errOut, "keryx login: the pasted grant is larger than %d bytes; that is not a token\n", pasteCap)
 			return 4
 		}
 		grant, err = cred.ParseLoginGrant(data, time.Now())
@@ -119,7 +125,7 @@ func runLogin(args []string, in io.Reader, out, errOut io.Writer) int {
 		return loginFailure(err, *timeout, errOut)
 	}
 
-	stored, err := cred.StoreLogin(authPath, grant, 0, time.Now())
+	stored, err := cred.StoreLogin(authPath, stateDir, grant, 0, time.Now())
 	if err != nil {
 		return loginFailure(err, *timeout, errOut)
 	}
@@ -160,6 +166,10 @@ func deviceLogin(portal string, noBrowser bool, timeout time.Duration, out io.Wr
 // half-consumed.
 func loginFailure(err error, timeout time.Duration, errOut io.Writer) int {
 	switch {
+	case errors.Is(err, cred.ErrStoredUnwitnessed):
+		fmt.Fprintf(errOut, "keryx login: %v\n", err)
+		fmt.Fprintln(errOut, "keryx login: the credential is stored; the next refresh will refuse it until the state directory is writable and a login runs again")
+		return 2
 	case errors.Is(err, cred.ErrLoginRefused),
 		errors.Is(err, cred.ErrDeviceExpired),
 		errors.Is(err, cred.ErrDeviceDenied),
@@ -194,6 +204,21 @@ func loginFailure(err error, timeout time.Duration, errOut io.Writer) int {
 // command, not in internal/cred: the package that owns the credential must be
 // runnable against a stub without naming production.
 const defaultPortalURL = "https://portal.nousresearch.com"
+
+// loginStateDir is where the journal and the witness live, resolved the same way
+// the daemon must resolve them. KERYX_STATE_DIR wins because that is the drill's
+// and the unit's override; otherwise XDG, otherwise the documented default. A
+// login that used a different directory would store a witness the daemon never
+// reads.
+func loginStateDir(home string) string {
+	if dir := os.Getenv("KERYX_STATE_DIR"); dir != "" {
+		return dir
+	}
+	if dir := os.Getenv("XDG_STATE_HOME"); dir != "" {
+		return filepath.Join(dir, "keryx")
+	}
+	return filepath.Join(home, ".local", "state", "keryx")
+}
 
 // httpsURL refuses anything but https, so a mistyped --portal-url cannot send a
 // token to a plaintext host.

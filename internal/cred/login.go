@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -32,6 +33,13 @@ const LoginScope = "inference:invoke"
 // store: no token, no usable expiry, or no inference scope. It is a human
 // decision (exit 2), not a retry.
 var ErrLoginRefused = errors.New("login grant refused")
+
+// ErrStoredUnwitnessed means the authority was written but the witness could
+// not be. The credential is real; the repair of a restored authority is not, and
+// the next refresh will report epoch_regressed until the witness is writable and
+// a login runs again. It is reported separately so a caller never says "the
+// authority was not changed" about a login that did change it.
+var ErrStoredUnwitnessed = errors.New("credential stored, but the witness could not be written")
 
 // ParseLoginGrant accepts the JSON a login produces and returns the credential
 // to store.
@@ -79,11 +87,10 @@ func ParseLoginGrant(data []byte, now time.Time) (Credential, error) {
 	}
 	c.ExpiresAt = expiresAt
 	c.ObtainedAt = now
-	if secs, ok := numberField(body, "expires_in"); ok && secs > 0 {
-		c.ExpiresIn = int64(secs)
-	} else {
-		c.ExpiresIn = int64(expiresAt.Sub(now).Round(time.Second) / time.Second)
-	}
+	// expires_in is derived from the expiry, never copied beside it: a grant
+	// that carries both expires_at and expires_in can disagree, and a file whose
+	// two fields disagree is one Hermes's readers resolve differently.
+	c.ExpiresIn = int64(expiresAt.Sub(now).Round(time.Second) / time.Second)
 	if err := c.checkLoginGrant(); err != nil {
 		return Credential{}, err
 	}
@@ -142,7 +149,7 @@ func loginExpiry(body map[string]any, access string, now time.Time) (time.Time, 
 	if exp, ok := jwtExpiry(access); ok {
 		return exp, nil
 	}
-	if secs, ok := numberField(body, "expires_in"); ok && secs > 0 {
+	if secs, ok := ttlField(body, "expires_in"); ok {
 		return now.Add(time.Duration(secs) * time.Second), nil
 	}
 	return time.Time{}, fmt.Errorf("%w: no expires_at, no JWT exp, and no expires_in", ErrLoginRefused)
@@ -159,13 +166,25 @@ func stringField(m map[string]any, key string) (string, bool) {
 	return s, ok
 }
 
-func numberField(m map[string]any, key string) (float64, bool) {
+// ttlField accepts a number or a numeric string. The portal has sent expires_in
+// both ways, which is why refresh.go has coerceTTL; a login that accepted only
+// one spelling would fail the whole flow on the other.
+func ttlField(m map[string]any, key string) (int64, bool) {
 	v, ok := m[key]
 	if !ok {
 		return 0, false
 	}
-	n, ok := v.(float64)
-	return n, ok
+	switch n := v.(type) {
+	case float64:
+		if n > 0 {
+			return int64(n), true
+		}
+	case string:
+		if secs, err := strconv.ParseFloat(n, 64); err == nil && secs > 0 {
+			return int64(secs), true
+		}
+	}
+	return 0, false
 }
 
 func unmarshalObject(data []byte, v any) error {
@@ -184,10 +203,25 @@ func unmarshalObject(data []byte, v any) error {
 // a login must still be monotonic over a Hermes-era file. When there is no
 // authority at all, Create is the only way to make one.
 //
-// The witness is not touched here. It lives in the daemon's state directory,
-// which a login does not know, and the next refresh records the new chain before
-// it applies anything; a login must not invent a state directory to write one.
-func StoreLogin(authPath string, c Credential, wait time.Duration, now time.Time) (Credential, error) {
+// The witness is replaced, and that replacement is the repair path. A witness
+// outside the authority is the only thing that can refuse a restored `.bak`, and
+// it is keyed on the epoch, so a login over a restored file (authority at 1,
+// witness at 5) would otherwise store epoch 2 and still be refused forever: the
+// next refresh compares 2 against 5 and never reaches the chain check that would
+// let a new login through. A login is a deliberate replacement of the
+// credential, so it is also the one writer allowed to reset the witness to the
+// new chain. A restore after that login is still refused, because the new
+// witness's epoch is higher than the restored file's.
+//
+// stateDir must be the directory the daemon uses for its journal and witness; a
+// login that wrote a witness somewhere else would leave the repair invisible.
+func StoreLogin(authPath, stateDir string, c Credential, wait time.Duration, now time.Time) (Credential, error) {
+	if stateDir == "" {
+		return Credential{}, errors.New("cred: no state directory; a login cannot record the witness the daemon reads")
+	}
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		return Credential{}, fmt.Errorf("create %s: %w", stateDir, err)
+	}
 	// The lock lives beside the authority, so the directory has to exist before
 	// the lock can be taken. A first login on a fresh machine is the one caller
 	// that legitimately has neither.
@@ -216,9 +250,21 @@ func StoreLogin(authPath string, c Credential, wait time.Duration, now time.Time
 				return err
 			}
 		}
+		c.EpochSet = true
 		stored = c
+		// Inside the authority lock, and after the authority: a witness that named a
+		// chain the file does not carry would refuse the file beside it, and a
+		// refresh interleaved between the two writes would see the new authority
+		// under the old witness and answer epoch_regressed for no reason.
+		if err := (&Refresher{AuthPath: authPath, StateDir: stateDir}).recordHighWater(stored); err != nil {
+			return fmt.Errorf("%w: %v", ErrStoredUnwitnessed, err)
+		}
 		return nil
 	})
+	if errors.Is(err, ErrStoredUnwitnessed) {
+		// The authority is real; the repair is not. Report both.
+		return stored, err
+	}
 	if err != nil {
 		return Credential{}, err
 	}

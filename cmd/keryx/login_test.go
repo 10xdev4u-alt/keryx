@@ -81,6 +81,10 @@ func runLoginForTest(t *testing.T, stdin string, args ...string) (code int, out,
 func TestLoginPasteStoresTheGrantMirrorAndTheJWTExpiry(t *testing.T) {
 	home := t.TempDir() // no .hermes yet: a first login on a fresh machine
 	t.Setenv("HOME", home)
+	// The default state directory is inside HOME, so the witness must land there;
+	// an inherited override would make the assertion test the wrong path.
+	t.Setenv("KERYX_STATE_DIR", "")
+	t.Setenv("XDG_STATE_HOME", "")
 	exp := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
 	grant := fmt.Sprintf(`{"access_token":%q,"refresh_token":"refresh-1","token_type":"Bearer","scope":"inference:invoke"}`,
 		loginJWT(exp))
@@ -109,6 +113,25 @@ func TestLoginPasteStoresTheGrantMirrorAndTheJWTExpiry(t *testing.T) {
 	if !strings.Contains(out, "epoch 1") {
 		t.Fatalf("output = %q, want the epoch", out)
 	}
+	witness := filepath.Join(home, ".local", "state", "keryx", "credential-epoch")
+	if got := witnessEpoch(t, witness); got != 1 {
+		t.Fatalf("witness epoch = %d, want 1: a login replaces the witness the daemon reads", got)
+	}
+}
+
+func witnessEpoch(t *testing.T, path string) int64 {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hw struct {
+		Epoch int64 `json:"epoch"`
+	}
+	if err := json.Unmarshal(raw, &hw); err != nil {
+		t.Fatal(err)
+	}
+	return hw.Epoch
 }
 
 func TestLoginPasteRefusesAGrantThatCannotBeRenewed(t *testing.T) {
