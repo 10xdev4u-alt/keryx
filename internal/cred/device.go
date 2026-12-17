@@ -94,6 +94,9 @@ type DeviceFlow struct {
 	// for a login against an overridden portal, never for --drill: a drill is a
 	// loopback stub by design.
 	RefuseLocalPeer bool
+	// Drill uses the no-proxy portal client. A drill's stub is on this machine,
+	// and the environment proxy does not exempt every local spelling.
+	Drill bool
 }
 
 func (d *DeviceFlow) client() *http.Client {
@@ -103,14 +106,26 @@ func (d *DeviceFlow) client() *http.Client {
 	// A login waits on a human, not on the network: one request must not hang
 	// forever, but the poll's own deadline is the caller's context.
 	transport := &http.Transport{Proxy: http.ProxyFromEnvironment}
-	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+	if d.Drill {
+		// The stub is here; a proxy is never the right hop for it.
+		transport = NewDrillClient().Transport.(*http.Transport)
+	} else if base, ok := http.DefaultTransport.(*http.Transport); ok {
 		transport = base.Clone()
 	}
 	if d.RefuseLocalPeer {
 		dialer := &net.Dialer{Timeout: 30 * time.Second, Control: refuseLocalPeer}
 		transport.DialContext = dialer.DialContext
 	}
-	return &http.Client{Timeout: 30 * time.Second, Transport: transport}
+	return &http.Client{
+		Timeout:   30 * time.Second,
+		Transport: transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			// A redirect on a login is either a portal change or something in
+			// the middle. A 307 to http:// would resend the device code in
+			// cleartext, so no hop is followed.
+			return http.ErrUseLastResponse
+		},
+	}
 }
 
 // refuseLocalPeer is a net.Dialer.Control, so it runs after resolution and

@@ -355,7 +355,8 @@ func StoreLogin(authPath, stateDir string, c Credential, wait time.Duration, now
 		// Before the write: the login's repair is the witness it replaces, so a
 		// witness it cannot read has to stop it here, not after the authority is
 		// durable. Refuse, because the bytes are the evidence of a restore.
-		if err := r.checkWitnessReadable(); err != nil {
+		witness, hasWitness, err := r.readWitness()
+		if err != nil {
 			return err
 		}
 		existing, err := Read(authPath)
@@ -364,6 +365,18 @@ func StoreLogin(authPath, stateDir string, c Credential, wait time.Duration, now
 			// Absent is two states: no file, or a file that carries no
 			// providers.nous yet (another provider is common). Insert handles the
 			// second and reports ErrAbsent for the first, which is a Create.
+			//
+			// With no authority to compare against, a stamped document that is
+			// older than the witness is the same spent snapshot the epoch check
+			// below catches when there is one: the daemon already applied a
+			// higher epoch for a different chain, so this document predates it.
+			// A document for the chain the witness names is not older — it is the
+			// chain the witness blessed, and replacing the witness at epoch 1 is
+			// the repair this command exists for.
+			if hasWitness && c.EpochSet && c.Epoch < witness.Epoch &&
+				Fingerprint(c.RefreshToken) != witness.Fingerprint {
+				return fmt.Errorf("%w: the pasted document is epoch %d, older than the %d the daemon already applied; it is a spent snapshot, not a login", ErrEpochRegressed, c.Epoch, witness.Epoch)
+			}
 			c.Epoch, c.EpochSet = 1, true
 			insErr := Insert(authPath, c)
 			if errors.Is(insErr, ErrAbsent) {
@@ -403,7 +416,7 @@ func StoreLogin(authPath, stateDir string, c Credential, wait time.Duration, now
 		if err := os.MkdirAll(stateDir, 0o700); err != nil {
 			return fmt.Errorf("%w: create %s: %v", ErrStoredUnwitnessed, stateDir, err)
 		}
-		if err := r.recordHighWater(stored); err != nil {
+		if err := r.replaceWitness(stored); err != nil {
 			return fmt.Errorf("%w: %v", ErrStoredUnwitnessed, err)
 		}
 		return nil

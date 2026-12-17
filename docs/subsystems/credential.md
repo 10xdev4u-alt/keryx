@@ -127,7 +127,11 @@ unspecified address, a private range, or a link-local one. `127.1`, `0x7f.1` and
 spellings only the resolver knows; a local portal is what `--drill` is for. Behind an HTTPS proxy the
 check sees the proxy's address, which is the connection this process makes — so a login through a
 local, private, unspecified or link-local proxy is refused too. Such a proxy has to be unset for an
-overridden portal, or replaced by one on a public address; a public proxy is accepted.
+overridden portal, or replaced by one on a public address; a public proxy is accepted. No hop of a
+login is followed: a 307 or 308 keeps the form body, so following one would resend the device code to
+a host nobody chose. A `--drill` login reads no proxy at all, because its stub is on this machine and
+`http.ProxyFromEnvironment` exempts only the literal `localhost` and loopback addresses — not the
+other local spellings the drill accepts.
 
 `POST {portal}/api/oauth/device/code`, form `client_id=hermes-cli&scope=inference:invoke`,
 answers `device_code`, `user_code`, `verification_uri`, `verification_uri_complete`, `expires_in`,
@@ -161,9 +165,12 @@ the refresh token the authority already holds is `ErrLoginRefused` and written n
 file's own token back would raise the epoch while the chain stayed spent. A pasted **document** whose
 `credential_epoch` is older than the authority's is refused too (`ErrEpochRegressed`): that is the
 shape of the `.bak` this store keeps, a snapshot whose token the refresh that produced the current one
-has already spent, and storing it would make the witness name that spent chain. A document with no
-epoch is a Hermes-era file and is allowed, because there is nothing to compare. The bare-token shape
-carries no epoch and is a fresh grant. A portal that re-issued an unchanged refresh token would hit
+has already spent, and storing it would make the witness name that spent chain. With no authority to
+compare against, the witness is: a stamped document below the witness's epoch for a different chain
+is refused the same way, because the daemon already applied a higher one. A document for the chain the
+witness names is the repair, not a snapshot. A document with no epoch is a Hermes-era file and is
+allowed, because there is nothing to compare. The bare-token shape carries no epoch and is a fresh
+grant. A portal that re-issued an unchanged refresh token would hit
 this refusal too, and a fresh approval would mint the same token and be refused again: the rule
 cannot tell such a portal from a spent file. It cannot be logged into over an existing authority, so
 the only path is to move that authority aside and let the login `Create` at epoch 1 — safe precisely

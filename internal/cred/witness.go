@@ -61,23 +61,43 @@ func (r *Refresher) recordHighWater(c Credential) error {
 	return writeFileAtomic(r.highWaterPath(), append(data, '\n'))
 }
 
+// readWitness returns the witness and whether there is one. A witness that
+// cannot be read is ErrUnknownOutcome: the caller must not guess what an epoch it
+// could not parse would have said.
+func (r *Refresher) readWitness() (highWater, bool, error) {
+	data, err := os.ReadFile(r.highWaterPath())
+	if errors.Is(err, os.ErrNotExist) {
+		return highWater{}, false, nil
+	}
+	if err != nil {
+		return highWater{}, false, fmt.Errorf("%w: read the witness %s: %v", ErrUnknownOutcome, r.highWaterPath(), err)
+	}
+	var hw highWater
+	if err := json.Unmarshal(data, &hw); err != nil {
+		return highWater{}, false, fmt.Errorf("%w: the witness %s is not JSON: %v", ErrUnknownOutcome, r.highWaterPath(), err)
+	}
+	return hw, true, nil
+}
+
+// replaceWitness writes the witness unconditionally. A refresh may only move it
+// forward for the chain it saw; a login is a deliberate replacement, and the case
+// it exists to repair — the same chain already recorded at a higher epoch — is
+// exactly the one recordHighWater's monotonic rule would keep.
+func (r *Refresher) replaceWitness(c Credential) error {
+	data, err := json.Marshal(highWater{Epoch: c.Epoch, Fingerprint: Fingerprint(c.RefreshToken)})
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(r.highWaterPath(), append(data, '\n'))
+}
+
 // checkWitnessReadable fails when a witness exists but cannot be parsed. A login
 // refuses before writing rather than after: the repair it promises is the
 // witness replacement, and an authority stored without one would be refused by
 // the daemon on bytes the login could not read.
 func (r *Refresher) checkWitnessReadable() error {
-	data, err := os.ReadFile(r.highWaterPath())
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("%w: read the witness %s: %v", ErrUnknownOutcome, r.highWaterPath(), err)
-	}
-	var hw highWater
-	if err := json.Unmarshal(data, &hw); err != nil {
-		return fmt.Errorf("%w: the witness %s is not JSON: %v", ErrUnknownOutcome, r.highWaterPath(), err)
-	}
-	return nil
+	_, _, err := r.readWitness()
+	return err
 }
 
 // refuseRestore stops when the authority carries a lower epoch than one already

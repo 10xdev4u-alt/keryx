@@ -51,7 +51,13 @@ nous() { jq -r ".providers.nous.$1" "$AUTH"; }
 # One row: the device flow. The stub answers the first poll `authorization_pending`
 # and the second with a grant, which is the state a real approval spends time in.
 start_stub
-OUT=$("$D/keryx" login --drill --portal-url "$PORTAL" --no-browser --timeout 30s 2>&1)
+# The portal is named by the unspecified address, which reaches the same listener
+# and is not one http.ProxyFromEnvironment exempts. A dead proxy in the
+# environment must be ignored by a drill: its stub is on this machine, and the
+# token must never travel to a hop nobody chose.
+PORTAL_ANY=${PORTAL/127.0.0.1/0.0.0.0}
+OUT=$(HTTP_PROXY=http://127.0.0.1:1 http_proxy=http://127.0.0.1:1 NO_PROXY= no_proxy= \
+  "$D/keryx" login --drill --portal-url "$PORTAL_ANY" --no-browser --timeout 30s 2>&1)
 code=$?
 check "device: exit" "$code" "0"
 check "device: stored the portal's access token" "$(fp)" "$(state_field access_fp)"
@@ -137,7 +143,9 @@ check "misuse: loopback portal without --drill" "$?" "4"
 # that reads the shorthand: libc does, Go's own does not, so a pure-Go build
 # (CGO_ENABLED=0) answers "no such host" and never gets as far as the dial. That
 # is a resolver property, not a login bug, so the row says which it saw.
-resolved=$("$D/keryx" login --portal-url https://127.1:1 --no-browser --timeout 5s 2>&1)
+# NO_PROXY keeps an inherited proxy out of this row: it exists to test local
+# resolution, and a public proxy would answer CONNECT instead.
+resolved=$(NO_PROXY=127.1 no_proxy=127.1 "$D/keryx" login --portal-url https://127.1:1 --no-browser --timeout 5s 2>&1)
 case "$?" in
 4) ok "misuse: a portal that resolves to this machine: 4" ;;
 5) case "$resolved" in

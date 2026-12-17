@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -268,5 +269,29 @@ func TestClassifyPoll(t *testing.T) {
 	var devErr *DeviceError
 	if !errors.As(got, &devErr) || devErr.Status != 503 {
 		t.Fatalf("err = %v, want a DeviceError carrying 503", got)
+	}
+}
+
+// TestDeviceFlowDoesNotFollowARedirect: a 307 or 308 keeps the body, so
+// following one would resend the device code — and any later POST — to a host
+// nobody chose. The URL check covers the portal, not a later hop.
+func TestDeviceFlowDoesNotFollowARedirect(t *testing.T) {
+	var hits int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+r.URL.Path, http.StatusTemporaryRedirect)
+	}))
+	defer redirector.Close()
+
+	flow := &DeviceFlow{PortalURL: redirector.URL}
+	if _, err := flow.RequestCode(context.Background()); err == nil {
+		t.Fatal("a redirected code request was accepted")
+	}
+	if got := atomic.LoadInt32(&hits); got != 0 {
+		t.Fatalf("the redirect target received %d request(s): the device code was resent to a host nobody chose", got)
 	}
 }

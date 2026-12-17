@@ -128,7 +128,7 @@ func runLogin(args []string, in io.Reader, out, errOut io.Writer) int {
 	} else {
 		// A drill portal is loopback by design; an overridden real one must not
 		// reach this machine by a spelling the URL check cannot see.
-		grant, err = deviceLogin(portal, *noBrowser, *timeout, out, refuseLocalPeerFor(*drill, *portalURL))
+		grant, err = deviceLogin(portal, *noBrowser, *timeout, out, refuseLocalPeerFor(*drill, *portalURL), *drill)
 	}
 	if err != nil {
 		return loginFailure(err, *timeout, errOut)
@@ -151,11 +151,11 @@ func refuseLocalPeerFor(drill bool, portalOverride string) bool {
 }
 
 // deviceLogin runs the RFC 8628 flow and returns the credential it minted.
-func deviceLogin(portal string, noBrowser bool, timeout time.Duration, out io.Writer, refuseLocal bool) (cred.Credential, error) {
+func deviceLogin(portal string, noBrowser bool, timeout time.Duration, out io.Writer, refuseLocal, drill bool) (cred.Credential, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
-	flow := &cred.DeviceFlow{PortalURL: portal, RefuseLocalPeer: refuseLocal}
+	flow := &cred.DeviceFlow{PortalURL: portal, RefuseLocalPeer: refuseLocal, Drill: drill}
 	code, err := flow.RequestCode(ctx)
 	if err != nil {
 		return cred.Credential{}, err

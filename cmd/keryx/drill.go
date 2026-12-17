@@ -103,7 +103,7 @@ func runDrillRefresh(args []string, out, errOut io.Writer) int {
 	// Armed only after every refusal: a variable alone must not be enough.
 	cred.EnableDrillSeam(root)
 
-	r := &cred.Refresher{AuthPath: authPath, StateDir: stateDir, PortalURL: *portalURL}
+	r := &cred.Refresher{AuthPath: authPath, StateDir: stateDir, PortalURL: *portalURL, Client: cred.NewDrillClient()}
 	// The drill's refresh is always forced: the point is to redeem a token, not
 	// to observe a ticker's due check.
 	_, outcome, err := r.Refresh(context.Background(), cred.WhyForce, "")

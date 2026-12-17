@@ -716,3 +716,73 @@ func TestStoreLoginClearsAStaleLifetime(t *testing.T) {
 		t.Fatalf("expires_at = %s, want the pasted past expiry", got)
 	}
 }
+
+// TestStoreLoginRepairsAWitnessAboveTheNewEpoch: the non-rotating-portal
+// recovery the runbook prescribes — move the authority aside, log in, Create at
+// epoch 1. The witness still names this chain at the old, higher epoch, and the
+// login must replace it: a login that left it would report success for a
+// credential every refresh refuses, and a second login could not fix it (the
+// authority now carries the same token, so that is ErrLoginRefused).
+func TestStoreLoginRepairsAWitnessAboveTheNewEpoch(t *testing.T) {
+	dir := t.TempDir()
+	now := testNow()
+	state := filepath.Join(dir, "state")
+	auth := filepath.Join(dir, "auth.json")
+	grant := Credential{
+		AccessToken:  jwtWithExp(now.Add(time.Hour)),
+		RefreshToken: "same-chain",
+		ExpiresAt:    now.Add(time.Hour),
+		ObtainedAt:   now,
+		ExpiresIn:    3600,
+	}
+	seedWitness(t, state, highWater{Epoch: 5, Fingerprint: Fingerprint("same-chain")})
+
+	stored, err := StoreLogin(auth, state, grant, 0, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Epoch != 1 {
+		t.Fatalf("epoch = %d, want 1 for a Create", stored.Epoch)
+	}
+	witness := readWitness(t, state)
+	if witness.Epoch != 1 || witness.Fingerprint != Fingerprint("same-chain") {
+		t.Fatalf("witness = %+v, want the new chain at epoch 1: the login is the repair", witness)
+	}
+	// The state that matters: the refresh's restore check accepts the file.
+	r := &Refresher{AuthPath: auth, StateDir: state}
+	c, err := Read(auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.refuseRestore(c); err != nil {
+		t.Fatalf("refuseRestore = %v; the login reported success for a credential refresh would refuse", err)
+	}
+}
+
+// TestStoreLoginRefusesADocumentOlderThanTheWitness: with the authority gone,
+// the witness is the only record of what was already applied. A document stamped
+// below it, for a different chain, is the spent snapshot the epoch check catches
+// when the authority is present.
+func TestStoreLoginRefusesADocumentOlderThanTheWitness(t *testing.T) {
+	dir := t.TempDir()
+	now := testNow()
+	state := filepath.Join(dir, "state")
+	auth := filepath.Join(dir, "auth.json")
+	seedWitness(t, state, highWater{Epoch: 5, Fingerprint: Fingerprint("current-chain")})
+
+	snap := fmt.Sprintf(`{"providers":{"nous":{"access_token":"old-access","refresh_token":"old-chain","expires_at":%q,"credential_epoch":4}}}`,
+		now.Add(time.Hour).Format(time.RFC3339))
+	c, err := ParseLoginGrant([]byte(snap), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := StoreLogin(auth, state, c, 0, now); !errors.Is(err, ErrEpochRegressed) {
+		t.Fatalf("err = %v, want ErrEpochRegressed: a document below the witness is older than what the daemon applied", err)
+	}
+	if _, err := os.Stat(auth); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the authority was created under a refused snapshot: %v", err)
+	}
+	if witness := readWitness(t, state); witness.Epoch != 5 {
+		t.Fatalf("witness = %+v, want the seeded 5: a refusal writes nothing", witness)
+	}
+}

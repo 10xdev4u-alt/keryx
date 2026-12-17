@@ -1503,3 +1503,54 @@ func TestSharedStateDirRefusesTheSecondAuthority(t *testing.T) {
 		t.Fatalf("err = %v, want the documented refusal", err)
 	}
 }
+
+// TestTheDrillClientIgnoresAnEnvironmentProxy: http.ProxyFromEnvironment exempts
+// only the literal "localhost" and loopback IPs. The drill accepts "0.0.0.0" and
+// "LOCALHOST." too, and through a proxy those would send the refresh token to a
+// hop nobody chose. The drill client must not consult the environment at all.
+//
+// The assertion is on the transport's Proxy, not on a request: ProxyFromEnvironment
+// caches the environment at first use, so a second test that sets the variables
+// sees whatever the first one left. The end-to-end row in scripts/login-e2e.sh is
+// the behavioural proof, with a dead proxy exported around a real drill login.
+func TestTheDrillClientIgnoresAnEnvironmentProxy(t *testing.T) {
+	portal := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer portal.Close()
+
+	portalTransport, ok := NewPortalClient().Transport.(*http.Transport)
+	if !ok || portalTransport.Proxy == nil {
+		t.Fatal("the portal client no longer consults the environment: a public proxy is a supported route")
+	}
+	drillTransport, ok := NewDrillClient().Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("drill transport is %T, want *http.Transport", NewDrillClient().Transport)
+	}
+	if drillTransport.Proxy != nil {
+		t.Fatalf("the drill client has a Proxy function: an exported HTTP_PROXY would receive the token")
+	}
+	// And the no-proxy path is exercised, not only declared.
+	var proxied int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&proxied, 1)
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer proxy.Close()
+	t.Setenv("HTTP_PROXY", proxy.URL)
+	t.Setenv("http_proxy", proxy.URL)
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+	portalURL := strings.Replace(portal.URL, "127.0.0.1", "0.0.0.0", 1)
+	resp, err := NewDrillClient().Get(portalURL + "/drill/state")
+	if err != nil {
+		t.Fatalf("GET %s: %v", portalURL, err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want the portal's 200", resp.StatusCode)
+	}
+	if got := atomic.LoadInt32(&proxied); got != 0 {
+		t.Fatalf("the drill client used the environment proxy %d time(s)", got)
+	}
+}
