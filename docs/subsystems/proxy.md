@@ -46,8 +46,11 @@ arrives on the right address; only the name in `Host` says who asked.
 
 ## Headers
 
-- Drop hop-by-hop, the client's `authorization`, and its `Accept-Encoding`; send
-  `Accept-Encoding: identity`. The tail scan reads text, not a client's compression choice.
+- Drop hop-by-hop, the client's `authorization`, `cookie`, `forwarded`, and `x-forwarded-*`, and its
+  `Accept-Encoding`; send `Accept-Encoding: identity`. The portal authenticates with the bearer token,
+  so a cookie or a caller-chosen forwarding address buys the request nothing, and the address is a
+  claim about who asked that this process is in a position to answer. The tail scan reads text, not a
+  client's compression choice.
 - Preserve `content-type` and `cache-control`. Do not copy `transfer-encoding` or `content-length`:
   both describe a hop, and the stream path may append a frame. The server computes the length from
   the bytes actually written.

@@ -46,6 +46,12 @@ func connectionTokens(h http.Header) []string {
 // that matters easy to miss. Accept-Encoding is dropped and replaced with
 // identity because the SSE tail scan reads plain text; a client's gzip is not
 // evidence about what the upstream sent.
+//
+// Cookie, Forwarded, and X-Forwarded-* are dropped too. The portal authenticates
+// with a bearer token, so a browser cookie or a caller-chosen forwarding address
+// buys the request nothing; the address is a spoofable claim about who asked,
+// and this is the process that knows who asked. A loopback-only server cannot
+// have a legitimate forwarding chain behind it.
 func forwardedRequest(dst, src http.Header) {
 	drop := make(map[string]bool, len(hopByHop))
 	for _, name := range hopByHop {
@@ -55,7 +61,8 @@ func forwardedRequest(dst, src http.Header) {
 		drop[name] = true
 	}
 	for name, values := range src {
-		if name == "Authorization" || name == "Accept-Encoding" || drop[name] {
+		if name == "Authorization" || name == "Accept-Encoding" || name == "Cookie" ||
+			name == "Forwarded" || strings.HasPrefix(name, "X-Forwarded-") || drop[name] {
 			continue
 		}
 		for _, value := range values {
@@ -67,9 +74,11 @@ func forwardedRequest(dst, src http.Header) {
 
 // filteredResponse copies the upstream headers onto the client's response.
 //
-// Nothing here copies a length either: the handler writes what it read, and the
-// server computes the length from that. M3's stream path appends a terminator,
-// so an upstream length would be a lie that hangs an OpenAI SDK.
+// Content-Length is dropped explicitly. Go moves it from Header to
+// Response.ContentLength only when the upstream is chunked; a response that
+// declared its length keeps the header, and copying it is a lie the moment the
+// stream path appends a terminator — the SDK reads the promised length, gets
+// fewer bytes, and hangs. The server computes the length from what was written.
 func filteredResponse(dst, src http.Header) {
 	drop := make(map[string]bool, len(hopByHop))
 	for _, name := range hopByHop {
@@ -79,7 +88,7 @@ func filteredResponse(dst, src http.Header) {
 		drop[name] = true
 	}
 	for name, values := range src {
-		if drop[name] {
+		if name == "Content-Length" || drop[name] {
 			continue
 		}
 		for _, value := range values {

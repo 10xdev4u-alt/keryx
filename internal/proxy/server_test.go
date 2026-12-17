@@ -131,6 +131,11 @@ func do(s *Server, r request) *httptest.ResponseRecorder {
 }
 
 func TestRoutes(t *testing.T) {
+	// The table below can only prove what it names. Widening the surface by
+	// adding a route must fail here even if no case covers the new path.
+	if len(routes) != 4 {
+		t.Fatalf("the forwarding surface is %d routes, want 4: %v", len(routes), routes)
+	}
 	cases := []struct {
 		name   string
 		req    request
@@ -316,6 +321,9 @@ func TestForwardedRequestHeaders(t *testing.T) {
 			"Upgrade":             "h2c",
 			"Content-Type":        "application/json",
 			"X-Keep":              "yes",
+			"Cookie":              "session=abc",
+			"X-Forwarded-For":     "1.2.3.4",
+			"Forwarded":           "for=1.2.3.4",
 		},
 		body: `{"model":"x"}`,
 	})
@@ -332,7 +340,8 @@ func TestForwardedRequestHeaders(t *testing.T) {
 	if h := got.header.Get("Accept-Encoding"); h != "identity" {
 		t.Fatalf("upstream accept-encoding = %q", h)
 	}
-	for _, name := range []string{"X-Drop", "Keep-Alive", "Proxy-Authorization", "Te", "Upgrade"} {
+	for _, name := range []string{"X-Drop", "Keep-Alive", "Proxy-Authorization", "Te", "Upgrade",
+		"Cookie", "X-Forwarded-For", "Forwarded"} {
 		if v := got.header.Get(name); v != "" {
 			t.Fatalf("%s reached upstream: %q", name, v)
 		}
@@ -359,13 +368,15 @@ func TestForwardedRequestHeaders(t *testing.T) {
 }
 
 func TestForwardedQueryAndResponseHeaders(t *testing.T) {
+	// No Transfer-Encoding here on purpose: when the upstream is chunked, Go
+	// moves Content-Length out of the header and the copy/keep distinction
+	// disappears. A declared length is the case that can lie.
 	up := newUpstream(t, 200, `{"id":"cmpl-1"}`, map[string]string{
-		"Content-Type":      "application/json",
-		"X-Upstream-Keep":   "yes",
-		"Connection":        "X-Upstream-Drop",
-		"X-Upstream-Drop":   "no",
-		"Content-Length":    "9999",
-		"Transfer-Encoding": "chunked",
+		"Content-Type":    "application/json",
+		"X-Upstream-Keep": "yes",
+		"Connection":      "X-Upstream-Drop",
+		"X-Upstream-Drop": "no",
+		"Content-Length":  "15", // exactly the body below
 	})
 	w := do(newServer(t, up, tokenStub{token: "tok"}), request{
 		method: "GET", target: "/v1/models?after=model-1",
@@ -549,6 +560,8 @@ func TestNewValidatesItsPolicy(t *testing.T) {
 		{"query", Config{Upstream: mustURL(t, "https://x/?a=b"), Addr: "127.0.0.1:8686", Tokens: tokenStub{}}},
 		{"no port", Config{Upstream: good, Addr: "127.0.0.1", Tokens: tokenStub{}}},
 		{"port zero", Config{Upstream: good, Addr: "127.0.0.1:0", Tokens: tokenStub{}}},
+		{"port is not a number", Config{Upstream: good, Addr: "127.0.0.1:8686x", Tokens: tokenStub{}}},
+		{"port is too large", Config{Upstream: good, Addr: "127.0.0.1:65536", Tokens: tokenStub{}}},
 		{"wildcard bind", Config{Upstream: good, Addr: "0.0.0.0:8686", Tokens: tokenStub{}}},
 		{"public bind", Config{Upstream: good, Addr: "192.168.1.2:8686", Tokens: tokenStub{}}},
 		{"other loopback", Config{Upstream: good, Addr: "127.0.0.2:8686", Tokens: tokenStub{}}},

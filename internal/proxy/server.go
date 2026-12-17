@@ -19,6 +19,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -89,9 +90,18 @@ func New(cfg Config) (*Server, error) {
 		return nil, fmt.Errorf("proxy: upstream %q must not carry a query or fragment", cfg.Upstream.Redacted())
 	}
 	host, port, err := net.SplitHostPort(cfg.Addr)
-	if err != nil || host == "" || port == "" || port == "0" {
+	if err != nil || host == "" || port == "" {
 		return nil, fmt.Errorf("proxy: listen address %q has no usable host and port: %v", cfg.Addr, err)
 	}
+	// A non-numeric port is not a port: net.Listen would fail later, after the
+	// config looked accepted, and the Host gate would compare against a string
+	// that can never match. Store the canonical number so 08686 and 8686 are the
+	// same port here.
+	number, err := strconv.Atoi(port)
+	if err != nil || number < 1 || number > 65535 {
+		return nil, fmt.Errorf("proxy: listen address %q has no usable port %q", cfg.Addr, port)
+	}
+	port = strconv.Itoa(number)
 	if !isLoopbackName(host) {
 		return nil, fmt.Errorf("proxy: listen address %q is not loopback", cfg.Addr)
 	}
