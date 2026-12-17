@@ -102,9 +102,9 @@ a restored file would store an epoch below the witness and every later refresh w
 
 The login must write the witness the daemon reads, so both resolve the state directory the same way:
 `KERYX_STATE_DIR`, else `$XDG_STATE_HOME/keryx`, else `~/.local/state/keryx`. If the witness cannot
-be written, the command says the credential is stored but the next refresh will refuse until the
-directory is writable; fix the permissions and run it again. The credential itself works — what is
-missing is the refusal of a restored `.bak`, which needs a witness to compare against.
+be written, the command says the credential is stored and usable, and that the witness was not
+written; fix the permissions and run it again. The credential itself works — what is missing is the
+refusal of a restored `.bak`, which needs a witness to compare against.
 
 **Unset `KERYX_STATE_DIR` first if you ran a drill in this shell.** The drill's override is what keeps
 its writes in a sandbox; a leftover export would send this login's witness into that sandbox while the
