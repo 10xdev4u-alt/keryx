@@ -156,7 +156,9 @@ stored, not refused: a valid refresh token renews it on the next tick, and refus
 clock skew into a second login.
 
 **Store.** Under `auth.lock`, so a login and a refresh cannot interleave. An existing authority is the
-next epoch; an absent one is `Create` at epoch 1, with the directory made `0700`; a file that exists
+next epoch; an absent one is `Create` at epoch 1 — or, when the witness already names this chain, at
+the witness's next epoch, so the repair does not lower the counter and re-admit this chain's older
+snapshots — with the directory made `0700`; a file that exists
 but carries no `providers.nous` — only another provider, say — gets the entry added at epoch 1, its
 other providers preserved, and `active_provider` set to `nous`, which is what the boot contract reads
 (`Insert`). An unreadable one is `ErrUnknown` and is **not**
@@ -173,8 +175,8 @@ allowed, because there is nothing to compare. The bare-token shape carries no ep
 grant. A portal that re-issued an unchanged refresh token would hit
 this refusal too, and a fresh approval would mint the same token and be refused again: the rule
 cannot tell such a portal from a spent file. It cannot be logged into over an existing authority, so
-the only path is to move that authority aside and let the login `Create` at epoch 1 — safe precisely
-because the token never rotated. `.bak` is the previous authority byte for byte. `agent_key` and `agent_key_expires_at` mirror the access token and
+the only path is to move that authority aside and let the login `Create` — at the witness's next
+epoch, safe precisely because the token never rotated. `.bak` is the previous authority byte for byte. `agent_key` and `agent_key_expires_at` mirror the access token and
 its expiry, because Hermes and OpenCode read the mirror.
 
 **The witness.** A login reads the witness before it writes and replaces it after, both inside the
@@ -188,7 +190,9 @@ Replaced after, because that is the repair path. The witness is keyed on the epo
 restored file — authority at 1, witness at 5 — would otherwise store epoch 2 and be refused forever:
 the next refresh compares 2 against 5 and never reaches a check that would let a new chain through.
 A login is a deliberate replacement of the credential, so it is the one writer allowed to reset the
-witness.
+witness. When the witness names the chain being stored and there is no authority to compare with, the
+repair continues that witness's epoch instead of restarting at 1: a reset would lower the witness and
+the same chain's older files would boot again.
 
 What that replacement does and does not keep: a restore of the file the login replaced is still
 refused, because it carries a lower epoch than the new witness. A restore of an *older* snapshot that

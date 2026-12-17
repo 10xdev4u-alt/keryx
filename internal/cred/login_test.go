@@ -741,12 +741,14 @@ func TestStoreLoginRepairsAWitnessAboveTheNewEpoch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stored.Epoch != 1 {
-		t.Fatalf("epoch = %d, want 1 for a Create", stored.Epoch)
+	// The repair continues the witness's epoch for the chain it names, so the
+	// files the witness already refused stay refused.
+	if stored.Epoch != 6 {
+		t.Fatalf("epoch = %d, want 6: the repair continues the witness", stored.Epoch)
 	}
 	witness := readWitness(t, state)
-	if witness.Epoch != 1 || witness.Fingerprint != Fingerprint("same-chain") {
-		t.Fatalf("witness = %+v, want the new chain at epoch 1: the login is the repair", witness)
+	if witness.Epoch != 6 || witness.Fingerprint != Fingerprint("same-chain") {
+		t.Fatalf("witness = %+v, want the new chain at epoch 6: the login is the repair", witness)
 	}
 	// The state that matters: the refresh's restore check accepts the file.
 	r := &Refresher{AuthPath: auth, StateDir: state}
@@ -785,4 +787,61 @@ func TestStoreLoginRefusesADocumentOlderThanTheWitness(t *testing.T) {
 	if witness := readWitness(t, state); witness.Epoch != 5 {
 		t.Fatalf("witness = %+v, want the seeded 5: a refusal writes nothing", witness)
 	}
+}
+
+// TestStoreLoginContinuesTheWitnessEpochForTheSameChain: the repair must not
+// lower the counter. With the authority gone, the witness is the only record of
+// what the daemon already applied; restarting the same chain at 1 makes the
+// same chain's older files boot again, which refuseRestore covered before.
+func TestStoreLoginContinuesTheWitnessEpochForTheSameChain(t *testing.T) {
+	dir := t.TempDir()
+	now := testNow()
+	state := filepath.Join(dir, "state")
+	auth := filepath.Join(dir, "auth.json")
+	seedWitness(t, state, highWater{Epoch: 5, Fingerprint: Fingerprint("same-chain")})
+
+	grant := Credential{
+		AccessToken:  jwtWithExp(now.Add(time.Hour)),
+		RefreshToken: "same-chain",
+		ExpiresAt:    now.Add(time.Hour),
+		ObtainedAt:   now,
+		ExpiresIn:    3600,
+	}
+	stored, err := StoreLogin(auth, state, grant, 0, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Epoch != 6 {
+		t.Fatalf("epoch = %d, want 6: the repair continues the witness, it does not restart it", stored.Epoch)
+	}
+	if witness := readWitness(t, state); witness.Epoch != 6 {
+		t.Fatalf("witness = %+v, want epoch 6", witness)
+	}
+
+	// The property the counter exists for: an older file of this chain is refused.
+	writeAuth(t, dir, "old-access", "same-chain", now.Add(time.Hour), 4)
+	c, err := Read(auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &Refresher{AuthPath: auth, StateDir: state}
+	if err := r.refuseRestore(c); !errors.Is(err, ErrEpochRegressed) {
+		t.Fatalf("refuseRestore = %v, want ErrEpochRegressed: the repair re-admitted an epoch-4 snapshot", err)
+	}
+
+	t.Run("a different chain still starts at 1", func(t *testing.T) {
+		dir := t.TempDir()
+		state := filepath.Join(dir, "state")
+		auth := filepath.Join(dir, "auth.json")
+		seedWitness(t, state, highWater{Epoch: 5, Fingerprint: Fingerprint("other-chain")})
+		fresh := grant
+		fresh.RefreshToken = "new-chain"
+		stored, err := StoreLogin(auth, state, fresh, 0, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stored.Epoch != 1 {
+			t.Fatalf("epoch = %d, want 1: there is no epoch to continue for a new chain", stored.Epoch)
+		}
+	})
 }

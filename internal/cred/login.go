@@ -371,13 +371,23 @@ func StoreLogin(authPath, stateDir string, c Credential, wait time.Duration, now
 			// below catches when there is one: the daemon already applied a
 			// higher epoch for a different chain, so this document predates it.
 			// A document for the chain the witness names is not older — it is the
-			// chain the witness blessed, and replacing the witness at epoch 1 is
-			// the repair this command exists for.
+			// chain the witness blessed, and replacing the witness is the repair
+			// this command exists for.
 			if hasWitness && c.EpochSet && c.Epoch < witness.Epoch &&
 				Fingerprint(c.RefreshToken) != witness.Fingerprint {
 				return fmt.Errorf("%w: the pasted document is epoch %d, older than the %d the daemon already applied; it is a spent snapshot, not a login", ErrEpochRegressed, c.Epoch, witness.Epoch)
 			}
+			// For the chain the witness names, the repair continues that counter
+			// rather than restarting it. Resetting to 1 would lower the witness,
+			// and this chain's older snapshots — refused before the repair — would
+			// boot again. A different chain, or no witness, starts at 1 because
+			// there is no epoch to continue. The bound keeps a corrupt witness
+			// from overflowing the arithmetic and writing a negative epoch.
 			c.Epoch, c.EpochSet = 1, true
+			if hasWitness && witness.Epoch >= 1 && witness.Epoch < math.MaxInt64 &&
+				witness.Fingerprint == Fingerprint(c.RefreshToken) {
+				c.Epoch = witness.Epoch + 1
+			}
 			insErr := Insert(authPath, c)
 			if errors.Is(insErr, ErrAbsent) {
 				insErr = Create(authPath, c)

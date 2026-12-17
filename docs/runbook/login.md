@@ -79,7 +79,8 @@ while the chain stayed the one that was already spent. A pasted document stamped
 `credential_epoch` than the authority is refused the same way (`ErrEpochRegressed`): that is a `.bak`
 or a saved snapshot, and its token was spent by the refresh that produced the current one. Obtain a
 new grant; if the grant is genuinely from another machine, move the authority aside deliberately
-first, as for a portal that does not rotate.
+first, as for a portal that does not rotate. The login then stores the next epoch the witness has for
+that chain, not epoch 1, so the files the restore refusal already covered stay covered.
 
 Nothing in either path prints a token. The output is the URI, the user code, the epoch and the
 expiry, and that is safe to paste into an issue.
