@@ -14,6 +14,13 @@ import (
 // and writing would make a spent credential look current.
 var ErrEpochRegressed = errors.New("credential epoch regressed")
 
+// ErrEpochExhausted means the credential's epoch is at the largest value the
+// counter can hold, so a rotation's next epoch would wrap. Posting would spend a
+// single-use token whose answer could not be written, so every path refuses
+// before the POST. Only a hand-edited witness, journal, or authority can reach
+// it; the runbook's deliberate remedy is to move that state aside.
+var ErrEpochExhausted = errors.New("credential epoch exhausted: the counter cannot advance")
+
 // ErrEpochUnset means the caller did not stamp a new credential with an epoch.
 // Zero is the "no epoch written yet" sentinel, so the first write must be at
 // least one; otherwise a fresh login is indistinguishable from a missing field.

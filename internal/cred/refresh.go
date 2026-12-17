@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -300,8 +301,10 @@ func (r *Refresher) resolveJournalLocked(disk Credential, atBoot bool) (Credenti
 			ErrEpochRegressed, disk.Epoch, j.Epoch)
 	}
 	// The same credential, at the answer's epoch or beyond: the answer was
-	// already written, and only the unlink was lost.
-	if j.Epoch+1 <= disk.Epoch {
+	// already written, and only the unlink was lost. Written as j.Epoch <
+	// disk.Epoch because the equivalent j.Epoch+1 overflows to a negative and
+	// would call an unapplied answer "already applied".
+	if j.Epoch < disk.Epoch {
 		if err := RemoveJournal(path); err != nil {
 			return Credential{}, "", false, err
 		}
@@ -326,6 +329,11 @@ func (r *Refresher) resolveJournalLocked(disk Credential, atBoot bool) (Credenti
 	if err != nil {
 		return Credential{}, "", false, err
 	}
+	if j.Epoch >= math.MaxInt64 {
+		// A hand-edited journal. Applying would wrap the epoch, and the file is
+		// the evidence of what was attempted, so it is kept and the caller told.
+		return Credential{}, "", false, fmt.Errorf("%w: the journal is at epoch %d", ErrEpochExhausted, j.Epoch)
+	}
 	next.Epoch = j.Epoch + 1
 	if err := Write(r.AuthPath, next); err != nil {
 		return Credential{}, "", false, err
@@ -342,6 +350,12 @@ func (r *Refresher) resolveJournalLocked(disk Credential, atBoot bool) (Credenti
 // redeem performs the one POST, with the sent journal durable before the request
 // leaves and the answer durable before it is interpreted.
 func (r *Refresher) redeem(ctx context.Context, c Credential) (Credential, error) {
+	if c.Epoch >= math.MaxInt64 {
+		// The answer would carry epoch+1, which wraps: posting would spend a
+		// single-use token whose result could not be written. Refuse locally,
+		// before the journal, so nothing leaves this process.
+		return Credential{}, fmt.Errorf("%w: the credential is at epoch %d", ErrEpochExhausted, c.Epoch)
+	}
 	drillPause(PauseBeforeSentJournal, r.journalPath())
 	if err := WriteJournal(r.journalPath(), Journal{
 		Phase:              PhaseSent,

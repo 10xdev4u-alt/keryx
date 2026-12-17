@@ -384,9 +384,18 @@ func StoreLogin(authPath, stateDir string, c Credential, wait time.Duration, now
 			// there is no epoch to continue. The bound keeps a corrupt witness
 			// from overflowing the arithmetic and writing a negative epoch.
 			c.Epoch, c.EpochSet = 1, true
-			if hasWitness && witness.Epoch >= 1 && witness.Epoch < math.MaxInt64 &&
-				witness.Fingerprint == Fingerprint(c.RefreshToken) {
-				c.Epoch = witness.Epoch + 1
+			if hasWitness && witness.Fingerprint == Fingerprint(c.RefreshToken) {
+				switch {
+				case witness.Epoch < 1:
+					// Nothing to continue.
+				case witness.Epoch >= math.MaxInt64-1:
+					// A stored credential must leave its next refresh one epoch
+					// to write. Continuing past that would store a counter that
+					// cannot advance, and the refresh would refuse forever.
+					return fmt.Errorf("%w: the witness is at epoch %d", ErrEpochExhausted, witness.Epoch)
+				default:
+					c.Epoch = witness.Epoch + 1
+				}
 			}
 			insErr := Insert(authPath, c)
 			if errors.Is(insErr, ErrAbsent) {
