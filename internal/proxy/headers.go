@@ -61,8 +61,8 @@ func forwardedRequest(dst, src http.Header) {
 		drop[name] = true
 	}
 	for name, values := range src {
-		if name == "Authorization" || name == "Accept-Encoding" || name == "Cookie" ||
-			name == "Forwarded" || strings.HasPrefix(name, "X-Forwarded-") || drop[name] {
+		if name == "Authorization" || name == "Accept-Encoding" || name == "Content-Length" ||
+			name == "Cookie" || name == "Forwarded" || strings.HasPrefix(name, "X-Forwarded-") || drop[name] {
 			continue
 		}
 		for _, value := range values {

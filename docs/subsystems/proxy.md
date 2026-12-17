@@ -73,7 +73,9 @@ detects that and appends the frame **only** on a clean EOF with no `[DONE]` seen
 
 ## Timeouts
 
-- Upstream: 10 s connect, **no read deadline**, bounded idle-conn pool.
+- Upstream: 10 s connect, **no read deadline**, no transport replay of a POST, bounded idle-conn pool.
+- A drill passes `proxy.NewDrillClient`: the stub portal is on this machine, and an exported proxy in
+  the environment would receive the bearer token Go's selector does not exempt.
 - Refresh: 10 s connect, 75 s total. The journal is durable before the POST, so the deadline is safe.
 - Client disconnect cancels the *response*, never a refresh already sent (`WithoutCancel` around the
   refresh, as magpie does at `provider/account.go:1611-1630`).

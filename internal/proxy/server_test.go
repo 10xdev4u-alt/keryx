@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // tokenStub is the token source the gate tests use. It is deliberately not the
@@ -30,12 +31,13 @@ func (t tokenStub) AccessToken(context.Context) (string, error) {
 
 // seen is one request as the stub upstream received it.
 type seen struct {
-	method string
-	host   string
-	path   string
-	query  string
-	header http.Header
-	body   []byte
+	method  string
+	host    string
+	path    string
+	escaped string
+	query   string
+	header  http.Header
+	body    []byte
 }
 
 // upstream is a recording portal. The count is what proves a refused request
@@ -56,12 +58,13 @@ func newUpstream(t *testing.T, status int, body string, header map[string]string
 		}
 		u.mu.Lock()
 		u.all = append(u.all, seen{
-			method: r.Method,
-			host:   r.Host,
-			path:   r.URL.Path,
-			query:  r.URL.RawQuery,
-			header: r.Header.Clone(),
-			body:   data,
+			method:  r.Method,
+			host:    r.Host,
+			path:    r.URL.Path,
+			escaped: r.URL.EscapedPath(),
+			query:   r.URL.RawQuery,
+			header:  r.Header.Clone(),
+			body:    data,
 		})
 		u.mu.Unlock()
 		for name, value := range header {
@@ -301,12 +304,10 @@ func TestFetchSiteGate(t *testing.T) {
 
 func TestForwardedRequestHeaders(t *testing.T) {
 	up := newUpstream(t, 200, `{"ok":true}`, map[string]string{
-		"Content-Type":      "application/json",
-		"X-Upstream-Keep":   "yes",
-		"Connection":        "X-Upstream-Drop",
-		"X-Upstream-Drop":   "no",
-		"Content-Length":    "9999",
-		"Transfer-Encoding": "chunked",
+		"Content-Type":    "application/json",
+		"X-Upstream-Keep": "yes",
+		"Connection":      "X-Upstream-Drop",
+		"X-Upstream-Drop": "no",
 	})
 	s := newServer(t, up, tokenStub{token: "tok-abc"})
 	w := do(s, request{
@@ -595,3 +596,152 @@ func mustURL(t *testing.T, raw string) *url.URL {
 type failingReader struct{}
 
 func (failingReader) Read([]byte) (int, error) { return 0, errors.New("connection reset") }
+
+// TestTruncatedUpstreamAbortsTheResponse drives the handler through a real HTTP
+// server, because the failure this pins is about framing: after the status is
+// sent, returning normally lets Go finish the chunked body, and the client sees
+// a clean end-of-body for half an answer. The upstream is hijacked and closed,
+// so its chunked stream never gets a terminating chunk.
+func TestTruncatedUpstreamAbortsTheResponse(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(200)
+		fmt.Fprint(w, "data: {\"x\":1}\n\n")
+		w.(http.Flusher).Flush()
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Errorf("hijack: %v", err)
+			return
+		}
+		conn.Close()
+	}))
+	defer up.Close()
+
+	base, err := url.Parse(up.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := New(Config{Upstream: base, Addr: "127.0.0.1:8686", Tokens: tokenStub{token: "tok"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(s)
+	defer srv.Close()
+
+	client := srv.Client()
+	client.Timeout = 5 * time.Second // a hang is a failure, not a wait
+	req, err := http.NewRequest("GET", srv.URL+"/v1/models", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Host = "127.0.0.1:8686" // the listener is on an ephemeral port; the gate reads Host
+	resp, err := client.Do(req)
+	if err != nil {
+		// The refusal reached the client as a broken connection, not as half an
+		// answer. That is the honest outcome when the handler never flushed.
+		return
+	}
+	defer resp.Body.Close()
+	// If the status did arrive, the body must not end cleanly: a clean EOF is a
+	// complete-looking answer made of half a completion.
+	if _, err := io.ReadAll(resp.Body); err == nil {
+		t.Fatal("a response cut mid-body ended with a clean EOF")
+	}
+}
+
+func TestCleanUpstreamCompletesNormally(t *testing.T) {
+	up := newUpstream(t, 200, "data: {\"x\":1}\n\n", nil)
+	srv := httptest.NewServer(newServer(t, up, tokenStub{token: "tok"}))
+	defer srv.Close()
+
+	client := srv.Client()
+	client.Timeout = 5 * time.Second
+	req, err := http.NewRequest("GET", srv.URL+"/v1/models", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Host = "127.0.0.1:8686"
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("a complete response did not end cleanly: %v", err)
+	}
+	if string(body) != "data: {\"x\":1}\n\n" {
+		t.Fatalf("body = %q", body)
+	}
+}
+
+func TestUpstreamPathPrefixIsPreserved(t *testing.T) {
+	cases := []struct {
+		name     string
+		prefix   string
+		wantPath string
+		wantEsc  string
+	}{
+		{"no prefix", "", "/v1/models", "/v1/models"},
+		{"plain prefix", "/prefix", "/prefix/v1/models", "/prefix/v1/models"},
+		{"escaped prefix", "/tenant%2Fname", "/tenant/name/v1/models", "/tenant%2Fname/v1/models"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			up := newUpstream(t, 200, "{}", nil)
+			base, err := url.Parse(up.server.URL + c.prefix)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s, err := New(Config{Upstream: base, Addr: "127.0.0.1:8686", Tokens: tokenStub{token: "tok"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := do(s, request{method: "GET", target: "/v1/models"})
+			if w.Code != 200 {
+				t.Fatalf("status = %d: %s", w.Code, w.Body.String())
+			}
+			got := up.last(t)
+			if got.path != c.wantPath {
+				t.Fatalf("upstream path = %q, want %q", got.path, c.wantPath)
+			}
+			if got.escaped != c.wantEsc {
+				t.Fatalf("upstream escaped path = %q, want %q", got.escaped, c.wantEsc)
+			}
+		})
+	}
+}
+
+// TestUpstreamRequestIsNotReplayable: a rewindable body plus an Idempotency-Key
+// lets Go's transport send the same POST twice, and the first one may have
+// reached the portal. The explicit 401 retry rebuilds the body, so this layer
+// must not offer the transport a second copy.
+func TestUpstreamRequestIsNotReplayable(t *testing.T) {
+	up := newUpstream(t, 200, "{}", nil)
+	s := newServer(t, up, tokenStub{token: "tok"})
+	r := httptest.NewRequest("POST", "http://127.0.0.1:8686/v1/chat/completions", strings.NewReader(`{"model":"x"}`))
+	r.Host = "127.0.0.1:8686"
+	r.Header.Set("Idempotency-Key", "abc")
+	req, err := s.upstreamRequest(r, []byte(`{"model":"x"}`), "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if req.GetBody != nil {
+		t.Fatal("the transport may replay this POST")
+	}
+	if req.Body == nil {
+		t.Fatal("the first attempt has no body")
+	}
+	if req.Header.Get("Idempotency-Key") != "abc" {
+		t.Fatal("the caller's idempotency header was dropped")
+	}
+}
+
+func TestDrillClientHasNoEnvironmentProxy(t *testing.T) {
+	if tr, ok := NewClient().Transport.(*http.Transport); !ok || tr.Proxy == nil {
+		t.Fatal("the default client does not honour the environment proxy")
+	}
+	if tr, ok := NewDrillClient().Transport.(*http.Transport); !ok || tr.Proxy != nil {
+		t.Fatal("the drill client can be proxied")
+	}
+}

@@ -13,6 +13,7 @@ func TestForwardedRequestDropsTheCredential(t *testing.T) {
 	src := http.Header{}
 	src.Set("Authorization", "Bearer client-secret")
 	src.Set("Accept-Encoding", "gzip")
+	src.Set("Content-Length", "999")
 	src.Set("X-Keep", "yes")
 	dst := http.Header{}
 	forwardedRequest(dst, src)
@@ -21,6 +22,9 @@ func TestForwardedRequestDropsTheCredential(t *testing.T) {
 	}
 	if got := dst.Get("Accept-Encoding"); got != "identity" {
 		t.Fatalf("Accept-Encoding = %q", got)
+	}
+	if got := dst.Get("Content-Length"); got != "" {
+		t.Fatalf("Content-Length was forwarded: %q", got)
 	}
 	if got := dst.Get("X-Keep"); got != "yes" {
 		t.Fatalf("X-Keep = %q", got)

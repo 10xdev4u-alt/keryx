@@ -57,7 +57,8 @@ type Config struct {
 	Addr string
 	// Tokens supplies the access token a forwarded request carries.
 	Tokens AccessTokens
-	// Client is the upstream client. Default: NewClient.
+	// Client is the upstream client. Default: NewClient. A drill must pass
+	// NewDrillClient, or an exported HTTP proxy can receive the stub's traffic.
 	Client *http.Client
 	// Logger receives one line per request, never a body. Default: io.Discard.
 	Logger *log.Logger
@@ -136,6 +137,18 @@ func isLoopbackName(host string) bool {
 		return true
 	}
 	return false
+}
+
+// NewDrillClient is NewClient without the environment proxy. A drill's portal is
+// on this machine, and Go's proxy selector does not exempt every local spelling
+// the drill accepts, so an exported proxy would receive the bearer token. The
+// command passes this client when --drill is on.
+func NewDrillClient() *http.Client {
+	c := NewClient()
+	tr := c.Transport.(*http.Transport).Clone()
+	tr.Proxy = nil
+	c.Transport = tr
+	return c
 }
 
 // NewClient is the upstream client: bounded connect, no read deadline, no
@@ -244,7 +257,12 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, body []byte, to
 	n, copyErr := io.Copy(w, resp.Body)
 	if copyErr != nil {
 		s.logf("%s %s -> %d, body cut after %d bytes: %v", r.Method, r.URL.Path, resp.StatusCode, n, copyErr)
-		return
+		// The status is already on the wire, so the truncation cannot be told to
+		// the client in a header. Returning here would let the HTTP server finish
+		// the chunked framing normally, and an SDK would see a clean end-of-body
+		// for half a completion. ErrAbortHandler closes the connection without
+		// the terminating chunk, which is the only honest signal left.
+		panic(http.ErrAbortHandler)
 	}
 	s.logf("%s %s -> %d, %d bytes", r.Method, r.URL.Path, resp.StatusCode, n)
 }
@@ -253,12 +271,26 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, body []byte, to
 // authority, connection, and credential do not travel with it.
 func (s *Server) upstreamRequest(r *http.Request, body []byte, token string) (*http.Request, error) {
 	u := *s.upstream
+	// Join the escaped forms as well as the decoded ones. Updating only Path
+	// leaves RawPath stale; reading it back after Path changes is too late,
+	// because RawPath is only consulted while it still decodes to Path. The
+	// escaped prefix the operator configured (`/tenant%2Fname`) collapses to a
+	// different path if either half is computed after the join.
+	escapedPrefix := strings.TrimSuffix(u.EscapedPath(), "/")
 	u.Path = strings.TrimSuffix(u.Path, "/") + r.URL.Path
+	u.RawPath = escapedPrefix + r.URL.EscapedPath()
 	u.RawQuery = r.URL.RawQuery
 	req, err := http.NewRequestWithContext(r.Context(), r.Method, u.String(), bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
+	// A rewindable body plus an Idempotency-Key header makes Go's transport
+	// replay a POST on a reused HTTP/1 connection after a failure it cannot tell
+	// apart from "nothing was sent". The first attempt may have reached the
+	// portal, and a completion is not free to run twice. The one retry this
+	// proxy allows is the 401 whose token already rotated, and it rebuilds the
+	// body itself.
+	req.GetBody = nil
 	forwardedRequest(req.Header, r.Header)
 	req.Header.Set("Authorization", "Bearer "+token)
 	return req, nil
