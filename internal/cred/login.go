@@ -422,6 +422,12 @@ func StoreLogin(authPath, stateDir string, c Credential, wait time.Duration, now
 			if c.EpochSet && c.Epoch < existing.Epoch {
 				return fmt.Errorf("%w: the pasted document is epoch %d, older than the authority's %d; it is a spent snapshot, not a login", ErrEpochRegressed, c.Epoch, existing.Epoch)
 			}
+			// The next epoch must be one a later refresh can advance past, or the
+			// addition below wraps and the store shows an operator a negative
+			// epoch. Hand-edited state only, but refuse it here too.
+			if existing.Epoch >= math.MaxInt64-1 {
+				return fmt.Errorf("%w: the authority is at epoch %d", ErrEpochExhausted, existing.Epoch)
+			}
 			c.Epoch, c.EpochSet = existing.Epoch+1, true
 			if err := Write(authPath, c); err != nil {
 				return err

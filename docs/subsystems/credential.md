@@ -196,7 +196,8 @@ is no authority to compare with, the repair continues that witness's epoch inste
 chain has nothing to continue and starts at 1.
 
 The counter is finite, so its end is refused rather than wrapped. A login that would have to store an
-epoch with no room left to advance (a witness at `MaxInt64-1` or above) is `ErrEpochExhausted`,
+epoch with no room left to advance (a witness, or an existing authority, at `MaxInt64-1` or above) is
+`ErrEpochExhausted`,
 exit 2, nothing written; a refresh at the last epoch refuses before the POST, because the answer
 would carry an epoch that could not be written and posting would spend a single-use token. The same
 bound covers a replay journal at that epoch: it is kept as evidence and reported, not applied.
