@@ -21,6 +21,7 @@ What this page does **not** tell you to do is restore `auth.json.bak`. A backup 
 | `quarantined` — a terminal code from the portal | log in, and keep the old file for forensics |
 | `unknown` — journal `sent`, no answer | **wait.** Serve the unexpired token. Log in only after `access_expires_at` has passed |
 | `epoch_regressed` — the authority is older than the witness | log in; the restored file is spent |
+| `epoch_exhausted` — the counter cannot advance (hand-edited state) | do not retry; move the witness aside deliberately, as below |
 | `ok`, `expiring` | nothing; the ticker owns this |
 
 Re-logging in early is not a harmless retry. If the portal already rotated the token and only the
@@ -79,7 +80,12 @@ while the chain stayed the one that was already spent. A pasted document stamped
 `credential_epoch` than the authority is refused the same way (`ErrEpochRegressed`): that is a `.bak`
 or a saved snapshot, and its token was spent by the refresh that produced the current one. Obtain a
 new grant; if the grant is genuinely from another machine, move the authority aside deliberately
-first, as for a portal that does not rotate.
+first, as for a portal that does not rotate. The login then continues the witness's epoch instead of
+restarting at 1 — but only for the chain the witness already names: the pasted grant's refresh token
+must have the witness's fingerprint, and the witness epoch must be at least 1 and below the
+counter's last value; an exhausted counter is refused (`ErrEpochExhausted`) instead of stored. A
+different chain starts at 1, because there is nothing to continue, and the witness is replaced for
+it; that is also why its older files are not covered by the old witness.
 
 Nothing in either path prints a token. The output is the URI, the user code, the epoch and the
 expiry, and that is safe to paste into an issue.
