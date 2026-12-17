@@ -311,3 +311,47 @@ func TestStoreLoginRefusesAnExhaustedWitness(t *testing.T) {
 		t.Fatalf("witness = %d, want the seeded value: a refusal writes nothing", got.Epoch)
 	}
 }
+
+// TestStoreLoginRefusesAnAuthorityAtTheTopEpoch: the existing-authority branch
+// also adds one to a counter it did not create. At the top of the range the
+// addition wraps, Write refuses a regression, and the operator is shown a
+// negative epoch with advice about a spent chain. The state is hand-edited, but
+// it is still the same rule: refuse a counter that cannot advance.
+func TestStoreLoginRefusesAnAuthorityAtTheTopEpoch(t *testing.T) {
+	dir := t.TempDir()
+	now := testNow()
+	state := filepath.Join(dir, "state")
+	auth := writeAuth(t, dir, "cur-access", "cur-refresh", now.Add(time.Hour), math.MaxInt64)
+	before, err := os.ReadFile(auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c := Credential{AccessToken: "new-access", RefreshToken: "new-refresh", ExpiresAt: now.Add(time.Hour)}
+	if _, err := StoreLogin(auth, state, c, 0, now); !errors.Is(err, ErrEpochExhausted) {
+		t.Fatalf("err = %v, want ErrEpochExhausted", err)
+	}
+	after, err := os.ReadFile(auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != string(before) {
+		t.Fatal("the authority changed under an exhausted counter")
+	}
+	if _, err := os.Stat(filepath.Join(state, "credential-epoch")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a witness was written under a refusal: %v", err)
+	}
+
+	// One below still stores the last increment, which a refresh can use once.
+	t.Run("MaxInt64-2 still advances", func(t *testing.T) {
+		dir := t.TempDir()
+		auth := writeAuth(t, dir, "cur-access", "cur-refresh", now.Add(time.Hour), math.MaxInt64-2)
+		stored, err := StoreLogin(auth, filepath.Join(dir, "state"), c, 0, now)
+		if err != nil {
+			t.Fatalf("a counter with one increment left was refused: %v", err)
+		}
+		if stored.Epoch != math.MaxInt64-1 {
+			t.Fatalf("epoch = %d, want MaxInt64-1", stored.Epoch)
+		}
+	})
+}
