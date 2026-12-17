@@ -294,3 +294,33 @@ func TestLoginFailureMapsLockAndPeerErrors(t *testing.T) {
 		})
 	}
 }
+
+// TestEpochExhaustedNamesTheCursor: the error is raised for a witness and for an
+// authority at the top of the range, and the command cannot tell which one the
+// operator has. The advice therefore has to name both files: naming only the
+// witness is a no-op at the existing-authority site, where moving the witness
+// changes the refusal not at all.
+func TestEpochExhaustedNamesTheCursor(t *testing.T) {
+	var errOut bytes.Buffer
+	code := loginFailure(fmt.Errorf("%w: the authority is at epoch 9223372036854775807", cred.ErrEpochExhausted), time.Minute, &errOut)
+	if code != 2 {
+		t.Fatalf("exit = %d, want 2", code)
+	}
+	// The advice line itself, not any line: the error already contains
+	// "authority" and the common prefix contains "the authority was not changed",
+	// so a whole-output search would pass without the advice naming both.
+	var advice string
+	for _, line := range strings.Split(errOut.String(), "\n") {
+		if strings.Contains(line, "counter cannot advance") {
+			advice = line
+		}
+	}
+	if advice == "" {
+		t.Fatalf("no advice about the exhausted counter: %s", errOut.String())
+	}
+	for _, want := range []string{"witness", "authority", "docs/runbook/login.md"} {
+		if !strings.Contains(advice, want) {
+			t.Fatalf("advice does not name %q: %s", want, advice)
+		}
+	}
+}

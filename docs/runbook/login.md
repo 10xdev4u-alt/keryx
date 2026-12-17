@@ -21,7 +21,7 @@ What this page does **not** tell you to do is restore `auth.json.bak`. A backup 
 | `quarantined` — a terminal code from the portal | log in, and keep the old file for forensics |
 | `unknown` — journal `sent`, no answer | **wait.** Serve the unexpired token. Log in only after `access_expires_at` has passed |
 | `epoch_regressed` — the authority is older than the witness | log in; the restored file is spent |
-| `epoch_exhausted` — the counter cannot advance (hand-edited state) | do not retry; move the witness aside deliberately, as below |
+| `epoch_exhausted` — the counter cannot advance (hand-edited state) | do not retry; move the file that holds the counter aside deliberately, as below |
 | `ok`, `expiring` | nothing; the ticker owns this |
 
 Re-logging in early is not a harmless retry. If the portal already rotated the token and only the
@@ -129,8 +129,24 @@ mv "$state/credential-epoch" "$state/credential-epoch.corrupt-$(date +%s)"
 keryx login
 ```
 
-Moving it is the decision the program will not make for you. A willing move of a *readable* witness is
-different and worse: that is how a spent `.bak` gets posted.
+**When the counter is exhausted instead**, the top value may be the authority's rather than the
+witness's. `ErrEpochExhausted` names both because the command cannot tell which one you meant to keep;
+check `credential_epoch` in the file and the epoch in the witness, then move the one at the top:
+
+```sh
+state=${KERYX_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/keryx}
+mv ~/.hermes/auth.json ~/.hermes/auth.json.exhausted-$(date +%s)   # when the authority is at the top
+mv "$state/credential-epoch" "$state/credential-epoch.exhausted-$(date +%s)"   # when the witness is
+keryx login
+```
+
+Moving the authority spends the chain it carried: only do it when that file is the one whose counter is
+at the top, and keep it for forensics. The login then writes epoch 1, or the witness's next epoch when
+the witness still names the pasted chain.
+
+Moving either file is the decision the program will not make for you; the command only names them.
+Moving a *readable* witness with neither corrupt bytes nor an exhausted counter to explain it is how a
+spent `.bak` gets posted.
 
 ## Proving the paths without a credential
 
