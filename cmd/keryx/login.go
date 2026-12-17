@@ -205,7 +205,7 @@ func loginFailure(err error, timeout time.Duration, errOut io.Writer) int {
 			fmt.Fprintln(errOut, "keryx login: that chain is already spent; approve a new login, or paste the answer a fresh one minted")
 		}
 		if errors.Is(err, cred.ErrEpochExhausted) {
-			fmt.Fprintln(errOut, "keryx login: the epoch counter cannot advance; move the witness aside deliberately (see docs/runbook/login.md) and log in again")
+			fmt.Fprintln(errOut, "keryx login: the epoch counter cannot advance; move the state file that holds it aside deliberately — the witness for a counter at its last value, or the authority when the authority is the one at the top — see docs/runbook/login.md, and log in again")
 		}
 		if errors.Is(err, cred.ErrUnknownOutcome) {
 			fmt.Fprintln(errOut, "keryx login: the witness is unreadable, so the store refused rather than guess; see docs/runbook/login.md for the deliberate remedy")
