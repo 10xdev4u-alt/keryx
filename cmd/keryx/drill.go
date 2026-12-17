@@ -26,6 +26,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 
 	"github.com/10xdev4u-alt/keryx/internal/cred"
 )
@@ -322,15 +323,20 @@ func loopbackURL(raw string) error {
 	return nil
 }
 
-// loopbackHost reports whether the URL names this machine: localhost, an IPv4
-// loopback address, or ::1. One predicate, because a login refuses loopback
-// without --drill and a drill requires it; two spellings would disagree.
+// loopbackHost reports whether the URL names this machine. One predicate,
+// because a login refuses loopback without --drill and a drill requires it; two
+// spellings would disagree.
+//
+// The spellings are the ones a resolver treats as local: "localhost" in any
+// case and with a trailing dot, a loopback IP, and the unspecified address
+// (dialling 0.0.0.0 or :: reaches this machine).
 func loopbackHost(u *url.URL) bool {
-	if u.Hostname() == "localhost" {
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if host == "localhost" {
 		return true
 	}
-	ip := net.ParseIP(u.Hostname())
-	return ip != nil && ip.IsLoopback()
+	ip := net.ParseIP(host)
+	return ip != nil && (ip.IsLoopback() || ip.IsUnspecified())
 }
 
 func snapshot(command string, r *cred.Refresher, outcome cred.Outcome, err error) drillSnapshot {

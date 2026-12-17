@@ -243,7 +243,12 @@ func TestLoginReportsAPortalThatDoesNotAnswer(t *testing.T) {
 // and write the real authority. The usage text already said loopback needs
 // --drill; the code now enforces it.
 func TestLoginRefusesALoopbackPortalWithoutDrill(t *testing.T) {
-	for _, portal := range []string{"https://localhost", "https://127.0.0.1:8687", "https://[::1]:8687"} {
+	// The spellings a resolver treats as local: case and a trailing dot on
+	// localhost, both loopback families, and the unspecified address.
+	for _, portal := range []string{
+		"https://localhost", "https://LOCALHOST.", "https://127.0.0.1:8687",
+		"https://[::1]:8687", "https://0.0.0.0:8687", "https://[::]:8687",
+	} {
 		t.Run(portal, func(t *testing.T) {
 			home := isolateHome(t)
 			code, _, errOut := runLoginForTest(t,
