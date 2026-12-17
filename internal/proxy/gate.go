@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -52,7 +53,7 @@ func splitAuthority(authority string) (host, port string, err error) {
 		if h == "" || p == "" {
 			return "", "", errors.New("empty host or port")
 		}
-		return normalizeHost(h), p, nil
+		return normalizeHost(h), canonicalPort(p), nil
 	}
 	// No port. A bare hostname is allowed and defaults to 80; a bracketed IPv6
 	// literal without a port is the same case. An unbracketed IPv6 address has
@@ -68,6 +69,18 @@ func splitAuthority(authority string) (host, port string, err error) {
 		return "", "", errors.New("empty host")
 	}
 	return normalizeHost(h), "80", nil
+}
+
+// canonicalPort makes a numeric port comparable as a number. The bind address is
+// canonicalised by New, so a Host spelling of 08686 has to be 8686 here too;
+// otherwise the same listener answers one spelling and refuses the other. A
+// non-numeric port is left alone and fails the comparison, which is the right
+// answer: it is not a port.
+func canonicalPort(port string) string {
+	if n, err := strconv.Atoi(port); err == nil && n >= 0 && n <= 65535 {
+		return strconv.Itoa(n)
+	}
+	return port
 }
 
 func normalizeHost(host string) string {
