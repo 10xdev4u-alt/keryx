@@ -126,7 +126,9 @@ func runLogin(args []string, in io.Reader, out, errOut io.Writer) int {
 		}
 		grant, err = cred.ParseLoginGrant(data, time.Now())
 	} else {
-		grant, err = deviceLogin(portal, *noBrowser, *timeout, out)
+		// A drill portal is loopback by design; an overridden real one must not
+		// reach this machine by a spelling the URL check cannot see.
+		grant, err = deviceLogin(portal, *noBrowser, *timeout, out, !*drill && *portalURL != "")
 	}
 	if err != nil {
 		return loginFailure(err, *timeout, errOut)
@@ -142,11 +144,11 @@ func runLogin(args []string, in io.Reader, out, errOut io.Writer) int {
 }
 
 // deviceLogin runs the RFC 8628 flow and returns the credential it minted.
-func deviceLogin(portal string, noBrowser bool, timeout time.Duration, out io.Writer) (cred.Credential, error) {
+func deviceLogin(portal string, noBrowser bool, timeout time.Duration, out io.Writer, refuseLocal bool) (cred.Credential, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
-	flow := &cred.DeviceFlow{PortalURL: portal}
+	flow := &cred.DeviceFlow{PortalURL: portal, RefuseLocalPeer: refuseLocal}
 	code, err := flow.RequestCode(ctx)
 	if err != nil {
 		return cred.Credential{}, err
@@ -209,6 +211,17 @@ func loginFailure(err error, timeout time.Duration, errOut io.Writer) int {
 		fmt.Fprintf(errOut, "keryx login: %v\n", err)
 		fmt.Fprintln(errOut, "keryx login: this filesystem does not provide working flock; move the authority to one that does")
 		return 4
+	case errors.Is(err, cred.ErrLocalPeer):
+		// The URL passed the syntactic check. This one saw the address.
+		fmt.Fprintf(errOut, "keryx login: %v\n", err)
+		fmt.Fprintln(errOut, "keryx login: an overridden portal must be reachable on the public internet; a portal on this machine is a --drill")
+		return 4
+	case errors.Is(err, cred.ErrLockReplaced):
+		// A race, not a broken filesystem: the lock we got is on an inode that
+		// will not be found again, and the next attempt opens the current one.
+		fmt.Fprintf(errOut, "keryx login: %v\n", err)
+		fmt.Fprintln(errOut, "keryx login: run it again; the lock file settled")
+		return 5
 	case errors.Is(err, cred.ErrLocked):
 		fmt.Fprintf(errOut, "keryx login: %v\n", err)
 		return 5

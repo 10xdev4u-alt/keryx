@@ -294,8 +294,8 @@ func TestAcquireRefusesAReplacedLockFile(t *testing.T) {
 		_ = l.release()
 		t.Fatal("a replaced lock file was accepted")
 	}
-	if !errors.Is(err, ErrNoLock) {
-		t.Fatalf("err = %v, want ErrNoLock", err)
+	if !errors.Is(err, ErrLockReplaced) {
+		t.Fatalf("err = %v, want ErrLockReplaced: the filesystem is fine, the race is not", err)
 	}
 }
 

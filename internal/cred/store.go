@@ -125,8 +125,13 @@ func Parse(data []byte) (Credential, error) {
 	if c.TokenType, _, err = optionalString(nous, "token_type"); err != nil {
 		return Credential{}, err
 	}
-	if c.Scope, c.ScopePresent, err = optionalString(nous, "scope"); err != nil {
-		return Credential{}, err
+	// A JSON null is absent, not a claim of nothing: it is the canonical way a
+	// writer says the field has no value. An empty string is different and stays
+	// present, because it claims a scope list that happens to be empty.
+	if raw, ok := nous["scope"]; ok && string(raw) != "null" {
+		if c.Scope, c.ScopePresent, err = optionalString(nous, "scope"); err != nil {
+			return Credential{}, err
+		}
 	}
 	if raw, ok := nous["credential_epoch"]; ok {
 		var epoch *int64 // a pointer rejects an explicit null, which unmarshals to 0

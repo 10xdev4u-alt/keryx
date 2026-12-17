@@ -108,6 +108,7 @@ OUT=$(printf '{"access_token":"opaque","refresh_token":"inserted-refresh","expir
 check "no nous yet: exit" "$?" "0"
 check "no nous yet: epoch is the first" "$(nous credential_epoch)" "1"
 check "no nous yet: the other provider survived" "$(jq -r '.providers.openai.access_token' "$AUTH")" "keep-me"
+check "no nous yet: nous is the active provider" "$(jq -r '.active_provider' "$AUTH")" "nous"
 check "no nous yet: the grant is stored" "$(nous refresh_token)" "inserted-refresh"
 
 # One row: an unreadable witness stops the login before it writes, because the

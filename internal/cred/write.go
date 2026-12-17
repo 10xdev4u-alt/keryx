@@ -46,7 +46,7 @@ func Write(path string, c Credential) error {
 
 	// Render before the backup: it is the step that can still refuse, and a
 	// refusal must not churn .bak with a copy of a file it then leaves alone.
-	out, err := renderAuthority(path, data, c)
+	out, err := renderAuthority(path, data, c, false)
 	if err != nil {
 		return err
 	}
@@ -78,7 +78,7 @@ func Create(path string, c Credential) error {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("%w: stat %s: %v", ErrUnknown, path, err)
 	}
-	out, err := renderAuthority(path, []byte(`{"providers":{}}`), c)
+	out, err := renderAuthority(path, []byte(`{"providers":{}}`), c, false)
 	if err != nil {
 		return err
 	}
@@ -114,7 +114,10 @@ func Insert(path string, c Credential) error {
 	} else if !errors.Is(err, ErrAbsent) {
 		return fmt.Errorf("refuse to write %s: %w", path, err)
 	}
-	out, err := renderAuthority(path, data, c)
+	// Insert is the one writer that turns a file with another active provider
+	// into an authority this program can boot: the boot contract requires
+	// active_provider == "nous", and the login exists to make Nous usable.
+	out, err := renderAuthority(path, data, c, true)
 	if err != nil {
 		return err
 	}
@@ -129,7 +132,9 @@ func Insert(path string, c Credential) error {
 
 // renderAuthority fills providers.nous in data with c and returns the document.
 // Everything outside providers.nous is preserved byte for byte as JSON.
-func renderAuthority(path string, data []byte, c Credential) ([]byte, error) {
+// forceActive sets active_provider to nous even when the document named another
+// one; only Insert does, because it creates the entry that makes nous usable.
+func renderAuthority(path string, data []byte, c Credential, forceActive bool) ([]byte, error) {
 	var top map[string]json.RawMessage
 	if err := json.Unmarshal(data, &top); err != nil {
 		return nil, fmt.Errorf("refuse to write %s: %w: %v", path, ErrUnknown, err)
@@ -186,7 +191,7 @@ func renderAuthority(path string, data []byte, c Credential) ([]byte, error) {
 	if top, err = withValue(top, "providers", providers); err != nil {
 		return nil, fmt.Errorf("encode providers: %w", err)
 	}
-	if _, ok := top["active_provider"]; !ok {
+	if _, ok := top["active_provider"]; forceActive || !ok {
 		setString(top, "active_provider", "nous")
 	}
 

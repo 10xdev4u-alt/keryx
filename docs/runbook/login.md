@@ -17,7 +17,7 @@ What this page does **not** tell you to do is restore `auth.json.bak`. A backup 
 
 | State | Act |
 |---|---|
-| `absent` — no `providers.nous` | log in; a file with only another provider keeps it and gains the entry |
+| `absent` — no `providers.nous` | log in; a file with only another provider keeps it, gains the entry, and makes `nous` active |
 | `quarantined` — a terminal code from the portal | log in, and keep the old file for forensics |
 | `unknown` — journal `sent`, no answer | **wait.** Serve the unexpired token. Log in only after `access_expires_at` has passed |
 | `epoch_regressed` — the authority is older than the witness | log in; the restored file is spent |
@@ -40,7 +40,7 @@ machine. The exit codes are [PLAN.md §7](../plan/PLAN.md):
 |---|---|
 | `0` | stored; the line names the authority, its epoch and the access token's expiry |
 | `2` | refused: the human denied it, the code expired, the grant has no refresh token or no usable expiry, or the authority on disk cannot be read. Nothing was written |
-| `4` | misuse: a non-https portal, a loopback portal without `--drill`, `--drill` without a throwaway sandbox, or a filesystem without working `flock` |
+| `4` | misuse: a non-https portal, a portal that is or resolves to a local address without `--drill`, `--drill` without a throwaway sandbox, or a filesystem without working `flock` |
 | `5` | the lock is held by another process, or the portal did not answer. Nothing was written; safe to retry |
 
 `--no-browser` never tries to open one. `--timeout 15m` bounds the wait and matches the code's own

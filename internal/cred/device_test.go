@@ -196,6 +196,28 @@ func TestDeviceFlowGivesUpAtTheContextDeadline(t *testing.T) {
 	}
 }
 
+// TestDeviceFlowRefusesALocalPeerWhenTheCommandAsked is the other half of the
+// command's URL check: the check sees a spelling, this sees the resolved
+// address. The loopback server the other tests use is exactly what it refuses.
+func TestDeviceFlowRefusesALocalPeerWhenTheCommandAsked(t *testing.T) {
+	_, srv := newDevicePortal(t)
+	flow := &DeviceFlow{PortalURL: srv.URL, RefuseLocalPeer: true}
+
+	if _, err := flow.RequestCode(context.Background()); !errors.Is(err, ErrLocalPeer) {
+		t.Fatalf("err = %v, want ErrLocalPeer: a loopback portal is what --drill is for", err)
+	}
+
+	// The poll's transport branch retries anything it does not know. This one it
+	// must not: every attempt fails the same way, and the deadline would turn a
+	// refused connection into "not approved".
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, err := flow.Poll(ctx, DeviceCode{DeviceCode: "device-1", ExpiresIn: time.Minute, Interval: time.Millisecond})
+	if !errors.Is(err, ErrLocalPeer) {
+		t.Fatalf("poll err = %v, want ErrLocalPeer (a retry ends at the context deadline)", err)
+	}
+}
+
 func TestDeviceFlowRefusesACodeRequestThePortalRejects(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		portalError(w, http.StatusBadRequest, "invalid_client", "unknown client_id")

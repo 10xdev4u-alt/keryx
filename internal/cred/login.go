@@ -78,10 +78,11 @@ func ParseLoginGrant(data []byte, now time.Time) (Credential, error) {
 	if v, ok := stringField(body, "token_type"); ok {
 		c.TokenType = v
 	}
-	if raw, ok := body["scope"]; ok {
+	if raw, ok := body["scope"]; ok && raw != nil {
 		// A present scope is a claim about what the grant can do, so it has to
 		// be a string that includes inference. Absent is different: Hermes wrote
 		// files before the field existed, and a grant without it is not lying.
+		// JSON null is the absent spelling, in this path and in Parse alike.
 		v, isString := raw.(string)
 		if !isString {
 			return Credential{}, fmt.Errorf("%w: scope is present but not a string", ErrLoginRefused)

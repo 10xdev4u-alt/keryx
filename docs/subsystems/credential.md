@@ -121,7 +121,13 @@ peer, and a live refresh and a dead one leave the same file.
 there was none. It never posts a refresh token and never touches the journal. It replaces the witness,
 for the repair described below and for no other reason.
 
-**Device flow.** `POST {portal}/api/oauth/device/code`, form `client_id=hermes-cli&scope=inference:invoke`,
+**Device flow.** An overridden portal must be reachable on the public internet: the URL check refuses
+a loopback spelling it can see, and every dial refuses an address that resolves to loopback, the
+unspecified address, a private range, or a link-local one. `127.1`, `0x7f.1` and a hosts entry are the
+spellings only the resolver knows; a local portal is what `--drill` is for. Behind an HTTPS proxy the
+check sees the proxy's address, which is the connection this process makes.
+
+`POST {portal}/api/oauth/device/code`, form `client_id=hermes-cli&scope=inference:invoke`,
 answers `device_code`, `user_code`, `verification_uri`, `verification_uri_complete`, `expires_in`,
 `interval`. The poll is `POST /api/oauth/token` with
 `grant_type=urn:ietf:params:oauth:grant-type:device_code&client_id&device_code`. `authorization_pending`
@@ -145,8 +151,9 @@ clock skew into a second login.
 
 **Store.** Under `auth.lock`, so a login and a refresh cannot interleave. An existing authority is the
 next epoch; an absent one is `Create` at epoch 1, with the directory made `0700`; a file that exists
-but carries no `providers.nous` — only another provider, say — gets the entry added at epoch 1, and
-its other providers are preserved (`Insert`). An unreadable one is `ErrUnknown` and is **not**
+but carries no `providers.nous` — only another provider, say — gets the entry added at epoch 1, its
+other providers preserved, and `active_provider` set to `nous`, which is what the boot contract reads
+(`Insert`). An unreadable one is `ErrUnknown` and is **not**
 overwritten, because it is the evidence of what happened. A grant carrying
 the refresh token the authority already holds is `ErrLoginRefused` and written nowhere: pasting the
 file's own token back would raise the epoch while the chain stayed spent. The rule is token equality,

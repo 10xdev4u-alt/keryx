@@ -20,10 +20,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -75,12 +77,23 @@ func (e *DeviceError) Error() string {
 	return fmt.Sprintf("portal answered %d %s", e.Status, e.Code)
 }
 
+// ErrLocalPeer means the login was about to connect to an address that is not
+// on the public internet: loopback, the unspecified address, a private range, or
+// a link-local one. The command refuses a loopback spelling it can see; only the
+// dial knows what a name resolved to, and "127.1", "0x7f.1" and a hosts entry
+// all reach this machine without spelling it that way.
+var ErrLocalPeer = errors.New("the connection would go to a local or private address")
+
 // DeviceFlow is the two-request client. PortalURL is the base, so the same code
 // runs against the stub: the production default is set in the command, not here,
 // because this package must not know the live host's name.
 type DeviceFlow struct {
 	PortalURL string
 	Client    *http.Client
+	// RefuseLocalPeer makes every dial check the address it resolved to. It is
+	// for a login against an overridden portal, never for --drill: a drill is a
+	// loopback stub by design.
+	RefuseLocalPeer bool
 }
 
 func (d *DeviceFlow) client() *http.Client {
@@ -89,7 +102,32 @@ func (d *DeviceFlow) client() *http.Client {
 	}
 	// A login waits on a human, not on the network: one request must not hang
 	// forever, but the poll's own deadline is the caller's context.
-	return &http.Client{Timeout: 30 * time.Second}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	if d.RefuseLocalPeer {
+		dialer := &net.Dialer{Timeout: 30 * time.Second, Control: refuseLocalPeer}
+		transport.DialContext = dialer.DialContext
+	}
+	return &http.Client{Timeout: 30 * time.Second, Transport: transport}
+}
+
+// refuseLocalPeer is a net.Dialer.Control, so it runs after resolution and
+// before the connection: it sees the address a DNS answer produced, not the
+// spelling in the URL. Behind an HTTPS proxy it sees the proxy's address, which
+// is the connection this process actually makes.
+func refuseLocalPeer(_, address string, _ syscall.RawConn) error {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return fmt.Errorf("%w: %s: %v", ErrLocalPeer, address, err)
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return fmt.Errorf("%w: %s did not resolve to an IP address", ErrLocalPeer, address)
+	}
+	if ip.IsLoopback() || ip.IsUnspecified() || ip.IsPrivate() ||
+		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() {
+		return fmt.Errorf("%w: it resolved to %s", ErrLocalPeer, ip)
+	}
+	return nil
 }
 
 // RequestCode asks for one device code and scope.
@@ -164,10 +202,7 @@ func (d *DeviceFlow) Poll(ctx context.Context, code DeviceCode) (Credential, err
 	if base == "" {
 		return Credential{}, errors.New("cred: no portal URL")
 	}
-	poll := &http.Client{Timeout: 30 * time.Second}
-	if d.Client != nil {
-		poll = d.Client
-	}
+	poll := d.client()
 
 	deadline := time.Now().Add(code.ExpiresIn)
 	if code.ExpiresIn <= 0 {
@@ -200,6 +235,12 @@ func (d *DeviceFlow) Poll(ctx context.Context, code DeviceCode) (Credential, err
 		if err != nil {
 			if ctx.Err() != nil {
 				return Credential{}, ctx.Err()
+			}
+			if errors.Is(err, ErrLocalPeer) {
+				// Every retry would fail the same way, and waiting out the
+				// deadline would report "not approved" for a connection that was
+				// refused. This is a misuse answer, not a request to sit here.
+				return Credential{}, err
 			}
 			// The request never got an answer. Retrying spends nothing: the
 			// device code is only consumed by a successful grant.

@@ -122,7 +122,6 @@ func TestParseLoginGrantRefusesWhatCannotServe(t *testing.T) {
 		"expiry is not RFC3339": `{"access_token":"a","refresh_token":"r","expires_at":"tomorrow"}`,
 		"wrong scope":           fmt.Sprintf(`{"access_token":%q,"refresh_token":"r","expires_in":3600,"scope":"inference:admin"}`, jwt),
 		"empty scope":           fmt.Sprintf(`{"access_token":%q,"refresh_token":"r","expires_in":3600,"scope":""}`, jwt),
-		"null scope":            fmt.Sprintf(`{"access_token":%q,"refresh_token":"r","expires_in":3600,"scope":null}`, jwt),
 		"numeric scope":         fmt.Sprintf(`{"access_token":%q,"refresh_token":"r","expires_in":3600,"scope":123}`, jwt),
 	}
 	for name, data := range cases {
@@ -205,17 +204,39 @@ func TestStoreLoginCreatesTheAuthorityAndItsDirectory(t *testing.T) {
 // lying about what it can do.
 func TestParseLoginGrantAcceptsAnAbsentScope(t *testing.T) {
 	now := testNow()
-	c, err := ParseLoginGrant([]byte(`{"access_token":"opaque","refresh_token":"r","expires_in":3600}`), now)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if c.ScopePresent {
-		t.Fatal("ScopePresent = true for a grant that never carried a scope")
+	for name, body := range map[string]string{
+		"absent": `{"access_token":"opaque","refresh_token":"r","expires_in":3600}`,
+		"null":   `{"access_token":"opaque","refresh_token":"r","expires_in":3600,"scope":null}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, err := ParseLoginGrant([]byte(body), now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c.ScopePresent {
+				t.Fatalf("ScopePresent = true for a grant whose scope is %s", name)
+			}
+		})
 	}
 }
 
 // TestParseLoginGrantRefusesAWholeAuthorityWithAnEmptyScope covers the other
 // shape: the rule is about a present claim, not about the bare-token parser.
+// TestParseLoginGrantAcceptsAWholeAuthorityWithANullScope: null is the absent
+// spelling in both shapes, while an empty string is a present, empty claim.
+func TestParseLoginGrantAcceptsAWholeAuthorityWithANullScope(t *testing.T) {
+	now := testNow()
+	doc := fmt.Sprintf(`{"providers":{"nous":{"access_token":%q,"refresh_token":"r","scope":null,"expires_at":%q}}}`,
+		jwtWithExp(now.Add(time.Hour)), now.Add(time.Hour).Format(time.RFC3339))
+	c, err := ParseLoginGrant([]byte(doc), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.ScopePresent {
+		t.Fatal("ScopePresent = true for a null scope: null is the absent spelling")
+	}
+}
+
 func TestParseLoginGrantRefusesAWholeAuthorityWithAnEmptyScope(t *testing.T) {
 	now := testNow()
 	doc := fmt.Sprintf(`{"providers":{"nous":{"access_token":%q,"refresh_token":"r","scope":"","expires_at":%q}}}`,
@@ -275,8 +296,9 @@ func TestStoreLoginAddsNousToADocumentThatCarriesAnotherProvider(t *testing.T) {
 	}
 
 	var doc struct {
-		Version   int                        `json:"version"`
-		Providers map[string]json.RawMessage `json:"providers"`
+		Version        int                        `json:"version"`
+		ActiveProvider string                     `json:"active_provider"`
+		Providers      map[string]json.RawMessage `json:"providers"`
 	}
 	raw, _ := os.ReadFile(auth)
 	if err := json.Unmarshal(raw, &doc); err != nil {
@@ -284,6 +306,9 @@ func TestStoreLoginAddsNousToADocumentThatCarriesAnotherProvider(t *testing.T) {
 	}
 	if doc.Version != 3 {
 		t.Fatalf("version = %d, want the document's 3", doc.Version)
+	}
+	if doc.ActiveProvider != "nous" {
+		t.Fatalf("active_provider = %q, want nous: the boot contract selects by it", doc.ActiveProvider)
 	}
 	var openai struct {
 		AccessToken string `json:"access_token"`

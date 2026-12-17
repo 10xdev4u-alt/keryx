@@ -267,14 +267,30 @@ func TestLoginRefusesALoopbackPortalWithoutDrill(t *testing.T) {
 	}
 }
 
-// TestLoginFailurePutsNoWorkingFlockUnderMisuse: PLAN.md §7 files a filesystem
-// without working flock under exit 4, not the exit 5 that says "restart".
-func TestLoginFailurePutsNoWorkingFlockUnderMisuse(t *testing.T) {
-	var errOut bytes.Buffer
-	if code := loginFailure(cred.ErrNoLock, time.Minute, &errOut); code != 4 {
-		t.Fatalf("exit = %d, want 4: %s", code, errOut.String())
+// TestLoginFailureMapsLockAndPeerErrors separates a fact about the filesystem
+// (exit 4, a human has to move something) from a race (exit 5, run it again) and
+// from an overridden portal that resolves to this machine (exit 4, use --drill).
+func TestLoginFailureMapsLockAndPeerErrors(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want int
+	}{
+		{"no working flock", cred.ErrNoLock, 4},
+		{"wrapped no lock", fmt.Errorf("store: %w", cred.ErrNoLock), 4},
+		{"lock file replaced", cred.ErrLockReplaced, 5},
+		{"lock held", cred.ErrLocked, 5},
+		{"local peer", cred.ErrLocalPeer, 4},
 	}
-	if !strings.Contains(errOut.String(), "flock") {
-		t.Fatalf("output = %q, want the filesystem named", errOut.String())
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var errOut bytes.Buffer
+			if code := loginFailure(c.err, time.Minute, &errOut); code != c.want {
+				t.Fatalf("exit = %d, want %d: %s", code, c.want, errOut.String())
+			}
+			if errOut.Len() == 0 {
+				t.Fatal("a refusal printed nothing")
+			}
+		})
 	}
 }
