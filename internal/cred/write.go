@@ -88,6 +88,45 @@ func Create(path string, c Credential) error {
 	return nil
 }
 
+// Insert adds providers.nous to an existing document that has none.
+//
+// A login is the only caller: an auth.json that carries another provider is a
+// file to build on, not a file to refuse, and Create cannot do that job because
+// it refuses an existing path. Everything outside providers.nous is preserved,
+// the previous document is the `.bak`, and a doc that already carries a nous
+// entry is a Write.
+//
+// The path must exist. ErrAbsent means there is no file at all, which is the
+// caller's signal to Create.
+func Insert(path string, c Credential) error {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("%w: %s does not exist", ErrAbsent, path)
+	}
+	if err != nil {
+		return fmt.Errorf("%w: read %s: %v", ErrUnknown, path, err)
+	}
+	if c.Epoch == 0 {
+		return fmt.Errorf("%w: a write must carry an epoch of at least 1", ErrEpochUnset)
+	}
+	if _, err := Parse(data); err == nil {
+		return fmt.Errorf("refuse to insert into %s: it already carries providers.nous; that is a write", path)
+	} else if !errors.Is(err, ErrAbsent) {
+		return fmt.Errorf("refuse to write %s: %w", path, err)
+	}
+	out, err := renderAuthority(path, data, c)
+	if err != nil {
+		return err
+	}
+	if err := writeFileAtomic(path+".bak", data); err != nil {
+		return fmt.Errorf("backup %s: %w", path+".bak", err)
+	}
+	if err := writeFileAtomic(path, out); err != nil {
+		return fmt.Errorf("write %s: %w", path, err)
+	}
+	return nil
+}
+
 // renderAuthority fills providers.nous in data with c and returns the document.
 // Everything outside providers.nous is preserved byte for byte as JSON.
 func renderAuthority(path string, data []byte, c Credential) ([]byte, error) {

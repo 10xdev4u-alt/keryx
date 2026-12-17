@@ -121,6 +121,9 @@ func TestParseLoginGrantRefusesWhatCannotServe(t *testing.T) {
 		"not JSON":              `{`,
 		"expiry is not RFC3339": `{"access_token":"a","refresh_token":"r","expires_at":"tomorrow"}`,
 		"wrong scope":           fmt.Sprintf(`{"access_token":%q,"refresh_token":"r","expires_in":3600,"scope":"inference:admin"}`, jwt),
+		"empty scope":           fmt.Sprintf(`{"access_token":%q,"refresh_token":"r","expires_in":3600,"scope":""}`, jwt),
+		"null scope":            fmt.Sprintf(`{"access_token":%q,"refresh_token":"r","expires_in":3600,"scope":null}`, jwt),
+		"numeric scope":         fmt.Sprintf(`{"access_token":%q,"refresh_token":"r","expires_in":3600,"scope":123}`, jwt),
 	}
 	for name, data := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -197,6 +200,32 @@ func TestStoreLoginCreatesTheAuthorityAndItsDirectory(t *testing.T) {
 	}
 }
 
+// TestParseLoginGrantAcceptsAnAbsentScope separates absence from a present
+// claim: Hermes wrote files before `scope` existed, and such a grant is not
+// lying about what it can do.
+func TestParseLoginGrantAcceptsAnAbsentScope(t *testing.T) {
+	now := testNow()
+	c, err := ParseLoginGrant([]byte(`{"access_token":"opaque","refresh_token":"r","expires_in":3600}`), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.ScopePresent {
+		t.Fatal("ScopePresent = true for a grant that never carried a scope")
+	}
+}
+
+// TestParseLoginGrantRefusesAWholeAuthorityWithAnEmptyScope covers the other
+// shape: the rule is about a present claim, not about the bare-token parser.
+func TestParseLoginGrantRefusesAWholeAuthorityWithAnEmptyScope(t *testing.T) {
+	now := testNow()
+	doc := fmt.Sprintf(`{"providers":{"nous":{"access_token":%q,"refresh_token":"r","scope":"","expires_at":%q}}}`,
+		jwtWithExp(now.Add(time.Hour)), now.Add(time.Hour).Format(time.RFC3339))
+	_, err := ParseLoginGrant([]byte(doc), now)
+	if !errors.Is(err, ErrLoginRefused) {
+		t.Fatalf("err = %v, want ErrLoginRefused: a present scope that is empty promises nothing", err)
+	}
+}
+
 func TestStoreLoginIsTheNextEpochAndKeepsTheBackup(t *testing.T) {
 	dir := t.TempDir()
 	auth := writeAuth(t, dir, "old-access", "old-refresh", testNow().Add(time.Hour), 3)
@@ -217,6 +246,90 @@ func TestStoreLoginIsTheNextEpochAndKeepsTheBackup(t *testing.T) {
 	}
 	if string(backup) != string(before) {
 		t.Fatal(".bak is not the pre-login authority byte for byte")
+	}
+}
+
+// TestStoreLoginAddsNousToADocumentThatCarriesAnotherProvider: the runbook
+// sends a human to login when auth.json exists but has no nous entry, so a file
+// with only another provider has to be a base, not a refusal.
+func TestStoreLoginAddsNousToADocumentThatCarriesAnotherProvider(t *testing.T) {
+	dir := t.TempDir()
+	auth := filepath.Join(dir, "auth.json")
+	state := filepath.Join(dir, "state")
+	old := `{
+  "version": 3,
+  "providers": {"openai": {"access_token": "keep-me", "note": "must survive"}},
+  "active_provider": "openai"
+}`
+	if err := os.WriteFile(auth, []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	now := testNow()
+	c := Credential{AccessToken: "fresh-access", RefreshToken: "fresh-refresh", ExpiresAt: now.Add(time.Hour)}
+	stored, err := StoreLogin(auth, state, c, 0, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Epoch != 1 {
+		t.Fatalf("epoch = %d, want 1: a document with no nous has no epoch to raise", stored.Epoch)
+	}
+
+	var doc struct {
+		Version   int                        `json:"version"`
+		Providers map[string]json.RawMessage `json:"providers"`
+	}
+	raw, _ := os.ReadFile(auth)
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc.Version != 3 {
+		t.Fatalf("version = %d, want the document's 3", doc.Version)
+	}
+	var openai struct {
+		AccessToken string `json:"access_token"`
+		Note        string `json:"note"`
+	}
+	if err := json.Unmarshal(doc.Providers["openai"], &openai); err != nil {
+		t.Fatalf("the other provider is no longer an object: %v", err)
+	}
+	// The renderer re-indents, so the check is content: every key it did not own
+	// kept its value.
+	if openai.AccessToken != "keep-me" || openai.Note != "must survive" {
+		t.Fatalf("the other provider changed: %+v", openai)
+	}
+	var nous struct {
+		RefreshToken string `json:"refresh_token"`
+		Epoch        int64  `json:"credential_epoch"`
+	}
+	if err := json.Unmarshal(doc.Providers["nous"], &nous); err != nil {
+		t.Fatalf("no providers.nous after the login: %v", err)
+	}
+	if nous.RefreshToken != "fresh-refresh" || nous.Epoch != 1 {
+		t.Fatalf("nous = %+v, want the new chain at epoch 1", nous)
+	}
+	backup, _ := os.ReadFile(auth + ".bak")
+	if string(backup) != old {
+		t.Fatal(".bak is not the document the login added to, byte for byte")
+	}
+}
+
+// TestStoreLoginRefusesADocumentWithoutProviders: a file that never had a
+// providers object is not an auth.json, and the login must not invent the shape
+// around it.
+func TestStoreLoginRefusesADocumentWithoutProviders(t *testing.T) {
+	dir := t.TempDir()
+	auth := filepath.Join(dir, "auth.json")
+	if err := os.WriteFile(auth, []byte(`{"version":3}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	now := testNow()
+	c := Credential{AccessToken: "a", RefreshToken: "r", ExpiresAt: now.Add(time.Hour)}
+	_, err := StoreLogin(auth, filepath.Join(dir, "state"), c, 0, now)
+	if !errors.Is(err, ErrUnknown) {
+		t.Fatalf("err = %v, want ErrUnknown: a document without providers is not a base", err)
+	}
+	if raw, _ := os.ReadFile(auth); string(raw) != `{"version":3}` {
+		t.Fatalf("the document was changed: %q", raw)
 	}
 }
 

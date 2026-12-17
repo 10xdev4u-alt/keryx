@@ -29,6 +29,10 @@ type Credential struct {
 	RefreshToken string
 	TokenType    string
 	Scope        string
+	// ScopePresent reports whether the authority carried a `scope` at all. A
+	// login refuses a present scope that lacks inference; an absent one is
+	// allowed, because Hermes wrote files before the field existed.
+	ScopePresent bool
 	ExpiresAt    time.Time
 	Epoch        int64
 	// ObtainedAt and ExpiresIn are what Hermes writes beside expires_at when it
@@ -121,7 +125,7 @@ func Parse(data []byte) (Credential, error) {
 	if c.TokenType, _, err = optionalString(nous, "token_type"); err != nil {
 		return Credential{}, err
 	}
-	if c.Scope, _, err = optionalString(nous, "scope"); err != nil {
+	if c.Scope, c.ScopePresent, err = optionalString(nous, "scope"); err != nil {
 		return Credential{}, err
 	}
 	if raw, ok := nous["credential_epoch"]; ok {

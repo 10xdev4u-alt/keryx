@@ -316,14 +316,21 @@ func loopbackURL(raw string) error {
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return fmt.Errorf("--portal-url %q is not http or https", raw)
 	}
-	host := u.Hostname()
-	if host == "localhost" {
-		return nil
-	}
-	if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
+	if !loopbackHost(u) {
 		return fmt.Errorf("--portal-url %q is not loopback; a drill must not reach the real portal", raw)
 	}
 	return nil
+}
+
+// loopbackHost reports whether the URL names this machine: localhost, an IPv4
+// loopback address, or ::1. One predicate, because a login refuses loopback
+// without --drill and a drill requires it; two spellings would disagree.
+func loopbackHost(u *url.URL) bool {
+	if u.Hostname() == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(u.Hostname())
+	return ip != nil && ip.IsLoopback()
 }
 
 func snapshot(command string, r *cred.Refresher, outcome cred.Outcome, err error) drillSnapshot {

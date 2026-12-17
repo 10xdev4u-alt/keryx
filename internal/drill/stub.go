@@ -434,7 +434,7 @@ func (p *Portal) serveToken(w http.ResponseWriter, r *http.Request) {
 		// be named like the next generated pair (seed "drill-refresh-2" while seq
 		// is 1). Handing back a token this chain already spent would make the next
 		// refresh a reuse, so skip every generated name that is spent.
-		p.mintLocked()
+		p.mintLocked("")
 	}
 	access, refresh := p.access, p.refresh
 	release := p.release
@@ -480,10 +480,14 @@ func (p *Portal) serveToken(w http.ResponseWriter, r *http.Request) {
 }
 
 // mintLocked advances the chain and returns the new pair. The caller holds mu.
-func (p *Portal) mintLocked() (string, string) {
+// avoid is a token the new chain must not reissue; the device grant passes the
+// current one, because a login replaces the chain instead of spending it and the
+// generated name can collide with a seeded authority.
+func (p *Portal) mintLocked(avoid string) (string, string) {
 	for {
 		p.seq++
-		if !p.spent[fmt.Sprintf("drill-refresh-%d", p.seq)] {
+		candidate := fmt.Sprintf("drill-refresh-%d", p.seq)
+		if !p.spent[candidate] && candidate != avoid {
 			break
 		}
 	}
@@ -561,7 +565,11 @@ func (p *Portal) serveDevicePoll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.deviceGranted = true
-	access, refresh := p.mintLocked()
+	// A device grant is a new chain, so a revocation of the old one does not
+	// apply to it. spent stays: a replayed token from the old chain is still a
+	// reuse, and clearing it would make the stub forgive what the portal does not.
+	p.revoked = false
+	access, refresh := p.mintLocked(p.refresh)
 	p.mu.Unlock()
 
 	w.Header().Set("Content-Type", "application/json")

@@ -541,3 +541,89 @@ func TestASeedCannotBeTheNextRotation(t *testing.T) {
 		t.Fatalf("second refresh with the issued token: status = %d body = %s, want 200: the issued token must be live", status, b)
 	}
 }
+
+// deviceGrant walks the RFC 8628 flow against the stub and returns the refresh
+// token it minted. Two requests at most beyond the poll loop: the stub's default
+// is one authorization_pending answer.
+func deviceGrant(t *testing.T, s *Server) string {
+	t.Helper()
+	resp, err := http.PostForm(s.URL()+"/api/oauth/device/code", url.Values{
+		"client_id": {"hermes-cli"},
+		"scope":     {"inference:invoke"},
+	})
+	_, codeBody := body(t, resp, err)
+	var code struct {
+		DeviceCode string `json:"device_code"`
+	}
+	if err := json.Unmarshal([]byte(codeBody), &code); err != nil || code.DeviceCode == "" {
+		t.Fatalf("device code answer = %q (%v), want a device_code", codeBody, err)
+	}
+
+	for i := 0; i < 5; i++ {
+		resp, err := http.PostForm(s.URL()+"/api/oauth/token", url.Values{
+			"grant_type":  {deviceGrantType},
+			"client_id":   {"hermes-cli"},
+			"device_code": {code.DeviceCode},
+		})
+		_, pollBody := body(t, resp, err)
+		var tok struct {
+			RefreshToken string `json:"refresh_token"`
+		}
+		if err := json.Unmarshal([]byte(pollBody), &tok); err != nil {
+			t.Fatalf("poll answer %q is not JSON: %v", pollBody, err)
+		}
+		if tok.RefreshToken != "" {
+			return tok.RefreshToken
+		}
+	}
+	t.Fatalf("no grant after 5 polls; last answer = %q", "")
+	return ""
+}
+
+// TestADeviceGrantDoesNotReissueTheSeededToken: a login replaces the chain
+// instead of spending it, so minting has to avoid the authority's current token
+// as well as the spent ones. A seed named like the next generated pair is the
+// case that regressed.
+func TestADeviceGrantDoesNotReissueTheSeededToken(t *testing.T) {
+	s := New()
+	defer s.Close()
+	s.Seed("drill-access-seed", "drill-refresh-2")
+
+	refresh := deviceGrant(t, s)
+	if refresh == "drill-refresh-2" {
+		t.Fatal("the device grant returned the token it replaced; the new chain would be the old one")
+	}
+	if status, b := post(t, s, refresh); status != http.StatusOK {
+		t.Fatalf("refresh with the minted token: status = %d body = %s, want 200", status, b)
+	}
+}
+
+// TestADeviceGrantStartsANewChainAfterARevocation: a replay revokes the old
+// chain, and the login that recovers from it must not inherit that verdict.
+// spent stays, so the replayed token still reports reuse.
+func TestADeviceGrantStartsANewChainAfterARevocation(t *testing.T) {
+	s := New()
+	defer s.Close()
+	_, stolen := s.Tokens()
+
+	if status, b := post(t, s, stolen); status != http.StatusOK {
+		t.Fatalf("first refresh: status = %d body = %s", status, b)
+	}
+	if status, _ := post(t, s, stolen); status == http.StatusOK {
+		t.Fatalf("replay: status = %d, want a refusal", status)
+	}
+	if !s.Revoked() {
+		t.Fatal("the replay did not revoke the chain; the test is not setting the state it claims")
+	}
+
+	refresh := deviceGrant(t, s)
+	if s.Revoked() {
+		t.Fatal("the device grant left the old chain's revocation in place")
+	}
+	if status, b := post(t, s, refresh); status != http.StatusOK {
+		t.Fatalf("refresh with the new chain's token: status = %d body = %s, want 200: a login is a new chain", status, b)
+	}
+	if status, _ := post(t, s, stolen); status == http.StatusOK {
+		t.Fatalf("replaying the old token after the login: status = %d, want a refusal", status)
+	}
+}

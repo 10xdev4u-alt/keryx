@@ -31,7 +31,7 @@ A 200 answers the five fields the real portal answers: `access_token`, `refresh_
 ## The device flow
 
 `POST /api/oauth/device/code` answers the RFC 8628 fields with `interval: 1`, so a test does not wait a
-minute for its first poll. The same endpoint then accepts
+minute for its first poll. `POST /api/oauth/token` then accepts
 `grant_type=urn:ietf:params:oauth:grant-type:device_code&client_id&device_code`:
 
 | Switch | Effect |
@@ -41,8 +41,11 @@ minute for its first poll. The same endpoint then accepts
 | an unknown `device_code` | `invalid_grant`, the code an expired device code gets |
 
 The grant advances the chain and answers the same five fields a refresh does. It does not go through
-`SetMode`: the modes are about a token that is being redeemed, and a login redeems nothing. Device
-polls count in `posts` because they reach the token endpoint, so a login test asserts on two.
+`SetMode`: the modes are about a token that is being redeemed, and a login redeems nothing. It skips
+the authority's current token as well as the spent ones, because a login replaces the chain instead of
+spending it, and it clears a `revoked` flag: a device grant is a new chain, while a replayed token
+from the old one still reports reuse. Device polls count in `posts` because they reach the token
+endpoint, so a login test asserts on two.
 
 ## The five lies
 

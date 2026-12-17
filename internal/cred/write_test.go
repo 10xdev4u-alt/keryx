@@ -199,3 +199,28 @@ func TestWriteRefusesMissingFile(t *testing.T) {
 		t.Fatalf("err = %v, want ErrAbsent", err)
 	}
 }
+
+// Insert exists for a document that has no providers.nous. One that already
+// carries the entry is a Write: inserting would overwrite a credential without
+// the epoch check, which is the mistake the whole store exists to refuse.
+func TestInsertRefusesADocumentThatAlreadyCarriesNous(t *testing.T) {
+	p, before := fixture(t)
+	err := Insert(p, newCred())
+	if err == nil {
+		t.Fatal("Insert overwrote a document that already carried providers.nous")
+	}
+	if !strings.Contains(err.Error(), "already carries") {
+		t.Fatalf("err = %v, want the misuse named", err)
+	}
+	after, _ := os.ReadFile(p)
+	if string(after) != string(before) {
+		t.Fatal("a refused Insert changed the document")
+	}
+}
+
+func TestInsertNeedsAFileToAddTo(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "auth.json")
+	if err := Insert(p, newCred()); !errors.Is(err, ErrAbsent) {
+		t.Fatalf("err = %v, want ErrAbsent: no file is the caller's Create signal", err)
+	}
+}

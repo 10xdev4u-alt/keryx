@@ -99,6 +99,17 @@ printf '{"access_token":"opaque","expires_in":3600}' | "$D/keryx" login --paste 
 check "refusal: exit" "$?" "2"
 check "refusal: authority untouched" "$(sha256sum "$AUTH" | cut -d' ' -f1)" "$BEFORE"
 
+# One row: a document that exists but carries only another provider is a base,
+# not a refusal. The login adds providers.nous at epoch 1 and keeps the rest.
+printf '{"version":3,"providers":{"openai":{"access_token":"keep-me"}},"active_provider":"openai"}' >"$AUTH"
+rm -f "$AUTH.bak"
+OUT=$(printf '{"access_token":"opaque","refresh_token":"inserted-refresh","expires_in":3600}' \
+  | "$D/keryx" login --paste 2>&1)
+check "no nous yet: exit" "$?" "0"
+check "no nous yet: epoch is the first" "$(nous credential_epoch)" "1"
+check "no nous yet: the other provider survived" "$(jq -r '.providers.openai.access_token' "$AUTH")" "keep-me"
+check "no nous yet: the grant is stored" "$(nous refresh_token)" "inserted-refresh"
+
 # One row: an unreadable witness stops the login before it writes, because the
 # repair is the witness replacement, not the authority.
 printf 'not json\n' >"$KERYX_STATE_DIR/credential-epoch"
@@ -114,6 +125,8 @@ check "corrupt witness: authority untouched" "$(sha256sum "$AUTH" | cut -d' ' -f
 check "misuse: --drill without a portal" "$?" "4"
 "$D/keryx" login --portal-url http://portal.example --paste </dev/null >/dev/null 2>&1
 check "misuse: plaintext portal without --drill" "$?" "4"
+"$D/keryx" login --portal-url https://localhost --paste </dev/null >/dev/null 2>&1
+check "misuse: loopback portal without --drill" "$?" "4"
 
 if [ "$fails" -ne 0 ]; then
   printf '%d assertion(s) failed\n' "$fails"

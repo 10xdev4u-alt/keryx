@@ -78,8 +78,15 @@ func ParseLoginGrant(data []byte, now time.Time) (Credential, error) {
 	if v, ok := stringField(body, "token_type"); ok {
 		c.TokenType = v
 	}
-	if v, ok := stringField(body, "scope"); ok {
-		c.Scope = v
+	if raw, ok := body["scope"]; ok {
+		// A present scope is a claim about what the grant can do, so it has to
+		// be a string that includes inference. Absent is different: Hermes wrote
+		// files before the field existed, and a grant without it is not lying.
+		v, isString := raw.(string)
+		if !isString {
+			return Credential{}, fmt.Errorf("%w: scope is present but not a string", ErrLoginRefused)
+		}
+		c.Scope, c.ScopePresent = v, true
 	}
 	expiresAt, err := loginExpiry(body, access, now)
 	if err != nil {
@@ -106,7 +113,7 @@ func (c Credential) checkLoginGrant() error {
 	if c.ExpiresAt.IsZero() {
 		return fmt.Errorf("%w: no expiry in the grant", ErrLoginRefused)
 	}
-	if c.Scope != "" && !hasScope(c.Scope, LoginScope) {
+	if c.ScopePresent && !hasScope(c.Scope, LoginScope) {
 		return fmt.Errorf("%w: scope %q does not include %s", ErrLoginRefused, c.Scope, LoginScope)
 	}
 	return nil
@@ -123,8 +130,8 @@ func hasScope(scope, want string) bool {
 
 // looksLikeAuthDocument reports whether the paste is an auth.json rather than a
 // token object. The key, not a heuristic on the fields: a token object and the
-// `providers.nous` entry share every name, and guessing wrong on a document with
-// both would drop the rest of the file.
+// `providers.nous` entry share every name, so a document carrying both read as a
+// token object would refuse a grant that is one.
 func looksLikeAuthDocument(data []byte) bool {
 	var probe struct {
 		Providers *struct{} `json:"providers"`
@@ -250,9 +257,16 @@ func StoreLogin(authPath, stateDir string, c Credential, wait time.Duration, now
 		existing, err := Read(authPath)
 		switch {
 		case errors.Is(err, ErrAbsent):
+			// Absent is two states: no file, or a file that carries no
+			// providers.nous yet (another provider is common). Insert handles the
+			// second and reports ErrAbsent for the first, which is a Create.
 			c.Epoch, c.EpochSet = 1, true
-			if err := Create(authPath, c); err != nil {
-				return err
+			insErr := Insert(authPath, c)
+			if errors.Is(insErr, ErrAbsent) {
+				insErr = Create(authPath, c)
+			}
+			if insErr != nil {
+				return insErr
 			}
 		case err != nil:
 			// Unreadable is unknown, and overwriting it destroys the evidence.

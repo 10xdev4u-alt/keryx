@@ -131,8 +131,9 @@ spends nothing. `expired_token` and `invalid_grant` exit 2, and `access_denied` 
 has a one-second floor: a portal that asks to be polled in a tight loop is a portal that rate-limits.
 
 **`--paste` sends nothing.** It reads JSON from stdin and accepts two shapes: a whole `auth.json` (the
-`providers` key decides, so a document with both shapes keeps its other providers) or the token object
-the endpoint answers. Expiry is `expires_at`, else the access token's own `exp` claim, else
+`providers` key decides which shape it is) or the token object the endpoint answers. Only
+`providers.nous` is imported from either: a pasted document's other providers are not carried over,
+and the existing file's other providers are preserved. Expiry is `expires_at`, else the access token's own `exp` claim, else
 `now+expires_in`; a grant with none of the three is refused, because inventing an expiry is the one
 thing a credential store must never do. `expires_in` is accepted as a number or a numeric string
 (the portal has sent both) and is always **derived** from the expiry rather than copied beside it: a
@@ -143,14 +144,18 @@ stored, not refused: a valid refresh token renews it on the next tick, and refus
 clock skew into a second login.
 
 **Store.** Under `auth.lock`, so a login and a refresh cannot interleave. An existing authority is the
-next epoch; an absent one is `Create` at epoch 1, with the directory made `0700`; an unreadable one is
-`ErrUnknown` and is **not** overwritten, because it is the evidence of what happened. A grant carrying
+next epoch; an absent one is `Create` at epoch 1, with the directory made `0700`; a file that exists
+but carries no `providers.nous` — only another provider, say — gets the entry added at epoch 1, and
+its other providers are preserved (`Insert`). An unreadable one is `ErrUnknown` and is **not**
+overwritten, because it is the evidence of what happened. A grant carrying
 the refresh token the authority already holds is `ErrLoginRefused` and written nowhere: pasting the
 file's own token back would raise the epoch while the chain stayed spent. The rule is token equality,
 not lineage, because every rotation changes the token: a `.bak` of the same lineage is another token
-and is caught by the epoch in the refresh, not here. A portal that re-issued an unchanged refresh
-token on a device login would hit this refusal too; such a portal does not rotate, and the operator's
-next step is a fresh approval, not a retry. `.bak` is the previous authority byte for byte. `agent_key` and `agent_key_expires_at` mirror the access token and
+and is caught by the epoch in the refresh, not here. A portal that re-issued an unchanged refresh token would hit
+this refusal too, and a fresh approval would mint the same token and be refused again: the rule
+cannot tell such a portal from a spent file. It cannot be logged into over an existing authority, so
+the only path is to move that authority aside and let the login `Create` at epoch 1 — safe precisely
+because the token never rotated. `.bak` is the previous authority byte for byte. `agent_key` and `agent_key_expires_at` mirror the access token and
 its expiry, because Hermes and OpenCode read the mirror.
 
 **The witness.** A login reads the witness before it writes and replaces it after, both inside the

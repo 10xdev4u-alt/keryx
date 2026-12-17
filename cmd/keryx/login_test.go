@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/10xdev4u-alt/keryx/internal/cred"
 	"github.com/10xdev4u-alt/keryx/internal/drill"
 )
 
@@ -234,5 +235,41 @@ func TestLoginReportsAPortalThatDoesNotAnswer(t *testing.T) {
 	}
 	if !strings.Contains(errOut, "nothing was stored") {
 		t.Fatalf("output = %q, want the sentence that stops a re-run", errOut)
+	}
+}
+
+// TestLoginRefusesALoopbackPortalWithoutDrill: https://localhost passes the
+// scheme check, so without this guard it would reach a server on this machine
+// and write the real authority. The usage text already said loopback needs
+// --drill; the code now enforces it.
+func TestLoginRefusesALoopbackPortalWithoutDrill(t *testing.T) {
+	for _, portal := range []string{"https://localhost", "https://127.0.0.1:8687", "https://[::1]:8687"} {
+		t.Run(portal, func(t *testing.T) {
+			home := isolateHome(t)
+			code, _, errOut := runLoginForTest(t,
+				`{"access_token":"a","refresh_token":"r","expires_in":3600}`,
+				"--portal-url", portal, "--paste")
+			if code != 4 {
+				t.Fatalf("exit = %d, want 4 (misuse): %s", code, errOut)
+			}
+			if !strings.Contains(errOut, "loopback") {
+				t.Fatalf("output = %q, want the loopback rule named", errOut)
+			}
+			if _, err := os.Stat(filepath.Join(home, ".hermes", "auth.json")); !os.IsNotExist(err) {
+				t.Fatal("a loopback override without --drill wrote the real authority")
+			}
+		})
+	}
+}
+
+// TestLoginFailurePutsNoWorkingFlockUnderMisuse: PLAN.md §7 files a filesystem
+// without working flock under exit 4, not the exit 5 that says "restart".
+func TestLoginFailurePutsNoWorkingFlockUnderMisuse(t *testing.T) {
+	var errOut bytes.Buffer
+	if code := loginFailure(cred.ErrNoLock, time.Minute, &errOut); code != 4 {
+		t.Fatalf("exit = %d, want 4: %s", code, errOut.String())
+	}
+	if !strings.Contains(errOut.String(), "flock") {
+		t.Fatalf("output = %q, want the filesystem named", errOut.String())
 	}
 }

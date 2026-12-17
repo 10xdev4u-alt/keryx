@@ -88,6 +88,13 @@ func runLogin(args []string, in io.Reader, out, errOut io.Writer) int {
 				fmt.Fprintln(errOut, "keryx login: a non-loopback portal must be https; a loopback one is a --drill")
 				return 4
 			}
+			// https://localhost passes the scheme check and reaches a server on
+			// this machine, which would write the real authority from a stub. The
+			// usage text already says loopback needs --drill; enforce it.
+			if u, err := url.Parse(portal); err == nil && loopbackHost(u) {
+				fmt.Fprintf(errOut, "keryx login: --portal-url %q is loopback; a loopback portal is a --drill\n", portal)
+				return 4
+			}
 		}
 		home, err := os.UserHomeDir()
 		if err != nil {
@@ -195,6 +202,13 @@ func loginFailure(err error, timeout time.Duration, errOut io.Writer) int {
 		fmt.Fprintf(errOut, "keryx login: not approved within %s; nothing was stored\n", timeout)
 		fmt.Fprintln(errOut, "keryx login: run `keryx login` again for a fresh code")
 		return 2
+	case errors.Is(err, cred.ErrNoLock):
+		// PLAN.md §7 puts a filesystem without working flock under misuse, not
+		// contention: restarting cannot fix it, and exit 5 would hide it in the
+		// watchdog's restart history.
+		fmt.Fprintf(errOut, "keryx login: %v\n", err)
+		fmt.Fprintln(errOut, "keryx login: this filesystem does not provide working flock; move the authority to one that does")
+		return 4
 	case errors.Is(err, cred.ErrLocked):
 		fmt.Fprintf(errOut, "keryx login: %v\n", err)
 		return 5
