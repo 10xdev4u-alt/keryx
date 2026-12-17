@@ -146,8 +146,11 @@ clock skew into a second login.
 next epoch; an absent one is `Create` at epoch 1, with the directory made `0700`; an unreadable one is
 `ErrUnknown` and is **not** overwritten, because it is the evidence of what happened. A grant carrying
 the refresh token the authority already holds is `ErrLoginRefused` and written nowhere: pasting the
-file's own token back would raise the epoch while the chain stayed spent. `.bak` is the previous
-authority byte for byte. `agent_key` and `agent_key_expires_at` mirror the access token and
+file's own token back would raise the epoch while the chain stayed spent. The rule is token equality,
+not lineage, because every rotation changes the token: a `.bak` of the same lineage is another token
+and is caught by the epoch in the refresh, not here. A portal that re-issued an unchanged refresh
+token on a device login would hit this refusal too; such a portal does not rotate, and the operator's
+next step is a fresh approval, not a retry. `.bak` is the previous authority byte for byte. `agent_key` and `agent_key_expires_at` mirror the access token and
 its expiry, because Hermes and OpenCode read the mirror.
 
 **The witness.** A login reads the witness before it writes and replaces it after, both inside the

@@ -23,6 +23,18 @@ func loginJWT(exp time.Time) string {
 	return header + "." + claims + "."
 }
 
+// isolateHome points HOME at a fresh directory and clears both state overrides,
+// so a test can never write the state directory of the machine it runs on. Every
+// test that can reach the store starts here (or at loginSandbox).
+func isolateHome(t *testing.T) string {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("KERYX_STATE_DIR", "")
+	t.Setenv("XDG_STATE_HOME", "")
+	return home
+}
+
 // loginSandbox is the throwaway layout drillPaths accepts: one directory under
 // the temp dir, holding HOME and the state directory.
 func loginSandbox(t *testing.T) (home, state string) {
@@ -37,6 +49,9 @@ func loginSandbox(t *testing.T) (home, state string) {
 	}
 	t.Setenv("HOME", home)
 	t.Setenv("KERYX_STATE_DIR", state)
+	// KERYX_STATE_DIR wins, but clear the other override too: an ambient
+	// XDG_STATE_HOME is how a test once wrote the machine's real witness.
+	t.Setenv("XDG_STATE_HOME", "")
 	// A test must never start a browser, even on a machine with a display.
 	t.Setenv("DISPLAY", "")
 	t.Setenv("WAYLAND_DISPLAY", "")
@@ -79,12 +94,7 @@ func runLoginForTest(t *testing.T, stdin string, args ...string) (code int, out,
 }
 
 func TestLoginPasteStoresTheGrantMirrorAndTheJWTExpiry(t *testing.T) {
-	home := t.TempDir() // no .hermes yet: a first login on a fresh machine
-	t.Setenv("HOME", home)
-	// The default state directory is inside HOME, so the witness must land there;
-	// an inherited override would make the assertion test the wrong path.
-	t.Setenv("KERYX_STATE_DIR", "")
-	t.Setenv("XDG_STATE_HOME", "")
+	home := isolateHome(t) // no .hermes yet: a first login on a fresh machine
 	exp := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
 	grant := fmt.Sprintf(`{"access_token":%q,"refresh_token":"refresh-1","token_type":"Bearer","scope":"inference:invoke"}`,
 		loginJWT(exp))
@@ -135,8 +145,7 @@ func witnessEpoch(t *testing.T, path string) int64 {
 }
 
 func TestLoginPasteRefusesAGrantThatCannotBeRenewed(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
+	home := isolateHome(t)
 	code, _, errOut := runLoginForTest(t, `{"access_token":"a","expires_in":3600}`, "--paste")
 	if code != 2 {
 		t.Fatalf("exit = %d, want 2: %s", code, errOut)
@@ -147,7 +156,7 @@ func TestLoginPasteRefusesAGrantThatCannotBeRenewed(t *testing.T) {
 }
 
 func TestLoginPasteRefusesEmptyInput(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	isolateHome(t)
 	code, _, errOut := runLoginForTest(t, "", "--paste")
 	if code != 4 {
 		t.Fatalf("exit = %d, want 4: %s", code, errOut)

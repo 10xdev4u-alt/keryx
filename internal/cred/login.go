@@ -205,11 +205,14 @@ func unmarshalObject(data []byte, v any) error {
 //
 // The witness is consulted before the write and replaced after it.
 //
-// Consulted, because a credential whose chain the witness has already spent is
-// not a login: pasting the restored file's own refresh token back must be
-// refused, not stored at existing+1 and then refused by every later refresh. The
-// existing epoch is computed first, so the comparison is the same one
-// refuseRestore makes on a boot.
+// Consulted for two things, neither of which is an epoch comparison. First, it
+// must be readable: the repair this function promises is the replacement, so a
+// witness it cannot parse stops the login before the authority is durable.
+// Second, the grant's refresh token must differ from the one the authority
+// already carries: pasting the file's own token back is not a login, and storing
+// it would raise the epoch while the chain stayed spent. The epoch itself is
+// assigned below, from the existing file, and the lower-epoch refusal stays in
+// the refresh path, where a restore has to be caught before a POST.
 //
 // Replaced, because that replacement is the repair path. A witness outside the
 // authority is the only thing that can refuse a restored `.bak`, and it is keyed
