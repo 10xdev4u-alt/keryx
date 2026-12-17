@@ -560,3 +560,159 @@ func TestLooksLikeAuthDocumentIsDecidedByTheProvidersKey(t *testing.T) {
 		t.Fatalf("ErrLoginRefused = %q, want a readable message", ErrLoginRefused)
 	}
 }
+
+// TestParseLoginGrantReadsAWholeAuthorityWithNoExpiresAt: a document paste is the
+// recovery path, and a tool that writes expires_in but not expires_at must not be
+// refused where the bare-token shape is accepted. The order is the same in both
+// shapes: expires_at, else the token's exp, else now+expires_in.
+func TestParseLoginGrantReadsAWholeAuthorityWithNoExpiresAt(t *testing.T) {
+	now := testNow()
+	t.Run("jwt exp", func(t *testing.T) {
+		exp := now.Add(2 * time.Hour)
+		doc := fmt.Sprintf(`{"providers":{"nous":{"access_token":%q,"refresh_token":"r","expires_in":3600}}}`,
+			jwtWithExp(exp))
+		c, err := ParseLoginGrant([]byte(doc), now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !c.ExpiresAt.Equal(exp) {
+			t.Fatalf("ExpiresAt = %s, want the token's exp %s", c.ExpiresAt, exp)
+		}
+	})
+	t.Run("expires_in", func(t *testing.T) {
+		doc := `{"providers":{"nous":{"access_token":"opaque","refresh_token":"r","expires_in":"1800"}}}`
+		c, err := ParseLoginGrant([]byte(doc), now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := now.Add(30 * time.Minute); !c.ExpiresAt.Equal(want) {
+			t.Fatalf("ExpiresAt = %s, want %s", c.ExpiresAt, want)
+		}
+	})
+}
+
+// TestParseLoginGrantRefusesALifetimeItCannotHold: time.Duration is nanoseconds
+// in an int64, so a ttl above the arithmetic bound would overflow into the past
+// and store an expiry that is already spent. "Infinity" is not a number either.
+func TestParseLoginGrantRefusesALifetimeItCannotHold(t *testing.T) {
+	now := testNow()
+	for name, ttl := range map[string]string{
+		"overflows a duration": `9223372037`,
+		"as a string":          `"9223372037"`,
+		"infinity":             `"Infinity"`,
+		"not a number":         `"soon"`,
+		"zero":                 `0`,
+		"negative":             `-1`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			body := fmt.Sprintf(`{"access_token":"opaque","refresh_token":"r","expires_in":%s}`, ttl)
+			_, err := ParseLoginGrant([]byte(body), now)
+			if !errors.Is(err, ErrLoginRefused) {
+				t.Fatalf("err = %v, want ErrLoginRefused: a lifetime that will not fit must be refused, not overflowed", err)
+			}
+		})
+	}
+	// The boundary case the portal actually sends still works.
+	c, err := ParseLoginGrant([]byte(`{"access_token":"opaque","refresh_token":"r","expires_in":"3600"}`), now)
+	if err != nil || c.ExpiresIn != 3600 {
+		t.Fatalf("3600: credential = %+v, err = %v; a normal lifetime must still parse", c, err)
+	}
+}
+
+// TestStoreLoginRefusesAPastedSnapshot: a document stamped with an epoch older
+// than the authority is the `.bak` this store keeps. Its token was spent by the
+// refresh that produced the current one, so storing it would point the witness at
+// a spent chain and have the next refresh post it.
+func TestStoreLoginRefusesAPastedSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	now := testNow()
+	auth := writeAuth(t, dir, "cur-access", "cur-refresh", now.Add(time.Hour), 5)
+	before, err := os.ReadFile(auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := fmt.Sprintf(`{"providers":{"nous":{"access_token":"old-access","refresh_token":"old-refresh","expires_at":%q,"credential_epoch":4}}}`,
+		now.Add(time.Hour).Format(time.RFC3339))
+	c, err := ParseLoginGrant([]byte(snap), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.EpochSet || c.Epoch != 4 {
+		t.Fatalf("Epoch = %d (set %v), want the document's 4", c.Epoch, c.EpochSet)
+	}
+	_, err = StoreLogin(auth, filepath.Join(dir, "state"), c, 0, now)
+	if !errors.Is(err, ErrEpochRegressed) {
+		t.Fatalf("err = %v, want ErrEpochRegressed: an older document is a spent snapshot", err)
+	}
+	after, _ := os.ReadFile(auth)
+	if string(after) != string(before) {
+		t.Fatal("the authority changed under a refused snapshot")
+	}
+}
+
+// TestStoreLoginAcceptsADocumentWithNoEpoch: a Hermes-era file carries no epoch,
+// so there is nothing to compare and a paste of its chain is a login. The
+// snapshot rule must not become "only a Keryx-written document may be pasted".
+func TestStoreLoginAcceptsADocumentWithNoEpoch(t *testing.T) {
+	dir := t.TempDir()
+	now := testNow()
+	auth := writeAuth(t, dir, "cur-access", "cur-refresh", now.Add(time.Hour), 5)
+	doc := fmt.Sprintf(`{"providers":{"nous":{"access_token":"hermes-access","refresh_token":"hermes-refresh","expires_at":%q}}}`,
+		now.Add(time.Hour).Format(time.RFC3339))
+	c, err := ParseLoginGrant([]byte(doc), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored, err := StoreLogin(auth, filepath.Join(dir, "state"), c, 0, now)
+	if err != nil {
+		t.Fatalf("a document with no epoch was refused: %v", err)
+	}
+	if stored.Epoch != 6 {
+		t.Fatalf("epoch = %d, want 6: a login is still the next epoch", stored.Epoch)
+	}
+}
+
+// TestStoreLoginClearsAStaleLifetime: a past expires_at derives a nonpositive
+// TTL. The fields the previous file carried describe the previous lifetime, and
+// keeping them beside the new obtained_at would leave one entry with two.
+func TestStoreLoginClearsAStaleLifetime(t *testing.T) {
+	dir := t.TempDir()
+	now := testNow()
+	auth := filepath.Join(dir, "auth.json")
+	body := fmt.Sprintf(`{"providers":{"nous":{
+	  "access_token":"old-access","refresh_token":"old-refresh",
+	  "expires_at":%q,"expires_in":3600,"agent_key_expires_in":3600,
+	  "obtained_at":%q,"agent_key_obtained_at":%q,"credential_epoch":3}}}`,
+		now.Add(time.Hour).Format(time.RFC3339), now.Format(time.RFC3339), now.Format(time.RFC3339))
+	if err := os.WriteFile(auth, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	past := now.Add(-time.Minute)
+	grant := fmt.Sprintf(`{"access_token":"new-access","refresh_token":"new-refresh","expires_at":%q}`, past.Format(time.RFC3339))
+	c, err := ParseLoginGrant([]byte(grant), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := StoreLogin(auth, filepath.Join(dir, "state"), c, 0, now); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Providers map[string]map[string]json.RawMessage `json:"providers"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	nous := doc.Providers["nous"]
+	for _, key := range []string{"expires_in", "agent_key_expires_in"} {
+		if _, ok := nous[key]; ok {
+			t.Fatalf("%s survived a paste with no positive lifetime: the entry now describes two", key)
+		}
+	}
+	if got := string(nous["expires_at"]); got != fmt.Sprintf("%q", past.UTC().Format(time.RFC3339)) {
+		t.Fatalf("expires_at = %s, want the pasted past expiry", got)
+	}
+}

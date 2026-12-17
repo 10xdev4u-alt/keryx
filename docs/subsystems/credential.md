@@ -158,9 +158,12 @@ other providers preserved, and `active_provider` set to `nous`, which is what th
 (`Insert`). An unreadable one is `ErrUnknown` and is **not**
 overwritten, because it is the evidence of what happened. A grant carrying
 the refresh token the authority already holds is `ErrLoginRefused` and written nowhere: pasting the
-file's own token back would raise the epoch while the chain stayed spent. The rule is token equality,
-not lineage, because every rotation changes the token: a `.bak` of the same lineage is another token
-and is caught by the epoch in the refresh, not here. A portal that re-issued an unchanged refresh token would hit
+file's own token back would raise the epoch while the chain stayed spent. A pasted **document** whose
+`credential_epoch` is older than the authority's is refused too (`ErrEpochRegressed`): that is the
+shape of the `.bak` this store keeps, a snapshot whose token the refresh that produced the current one
+has already spent, and storing it would make the witness name that spent chain. A document with no
+epoch is a Hermes-era file and is allowed, because there is nothing to compare. The bare-token shape
+carries no epoch and is a fresh grant. A portal that re-issued an unchanged refresh token would hit
 this refusal too, and a fresh approval would mint the same token and be refused again: the rule
 cannot tell such a portal from a spent file. It cannot be logged into over an existing authority, so
 the only path is to move that authority aside and let the login `Create` at epoch 1 — safe precisely
@@ -189,8 +192,9 @@ A refresh cannot tell a new chain from a restore, because both arrive at a lower
 witness; that is exactly why the repair is a login, which knows it is a deliberate replacement, and
 not a refresh. The witness is written after the authority, never before: a witness naming a chain the
 authority does not carry would refuse the file beside it. If the witness cannot be written, the login
-reports `ErrStoredUnwitnessed` and says the credential is stored but the next refresh will refuse
-until the state directory is writable.
+reports `ErrStoredUnwitnessed` and says exactly that. The credential is real and serves; what is
+missing is the restore refusal, because a witness that is absent or older than the authority cannot
+refuse anything. Running the login again once the directory is writable writes it.
 
 The login and the daemon must resolve the same state directory, or the daemon never sees the witness
 the login wrote. One resolver does it (`cred.StateDir`): `KERYX_STATE_DIR`, else

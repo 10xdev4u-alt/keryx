@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -35,10 +36,11 @@ const LoginScope = "inference:invoke"
 var ErrLoginRefused = errors.New("login grant refused")
 
 // ErrStoredUnwitnessed means the authority was written but the witness could
-// not be. The credential is real; the repair of a restored authority is not, and
-// the next refresh will report epoch_regressed until the witness is writable and
-// a login runs again. It is reported separately so a caller never says "the
-// authority was not changed" about a login that did change it.
+// not be. The credential is real and serves; what is missing is the restore
+// refusal, because a witness that was never written cannot compare an epoch. It
+// is reported separately so a caller never says "the authority was not changed"
+// about a login that did change it, and never promises a refusal that will not
+// happen.
 var ErrStoredUnwitnessed = errors.New("credential stored, but the witness could not be written")
 
 // ParseLoginGrant accepts the JSON a login produces and returns the credential
@@ -52,44 +54,103 @@ var ErrStoredUnwitnessed = errors.New("credential stored, but the witness could 
 // inventing an expiry is the one thing a credential store must never do.
 func ParseLoginGrant(data []byte, now time.Time) (Credential, error) {
 	if looksLikeAuthDocument(data) {
-		c, err := Parse(data)
+		nous, err := nousEntry(data)
 		if err != nil {
 			return Credential{}, err
 		}
-		if err := c.checkLoginGrant(); err != nil {
+		c, err := loginCredential(nous, now)
+		if err != nil {
+			return Credential{}, err
+		}
+		// A pasted document carries the epoch of the file it came from, which is
+		// how StoreLogin tells a new chain from a snapshot of a spent one.
+		c.Epoch, c.EpochSet, err = pastedEpoch(nous)
+		if err != nil {
 			return Credential{}, err
 		}
 		return c, nil
 	}
 
-	var body map[string]any
+	var body map[string]json.RawMessage
 	if err := unmarshalObject(data, &body); err != nil {
 		return Credential{}, err
 	}
-	access, ok := stringField(body, "access_token")
+	return loginCredential(body, now)
+}
+
+// nousEntry returns providers.nous from a pasted auth.json.
+//
+// The shape checks are a paste's own: a document whose providers or nous entry
+// is not an object is malformed, and a document with no nous entry is not a grant
+// at all. A file with only another provider is a base for StoreLogin to insert
+// into, never something to parse as a credential.
+func nousEntry(data []byte) (map[string]json.RawMessage, error) {
+	var top map[string]json.RawMessage
+	if err := unmarshalObject(data, &top); err != nil {
+		return nil, err
+	}
+	var providers map[string]json.RawMessage
+	if err := json.Unmarshal(top["providers"], &providers); err != nil {
+		return nil, fmt.Errorf("%w: providers is not an object", ErrLoginRefused)
+	}
+	if providers == nil {
+		return nil, fmt.Errorf("%w: providers is null", ErrLoginRefused)
+	}
+	var nous map[string]json.RawMessage
+	if err := json.Unmarshal(providers["nous"], &nous); err != nil {
+		return nil, fmt.Errorf("%w: providers.nous is not an object", ErrLoginRefused)
+	}
+	if nous == nil {
+		return nil, fmt.Errorf("%w: no providers.nous entry", ErrLoginRefused)
+	}
+	return nous, nil
+}
+
+// pastedEpoch reads the epoch a pasted document carries. Absent is a Hermes-era
+// file and stays absent; a malformed one is refused, because the store uses it to
+// decide whether the document is newer than the authority it is about to replace.
+func pastedEpoch(nous map[string]json.RawMessage) (int64, bool, error) {
+	raw, ok := nous["credential_epoch"]
+	if !ok {
+		return 0, false, nil
+	}
+	var epoch *int64 // a pointer rejects an explicit null, which unmarshals to 0
+	if err := json.Unmarshal(raw, &epoch); err != nil || epoch == nil || *epoch < 0 {
+		return 0, false, fmt.Errorf("%w: providers.nous.credential_epoch is not a non-negative integer", ErrLoginRefused)
+	}
+	return *epoch, true, nil
+}
+
+// loginCredential applies the login rules to one token object, which is either
+// the bare answer the portal prints or the providers.nous entry of a pasted
+// document. They are the same fields, so they get the same parse: a whole-file
+// paste that required expires_at where the bare one accepted expires_in would
+// fail the recovery path for no reason a human could see.
+func loginCredential(m map[string]json.RawMessage, now time.Time) (Credential, error) {
+	access, ok := rawString(m, "access_token")
 	if !ok || access == "" {
 		return Credential{}, fmt.Errorf("%w: no access_token", ErrLoginRefused)
 	}
-	refresh, ok := stringField(body, "refresh_token")
+	refresh, ok := rawString(m, "refresh_token")
 	if !ok || refresh == "" {
 		return Credential{}, fmt.Errorf("%w: no refresh_token; a login without one cannot be renewed", ErrLoginRefused)
 	}
 	c := Credential{AccessToken: access, RefreshToken: refresh}
-	if v, ok := stringField(body, "token_type"); ok {
+	if v, ok := rawString(m, "token_type"); ok {
 		c.TokenType = v
 	}
-	if raw, ok := body["scope"]; ok && raw != nil {
+	if raw, ok := m["scope"]; ok && string(raw) != "null" {
 		// A present scope is a claim about what the grant can do, so it has to
 		// be a string that includes inference. Absent is different: Hermes wrote
 		// files before the field existed, and a grant without it is not lying.
 		// JSON null is the absent spelling, in this path and in Parse alike.
-		v, isString := raw.(string)
+		v, isString := rawString(m, "scope")
 		if !isString {
 			return Credential{}, fmt.Errorf("%w: scope is present but not a string", ErrLoginRefused)
 		}
 		c.Scope, c.ScopePresent = v, true
 	}
-	expiresAt, err := loginExpiry(body, access, now)
+	expiresAt, err := loginExpiry(m, access, now)
 	if err != nil {
 		return Credential{}, err
 	}
@@ -103,6 +164,20 @@ func ParseLoginGrant(data []byte, now time.Time) (Credential, error) {
 		return Credential{}, err
 	}
 	return c, nil
+}
+
+// rawString reads a JSON string member; a non-string is absent, because a number
+// or an object in a token field is a malformed grant, not a value.
+func rawString(m map[string]json.RawMessage, key string) (string, bool) {
+	raw, ok := m[key]
+	if !ok {
+		return "", false
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return "", false
+	}
+	return s, true
 }
 
 // checkLoginGrant refuses what cannot serve: no refresh token, no expiry, or a
@@ -144,55 +219,83 @@ func looksLikeAuthDocument(data []byte) bool {
 }
 
 // loginExpiry is expires_at, else the JWT's exp, else now+expires_in.
-func loginExpiry(body map[string]any, access string, now time.Time) (time.Time, error) {
-	if raw, ok := body["expires_at"]; ok {
-		if s, ok := raw.(string); ok && s != "" {
-			t, err := time.Parse(time.RFC3339, s)
-			if err != nil {
-				return time.Time{}, fmt.Errorf("%w: expires_at %q is not RFC 3339: %v", ErrLoginRefused, s, err)
-			}
+func loginExpiry(m map[string]json.RawMessage, access string, now time.Time) (time.Time, error) {
+	if raw, ok := m["expires_at"]; ok {
+		t, claimed, err := expiryValue(raw)
+		if err != nil {
+			return time.Time{}, err
+		}
+		if claimed {
 			return t, nil
 		}
 	}
 	if exp, ok := jwtExpiry(access); ok {
 		return exp, nil
 	}
-	if secs, ok := ttlField(body, "expires_in"); ok {
+	if secs, ok := ttlField(m, "expires_in"); ok {
 		return now.Add(time.Duration(secs) * time.Second), nil
 	}
 	return time.Time{}, fmt.Errorf("%w: no expires_at, no JWT exp, and no expires_in", ErrLoginRefused)
 }
 
-// stringField reads a JSON string member; a non-string is absent, because a
-// number or an object in a token field is a malformed grant, not a value.
-func stringField(m map[string]any, key string) (string, bool) {
-	v, ok := m[key]
-	if !ok {
-		return "", false
+// expiryValue reads expires_at in either encoding Parse accepts: RFC 3339, or
+// unix seconds. claimed is false for a JSON null, which is the absent spelling in
+// both shapes: a document written by a tool that serialises a missing time as
+// null still has a usable JWT exp or expires_in behind it.
+func expiryValue(raw json.RawMessage) (t time.Time, claimed bool, err error) {
+	if string(raw) == "null" {
+		return time.Time{}, false, nil
 	}
-	s, ok := v.(string)
-	return s, ok
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		if s == "" {
+			return time.Time{}, true, fmt.Errorf("%w: expires_at is empty", ErrLoginRefused)
+		}
+		t, err := time.Parse(time.RFC3339, s)
+		if err != nil {
+			return time.Time{}, true, fmt.Errorf("%w: expires_at %q is not RFC 3339: %v", ErrLoginRefused, s, err)
+		}
+		return t, true, nil
+	}
+	var secs int64
+	if err := json.Unmarshal(raw, &secs); err == nil {
+		return time.Unix(secs, 0).UTC(), true, nil
+	}
+	return time.Time{}, true, fmt.Errorf("%w: expires_at is neither RFC 3339 nor unix seconds", ErrLoginRefused)
 }
+
+// maxTTLSeconds bounds a grant's lifetime. time.Duration counts nanoseconds in
+// an int64, so a portal answer of 10^10 seconds would overflow the multiplication
+// into the past and store an expiry that is already spent. No credential lives a
+// century, so anything above that is a malformed grant, not a long one.
+const maxTTLSeconds = int64(100 * 365 * 24 * 60 * 60)
 
 // ttlField accepts a number or a numeric string. The portal has sent expires_in
 // both ways, which is why refresh.go has coerceTTL; a login that accepted only
-// one spelling would fail the whole flow on the other.
-func ttlField(m map[string]any, key string) (int64, bool) {
-	v, ok := m[key]
+// one spelling would fail the whole flow on the other. A non-finite, nonpositive,
+// or unrepresentable value is absent, so the caller refuses instead of storing an
+// overflowed expiry.
+func ttlField(m map[string]json.RawMessage, key string) (int64, bool) {
+	raw, ok := m[key]
 	if !ok {
 		return 0, false
 	}
-	switch n := v.(type) {
-	case float64:
-		if n > 0 {
-			return int64(n), true
+	var f float64
+	if err := json.Unmarshal(raw, &f); err != nil {
+		var s string
+		if err := json.Unmarshal(raw, &s); err != nil {
+			return 0, false
 		}
-	case string:
-		if secs, err := strconv.ParseFloat(n, 64); err == nil && secs > 0 {
-			return int64(secs), true
+		parsed, err := strconv.ParseFloat(s, 64)
+		if err != nil {
+			return 0, false
 		}
+		f = parsed
 	}
-	return 0, false
+	if math.IsNaN(f) || math.IsInf(f, 0) || f <= 0 || f > float64(maxTTLSeconds) {
+		return 0, false
+	}
+	return int64(f), true
 }
 
 func unmarshalObject(data []byte, v any) error {
@@ -278,6 +381,14 @@ func StoreLogin(authPath, stateDir string, c Credential, wait time.Duration, now
 				// rise while the chain did not, and every later refresh would post a
 				// token the portal has already spent.
 				return fmt.Errorf("%w: the grant carries the refresh token the authority already has; a login must mint a new chain", ErrLoginRefused)
+			}
+			// A pasted document stamped with an older epoch is a snapshot: the
+			// `.bak` Write keeps, or a backup a human saved. Its token was spent
+			// by the refresh that produced the current one, so storing it would
+			// raise the epoch, make the witness name a spent chain, and have the
+			// next refresh post it and revoke what is left.
+			if c.EpochSet && c.Epoch < existing.Epoch {
+				return fmt.Errorf("%w: the pasted document is epoch %d, older than the authority's %d; it is a spent snapshot, not a login", ErrEpochRegressed, c.Epoch, existing.Epoch)
 			}
 			c.Epoch, c.EpochSet = existing.Epoch+1, true
 			if err := Write(authPath, c); err != nil {

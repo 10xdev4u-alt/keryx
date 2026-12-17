@@ -75,7 +75,11 @@ lifetime. A grant whose `scope` is present and does not include `inference:invok
 would be stored and could not serve.
 
 A wholesale re-paste of the file's own token is refused (`ErrLoginRefused`): the epoch would rise
-while the chain stayed the one that was already spent. Obtain a new grant.
+while the chain stayed the one that was already spent. A pasted document stamped with an older
+`credential_epoch` than the authority is refused the same way (`ErrEpochRegressed`): that is a `.bak`
+or a saved snapshot, and its token was spent by the refresh that produced the current one. Obtain a
+new grant; if the grant is genuinely from another machine, move the authority aside deliberately
+first, as for a portal that does not rotate.
 
 Nothing in either path prints a token. The output is the URI, the user code, the epoch and the
 expiry, and that is safe to paste into an issue.
@@ -85,19 +89,22 @@ expiry, and that is safe to paste into an issue.
 `keryx status` is the surface for this, and it lands in M4. Until then, read the file:
 
 ```sh
-jq '.providers.nous | {credential_epoch, expires_at, agent_key, scope}' ~/.hermes/auth.json
-jq . ~/.local/state/keryx/credential-epoch
+jq '.providers.nous | {credential_epoch, expires_at, scope,
+  agent_key_matches_access_token: (.agent_key == .access_token)}' ~/.hermes/auth.json
+state=${KERYX_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/keryx}
+jq . "$state/credential-epoch"
 ```
 
-The epoch is one higher than the file it replaced, `agent_key` equals `access_token`, and
-`expires_at` is the JWT's own `exp`. The witness now names the new chain at the new epoch. That
+The epoch is one higher than the file it replaced, `agent_key_matches_access_token` is `true` (the
+query compares the two instead of printing the bearer), and `expires_at` is the JWT's own `exp`. The witness now names the new chain at the new epoch. That
 replacement is what makes this page's first row true for `epoch_regressed`: without it, a login over
 a restored file would store an epoch below the witness and every later refresh would refuse it.
 
 The login must write the witness the daemon reads, so both resolve the state directory the same way:
 `KERYX_STATE_DIR`, else `$XDG_STATE_HOME/keryx`, else `~/.local/state/keryx`. If the witness cannot
 be written, the command says the credential is stored but the next refresh will refuse until the
-directory is writable; fix the permissions and run it again.
+directory is writable; fix the permissions and run it again. The credential itself works — what is
+missing is the refusal of a restored `.bak`, which needs a witness to compare against.
 
 **Unset `KERYX_STATE_DIR` first if you ran a drill in this shell.** The drill's override is what keeps
 its writes in a sandbox; a leftover export would send this login's witness into that sandbox while the
@@ -111,7 +118,8 @@ just minted a credential and can say the authority in front of you is the curren
 aside deliberately and log in again:
 
 ```sh
-mv ~/.local/state/keryx/credential-epoch ~/.local/state/keryx/credential-epoch.corrupt-$(date +%s)
+state=${KERYX_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/keryx}
+mv "$state/credential-epoch" "$state/credential-epoch.corrupt-$(date +%s)"
 keryx login
 ```
 

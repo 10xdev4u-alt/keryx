@@ -107,11 +107,14 @@ type Portal struct {
 	posts   int
 	seq     int
 
-	// The device flow: one code per process, approved after devicePending
-	// polls answer authorization_pending. A login test that never sees a
-	// pending answer would not exercise the state the poll is built for.
+	// The device flow: one code per request, approved after devicePending polls
+	// answer authorization_pending. A login test that never sees a pending answer
+	// would not exercise the state the poll is built for, and a single code per
+	// process would make a second login in the same stub impossible: the first
+	// code is consumed, so the second poll could only answer invalid_grant.
 	deviceCode    string
 	userCode      string
+	deviceSeq     int
 	devicePolls   int
 	devicePending int
 	deviceDenied  bool
@@ -517,7 +520,18 @@ func (p *Portal) serveDeviceCode(w http.ResponseWriter, r *http.Request) {
 		answerError(w, http.StatusBadRequest, "invalid_scope", "scope must include inference:invoke")
 		return
 	}
+	// A code request is a request: the paste row counts these as well as token
+	// POSTs, so a login that asks for a code before it stores stdin is caught.
 	p.mu.Lock()
+	p.posts++
+	p.deviceSeq++
+	p.deviceCode = fmt.Sprintf("drill-device-code-%d", p.deviceSeq)
+	p.userCode = fmt.Sprintf("DRILL-CODE-%d", p.deviceSeq)
+	// A new code is a new approval, so its poll state starts over. The code that
+	// came before is not this one, so a client that polls it still gets
+	// invalid_grant below: replacing the code is not forgiving a consumed one.
+	p.devicePolls = 0
+	p.deviceGranted = false
 	code, user := p.deviceCode, p.userCode
 	p.mu.Unlock()
 

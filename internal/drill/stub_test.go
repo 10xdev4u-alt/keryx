@@ -627,3 +627,82 @@ func TestADeviceGrantStartsANewChainAfterARevocation(t *testing.T) {
 		t.Fatalf("replaying the old token after the login: status = %d, want a refusal", status)
 	}
 }
+
+// TestASecondDeviceGrantGetsANewCode: the stub outlives one login, and a code is
+// single-use. Reusing the consumed code would answer invalid_grant on the second
+// login's first poll, which is a stub bug a test would blame on the client. The
+// replaced code must stay refused, so "new code" does not mean "forgiving".
+func TestASecondDeviceGrantGetsANewCode(t *testing.T) {
+	s := New()
+	defer s.Close()
+
+	firstCode := deviceCode(t, s)
+	first := deviceGrantWith(t, s, firstCode)
+	secondCode := deviceCode(t, s)
+	if secondCode == firstCode {
+		t.Fatalf("second code = %q, want a new one", secondCode)
+	}
+	second := deviceGrantWith(t, s, secondCode)
+	if first == second {
+		t.Fatal("two logins minted the same chain: a device grant replaces it")
+	}
+	if status, b := post(t, s, second); status != http.StatusOK {
+		t.Fatalf("refresh with the second login's token: status = %d body = %s, want 200", status, b)
+	}
+	if status, _ := post(t, s, first); status == http.StatusOK {
+		t.Fatal("the first chain's token still refreshes after the second login replaced it")
+	}
+
+	// Polling the consumed code after a new one was issued is a replay, not a
+	// second grant.
+	resp, err := http.PostForm(s.URL()+"/api/oauth/token", url.Values{
+		"grant_type":  {deviceGrantType},
+		"client_id":   {"hermes-cli"},
+		"device_code": {firstCode},
+	})
+	status, pollBody := body(t, resp, err)
+	if status == http.StatusOK {
+		t.Fatalf("the consumed code granted again: %s", pollBody)
+	}
+}
+
+// deviceCode asks for a code and returns it.
+func deviceCode(t *testing.T, s *Server) string {
+	t.Helper()
+	resp, err := http.PostForm(s.URL()+"/api/oauth/device/code", url.Values{
+		"client_id": {"hermes-cli"},
+		"scope":     {"inference:invoke"},
+	})
+	_, codeBody := body(t, resp, err)
+	var code struct {
+		DeviceCode string `json:"device_code"`
+	}
+	if err := json.Unmarshal([]byte(codeBody), &code); err != nil || code.DeviceCode == "" {
+		t.Fatalf("device code answer = %q (%v), want a device_code", codeBody, err)
+	}
+	return code.DeviceCode
+}
+
+// deviceGrantWith polls one code until it grants and returns the refresh token.
+func deviceGrantWith(t *testing.T, s *Server, code string) string {
+	t.Helper()
+	for i := 0; i < 5; i++ {
+		resp, err := http.PostForm(s.URL()+"/api/oauth/token", url.Values{
+			"grant_type":  {deviceGrantType},
+			"client_id":   {"hermes-cli"},
+			"device_code": {code},
+		})
+		_, pollBody := body(t, resp, err)
+		var tok struct {
+			RefreshToken string `json:"refresh_token"`
+		}
+		if err := json.Unmarshal([]byte(pollBody), &tok); err != nil {
+			t.Fatalf("poll answer %q is not JSON: %v", pollBody, err)
+		}
+		if tok.RefreshToken != "" {
+			return tok.RefreshToken
+		}
+	}
+	t.Fatalf("no grant for code %s after 5 polls", code)
+	return ""
+}

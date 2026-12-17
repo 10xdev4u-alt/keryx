@@ -184,7 +184,7 @@ func loginFailure(err error, timeout time.Duration, errOut io.Writer) int {
 	switch {
 	case errors.Is(err, cred.ErrStoredUnwitnessed):
 		fmt.Fprintf(errOut, "keryx login: %v\n", err)
-		fmt.Fprintln(errOut, "keryx login: the credential is stored; the next refresh will refuse it until the state directory is writable and a login runs again")
+		fmt.Fprintln(errOut, "keryx login: the credential is stored and usable; the witness was not written, so a restored .bak is not refused until the directory is writable and a login runs again")
 		return 2
 	case errors.Is(err, cred.ErrLoginRefused),
 		errors.Is(err, cred.ErrDeviceExpired),

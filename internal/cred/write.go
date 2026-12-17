@@ -181,6 +181,14 @@ func renderAuthority(path string, data []byte, c Credential, forceActive bool) (
 	if c.ExpiresIn > 0 {
 		setInt(nous, "expires_in", c.ExpiresIn)
 		setInt(nous, "agent_key_expires_in", c.ExpiresIn)
+	} else {
+		// A nonpositive lifetime is what a past `expires_at` derives to, and it is
+		// a supported input: a human can paste a grant that expired a minute ago
+		// while on the phone with support. Keeping the previous file's positive
+		// TTLs while writing the new expiry and obtained_at would leave two
+		// lifetimes in one entry, and Hermes's readers believe either.
+		delete(nous, "expires_in")
+		delete(nous, "agent_key_expires_in")
 	}
 	setInt(nous, "credential_epoch", c.Epoch)
 

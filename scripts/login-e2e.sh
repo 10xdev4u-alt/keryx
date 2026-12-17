@@ -57,6 +57,9 @@ check "device: exit" "$code" "0"
 check "device: stored the portal's access token" "$(fp)" "$(state_field access_fp)"
 check "device: agent_key mirrors the access token" "$(jq -r '.providers.nous | (.agent_key == .access_token)' "$AUTH")" "true"
 check "device: epoch is the first" "$(nous credential_epoch)" "1"
+# One code request and two polls: the counter the paste row relies on covers
+# both OAuth endpoints, not just /token.
+check "device: the stub saw the code request and both polls" "$(state_field posts)" "3"
 case "$OUT" in
   *DRILL-CODE*) ok "device: printed the human code" ;;
   *) no "device: the output does not carry the user code" ;;
@@ -67,8 +70,9 @@ case "$OUT" in
 esac
 
 # One row: --paste sends no request at all. The stub is running, the portal URL
-# points at it, and the POST counter must not move. A fresh JWT with an exp: the
-# store must take the expiry from the token rather than invent one.
+# points at it, and the POST counter must not move — it counts both the code
+# request and the token POST, so a paste that asked for a code is caught. A fresh
+# JWT with an exp: the store must take the expiry from the token, not invent one.
 rm -f "$AUTH" "$AUTH.bak"
 POSTS_BEFORE=$(state_field posts)
 EXP=$(( $(date +%s) + 3600 ))
