@@ -203,24 +203,27 @@ func unmarshalObject(data []byte, v any) error {
 // a login must still be monotonic over a Hermes-era file. When there is no
 // authority at all, Create is the only way to make one.
 //
-// The witness is replaced, and that replacement is the repair path. A witness
-// outside the authority is the only thing that can refuse a restored `.bak`, and
-// it is keyed on the epoch, so a login over a restored file (authority at 1,
-// witness at 5) would otherwise store epoch 2 and still be refused forever: the
-// next refresh compares 2 against 5 and never reaches the chain check that would
-// let a new login through. A login is a deliberate replacement of the
-// credential, so it is also the one writer allowed to reset the witness to the
-// new chain. A restore after that login is still refused, because the new
-// witness's epoch is higher than the restored file's.
+// The witness is consulted before the write and replaced after it.
+//
+// Consulted, because a credential whose chain the witness has already spent is
+// not a login: pasting the restored file's own refresh token back must be
+// refused, not stored at existing+1 and then refused by every later refresh. The
+// existing epoch is computed first, so the comparison is the same one
+// refuseRestore makes on a boot.
+//
+// Replaced, because that replacement is the repair path. A witness outside the
+// authority is the only thing that can refuse a restored `.bak`, and it is keyed
+// on the epoch, so a login over a restored file (authority at 1, witness at 5)
+// would otherwise store epoch 2 and still be refused forever: the next refresh
+// compares 2 against 5 and never reaches the chain check that would let a new
+// login through. A login is a deliberate replacement of the credential, so it is
+// also the one writer allowed to reset the witness to the new chain.
 //
 // stateDir must be the directory the daemon uses for its journal and witness; a
 // login that wrote a witness somewhere else would leave the repair invisible.
 func StoreLogin(authPath, stateDir string, c Credential, wait time.Duration, now time.Time) (Credential, error) {
 	if stateDir == "" {
 		return Credential{}, errors.New("cred: no state directory; a login cannot record the witness the daemon reads")
-	}
-	if err := os.MkdirAll(stateDir, 0o700); err != nil {
-		return Credential{}, fmt.Errorf("create %s: %w", stateDir, err)
 	}
 	// The lock lives beside the authority, so the directory has to exist before
 	// the lock can be taken. A first login on a fresh machine is the one caller
@@ -229,15 +232,22 @@ func StoreLogin(authPath, stateDir string, c Credential, wait time.Duration, now
 		return Credential{}, fmt.Errorf("create %s: %w", filepath.Dir(authPath), err)
 	}
 	var stored Credential
+	r := &Refresher{AuthPath: authPath, StateDir: stateDir}
 	err := WithAuthLock(authPath, wait, func() error {
 		c.ObtainedAt = now
 		if c.ExpiresIn == 0 {
 			c.ExpiresIn = int64(c.ExpiresAt.Sub(now).Round(time.Second) / time.Second)
 		}
+		// Before the write: the login's repair is the witness it replaces, so a
+		// witness it cannot read has to stop it here, not after the authority is
+		// durable. Refuse, because the bytes are the evidence of a restore.
+		if err := r.checkWitnessReadable(); err != nil {
+			return err
+		}
 		existing, err := Read(authPath)
 		switch {
 		case errors.Is(err, ErrAbsent):
-			c.Epoch = 1
+			c.Epoch, c.EpochSet = 1, true
 			if err := Create(authPath, c); err != nil {
 				return err
 			}
@@ -245,18 +255,26 @@ func StoreLogin(authPath, stateDir string, c Credential, wait time.Duration, now
 			// Unreadable is unknown, and overwriting it destroys the evidence.
 			return fmt.Errorf("%w: %v", ErrUnknown, err)
 		default:
-			c.Epoch = existing.Epoch + 1
+			if c.RefreshToken == existing.RefreshToken {
+				// Pasting the file's own token back is not a login: the epoch would
+				// rise while the chain did not, and every later refresh would post a
+				// token the portal has already spent.
+				return fmt.Errorf("%w: the grant carries the refresh token the authority already has; a login must mint a new chain", ErrLoginRefused)
+			}
+			c.Epoch, c.EpochSet = existing.Epoch+1, true
 			if err := Write(authPath, c); err != nil {
 				return err
 			}
 		}
-		c.EpochSet = true
 		stored = c
 		// Inside the authority lock, and after the authority: a witness that named a
 		// chain the file does not carry would refuse the file beside it, and a
 		// refresh interleaved between the two writes would see the new authority
 		// under the old witness and answer epoch_regressed for no reason.
-		if err := (&Refresher{AuthPath: authPath, StateDir: stateDir}).recordHighWater(stored); err != nil {
+		if err := os.MkdirAll(stateDir, 0o700); err != nil {
+			return fmt.Errorf("%w: create %s: %v", ErrStoredUnwitnessed, stateDir, err)
+		}
+		if err := r.recordHighWater(stored); err != nil {
 			return fmt.Errorf("%w: %v", ErrStoredUnwitnessed, err)
 		}
 		return nil

@@ -118,7 +118,8 @@ peer, and a live refresh and a dead one leave the same file.
 ## Login
 
 `keryx login` is the second writer of the authority, and the only one that can put a credential where
-there was none. It never posts a refresh token and never touches the journal or the witness.
+there was none. It never posts a refresh token and never touches the journal. It replaces the witness,
+for the repair described below and for no other reason.
 
 **Device flow.** `POST {portal}/api/oauth/device/code`, form `client_id=hermes-cli&scope=inference:invoke`,
 answers `device_code`, `user_code`, `verification_uri`, `verification_uri_complete`, `expires_in`,
@@ -143,22 +144,42 @@ clock skew into a second login.
 
 **Store.** Under `auth.lock`, so a login and a refresh cannot interleave. An existing authority is the
 next epoch; an absent one is `Create` at epoch 1, with the directory made `0700`; an unreadable one is
-`ErrUnknown` and is **not** overwritten, because it is the evidence of what happened. `.bak` is the
-previous authority byte for byte. `agent_key` and `agent_key_expires_at` mirror the access token and
+`ErrUnknown` and is **not** overwritten, because it is the evidence of what happened. A grant carrying
+the refresh token the authority already holds is `ErrLoginRefused` and written nowhere: pasting the
+file's own token back would raise the epoch while the chain stayed spent. `.bak` is the previous
+authority byte for byte. `agent_key` and `agent_key_expires_at` mirror the access token and
 its expiry, because Hermes and OpenCode read the mirror.
 
-A login **replaces the witness**, and that is the repair path. The witness is keyed on the epoch, so a
-login over a restored file — authority at 1, witness at 5 — would otherwise store epoch 2 and be
-refused forever: the next refresh compares 2 against 5 and never reaches a check that would let a new
-chain through. A login is a deliberate replacement of the credential, so it is the one writer allowed
-to reset the witness; a restore *after* that login is still refused, because the new witness's epoch
-is higher than the restored file's. The witness is written after the authority, never before: a
-witness naming a chain the authority does not carry would refuse the file beside it. If the witness
-cannot be written, the login reports `ErrStoredUnwitnessed` and says the credential is stored but the
-next refresh will refuse until the state directory is writable.
+**The witness.** A login reads the witness before it writes and replaces it after, both inside the
+authority lock.
+
+Read first, because a witness the login cannot parse has to stop it *before* the authority is
+durable: the repair it promises is the replacement, and a credential stored without one is refused by
+the daemon on the same bytes. That is `ErrUnknownOutcome`, exit 2, nothing written.
+
+Replaced after, because that is the repair path. The witness is keyed on the epoch, so a login over a
+restored file — authority at 1, witness at 5 — would otherwise store epoch 2 and be refused forever:
+the next refresh compares 2 against 5 and never reaches a check that would let a new chain through.
+A login is a deliberate replacement of the credential, so it is the one writer allowed to reset the
+witness.
+
+What that replacement does and does not keep: a restore of the file the login replaced is still
+refused, because it carries a lower epoch than the new witness. A restore of an *older* snapshot that
+carries an epoch above the new chain's is another chain at a higher epoch, and costs one POST — the
+same open window this page describes above, and why the runbook says a restored file is spent.
+
+A refresh cannot tell a new chain from a restore, because both arrive at a lower epoch than the
+witness; that is exactly why the repair is a login, which knows it is a deliberate replacement, and
+not a refresh. The witness is written after the authority, never before: a witness naming a chain the
+authority does not carry would refuse the file beside it. If the witness cannot be written, the login
+reports `ErrStoredUnwitnessed` and says the credential is stored but the next refresh will refuse
+until the state directory is writable.
 
 The login and the daemon must resolve the same state directory, or the daemon never sees the witness
-the login wrote: `KERYX_STATE_DIR`, else `$XDG_STATE_HOME/keryx`, else `~/.local/state/keryx`.
+the login wrote. One resolver does it (`cred.StateDir`): `KERYX_STATE_DIR`, else
+`$XDG_STATE_HOME/keryx`, else `~/.local/state/keryx`. The override is unvalidated by design — that is
+how the drill points at a sandbox — so a `KERYX_STATE_DIR` left exported after a drill session sends a
+real login's witness into the sandbox.
 
 Nothing in a login prints a token. The URI, the user code, the epoch and the expiry are the whole
 transcript, so the output can go into an issue. `--drill` is the only way `--portal-url` may name a

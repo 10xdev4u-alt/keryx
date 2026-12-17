@@ -73,6 +73,9 @@ else `now+expires_in`. A grant with none of the three is refused rather than giv
 lifetime. A grant whose `scope` is present and does not include `inference:invoke` is refused: it
 would be stored and could not serve.
 
+A wholesale re-paste of the file's own token is refused (`ErrLoginRefused`): the epoch would rise
+while the chain stayed the one that was already spent. Obtain a new grant.
+
 Nothing in either path prints a token. The output is the URI, the user code, the epoch and the
 expiry, and that is safe to paste into an issue.
 
@@ -94,6 +97,25 @@ The login must write the witness the daemon reads, so both resolve the state dir
 `KERYX_STATE_DIR`, else `$XDG_STATE_HOME/keryx`, else `~/.local/state/keryx`. If the witness cannot
 be written, the command says the credential is stored but the next refresh will refuse until the
 directory is writable; fix the permissions and run it again.
+
+**Unset `KERYX_STATE_DIR` first if you ran a drill in this shell.** The drill's override is what keeps
+its writes in a sandbox; a leftover export would send this login's witness into that sandbox while the
+authority stays real, and the daemon would never see the repair.
+
+## When the witness itself is unreadable
+
+If `credential-epoch` is not JSON, both the daemon and this command refuse, and no command line can
+guess what the bytes meant. That is deliberate: the bytes are the evidence of a restore. If you have
+just minted a credential and can say the authority in front of you is the current one, move the file
+aside deliberately and log in again:
+
+```sh
+mv ~/.local/state/keryx/credential-epoch ~/.local/state/keryx/credential-epoch.corrupt-$(date +%s)
+keryx login
+```
+
+Moving it is the decision the program will not make for you. A willing move of a *readable* witness is
+different and worse: that is how a spent `.bak` gets posted.
 
 ## Proving the paths without a credential
 

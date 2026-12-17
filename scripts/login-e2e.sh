@@ -84,12 +84,29 @@ check "paste: agent_key mirrors the access token" "$(jq -r '.providers.nous | (.
 check "paste: expires_at is the JWT exp" "$(nous expires_at)" "$(date -u -d "@$EXP" +%Y-%m-%dT%H:%M:%SZ)"
 check "paste: refresh token stored" "$(nous refresh_token)" "pasted-refresh"
 
+# One row: pasting the file's own token back is not a login. The chain does not
+# change, so the store refuses and leaves the authority exactly as it was.
+BEFORE=$(sha256sum "$AUTH" | cut -d' ' -f1)
+printf '{"access_token":"%s","refresh_token":"pasted-refresh","token_type":"Bearer","scope":"inference:invoke"}' "$JWT" \
+  | "$D/keryx" login --paste >/dev/null 2>&1
+check "same-token: exit" "$?" "2"
+check "same-token: authority untouched" "$(sha256sum "$AUTH" | cut -d' ' -f1)" "$BEFORE"
+
 # One row: a grant with no refresh token cannot be renewed, so it is refused and
 # the authority is left exactly as it was.
 BEFORE=$(sha256sum "$AUTH" | cut -d' ' -f1)
 printf '{"access_token":"opaque","expires_in":3600}' | "$D/keryx" login --paste >/dev/null 2>&1
 check "refusal: exit" "$?" "2"
 check "refusal: authority untouched" "$(sha256sum "$AUTH" | cut -d' ' -f1)" "$BEFORE"
+
+# One row: an unreadable witness stops the login before it writes, because the
+# repair is the witness replacement, not the authority.
+printf 'not json\n' >"$KERYX_STATE_DIR/credential-epoch"
+BEFORE=$(sha256sum "$AUTH" | cut -d' ' -f1)
+printf '{"access_token":"new-opaque","refresh_token":"new-refresh","expires_in":3600}' \
+  | "$D/keryx" login --paste >/dev/null 2>&1
+check "corrupt witness: exit" "$?" "2"
+check "corrupt witness: authority untouched" "$(sha256sum "$AUTH" | cut -d' ' -f1)" "$BEFORE"
 
 # One row: the checks between a login and the live authority. A drill without a
 # portal, and a plaintext non-loopback portal without --drill, are both misuse.

@@ -311,6 +311,9 @@ func readWitness(t *testing.T, stateDir string) highWater {
 
 func seedWitness(t *testing.T, stateDir string, hw highWater) {
 	t.Helper()
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	raw, err := json.Marshal(hw)
 	if err != nil {
 		t.Fatal(err)
@@ -326,10 +329,11 @@ func seedWitness(t *testing.T, stateDir string, hw highWater) {
 func TestStoreLoginReportsAWitnessItCouldNotWrite(t *testing.T) {
 	now := testNow()
 	dir := t.TempDir()
+	// A dangling link is a state directory that cannot be created or written, and
+	// it reads as "no witness", so the pre-write check passes and the failure
+	// lands after the authority is durable. It fails the same way as root.
 	state := filepath.Join(dir, "state")
-	// A directory where the witness file belongs makes the rename fail after the
-	// authority is already written; nothing else in the store is disturbed.
-	if err := os.MkdirAll(filepath.Join(state, "credential-epoch"), 0o700); err != nil {
+	if err := os.Symlink(filepath.Join(dir, "missing"), state); err != nil {
 		t.Fatal(err)
 	}
 	auth := filepath.Join(dir, "auth.json")
@@ -344,6 +348,48 @@ func TestStoreLoginReportsAWitnessItCouldNotWrite(t *testing.T) {
 	}
 	if got, readErr := Read(auth); readErr != nil || got.RefreshToken != "fresh-refresh" {
 		t.Fatalf("authority = %+v, %v; want the pasted grant stored", got, readErr)
+	}
+}
+
+// TestStoreLoginRefusesACorruptWitness: an unreadable witness is evidence of a
+// state this program does not understand. A login is a deliberate replacement of
+// the credential, not of the witness's bytes, so it refuses before writing.
+func TestStoreLoginRefusesACorruptWitness(t *testing.T) {
+	now := testNow()
+	dir := t.TempDir()
+	state := filepath.Join(dir, "state")
+	if err := os.MkdirAll(filepath.Join(state, "credential-epoch"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	auth := writeAuth(t, dir, "old-access", "old-refresh", now.Add(time.Hour), 3)
+	before, _ := os.ReadFile(auth)
+
+	c := Credential{AccessToken: "fresh-access", RefreshToken: "fresh-refresh", ExpiresAt: now.Add(time.Hour)}
+	if _, err := StoreLogin(auth, state, c, 0, now); !errors.Is(err, ErrUnknownOutcome) {
+		t.Fatalf("err = %v, want ErrUnknownOutcome", err)
+	}
+	if after, _ := os.ReadFile(auth); string(after) != string(before) {
+		t.Fatal("the authority changed under a witness it could not read")
+	}
+}
+
+// TestStoreLoginRefusesTheSameChainPastedBack: pasting the file's own token back
+// is not a login. The epoch would rise while the chain did not, and the store
+// would leave a credential every later refresh posts as spent.
+func TestStoreLoginRefusesTheSameChainPastedBack(t *testing.T) {
+	now := testNow()
+	dir := t.TempDir()
+	state := filepath.Join(dir, "state")
+	auth := writeAuth(t, dir, "restored-access", "restored-refresh", now.Add(time.Hour), 1)
+	seedWitness(t, state, highWater{Epoch: 5, Fingerprint: Fingerprint("restored-refresh")})
+	before, _ := os.ReadFile(auth)
+
+	c := Credential{AccessToken: "restored-access", RefreshToken: "restored-refresh", ExpiresAt: now.Add(time.Hour)}
+	if _, err := StoreLogin(auth, state, c, 0, now); !errors.Is(err, ErrLoginRefused) {
+		t.Fatalf("err = %v, want ErrLoginRefused", err)
+	}
+	if after, _ := os.ReadFile(auth); string(after) != string(before) {
+		t.Fatal("the authority changed when the pasted token was the one it already carried")
 	}
 }
 

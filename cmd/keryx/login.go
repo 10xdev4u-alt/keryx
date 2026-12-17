@@ -95,7 +95,7 @@ func runLogin(args []string, in io.Reader, out, errOut io.Writer) int {
 			return 4
 		}
 		authPath = filepath.Join(home, ".hermes", "auth.json")
-		stateDir = loginStateDir(home)
+		stateDir = cred.StateDir(home)
 	}
 
 	var (
@@ -173,7 +173,9 @@ func loginFailure(err error, timeout time.Duration, errOut io.Writer) int {
 	case errors.Is(err, cred.ErrLoginRefused),
 		errors.Is(err, cred.ErrDeviceExpired),
 		errors.Is(err, cred.ErrDeviceDenied),
-		errors.Is(err, cred.ErrUnknown):
+		errors.Is(err, cred.ErrUnknown),
+		errors.Is(err, cred.ErrEpochRegressed),
+		errors.Is(err, cred.ErrUnknownOutcome):
 		fmt.Fprintf(errOut, "keryx login: %v\nkeryx login: the authority was not changed\n", err)
 		// A refusal that names a code is worth one sentence of what to do.
 		if errors.Is(err, cred.ErrDeviceDenied) {
@@ -181,6 +183,12 @@ func loginFailure(err error, timeout time.Duration, errOut io.Writer) int {
 		}
 		if errors.Is(err, cred.ErrDeviceExpired) {
 			fmt.Fprintln(errOut, "keryx login: run `keryx login` again for a fresh code")
+		}
+		if errors.Is(err, cred.ErrEpochRegressed) {
+			fmt.Fprintln(errOut, "keryx login: that chain is already spent; approve a new login, or paste the answer a fresh one minted")
+		}
+		if errors.Is(err, cred.ErrUnknownOutcome) {
+			fmt.Fprintln(errOut, "keryx login: the witness is unreadable, so the store refused rather than guess; see docs/runbook/login.md for the deliberate remedy")
 		}
 		return 2
 	case errors.Is(err, context.DeadlineExceeded):
@@ -204,21 +212,6 @@ func loginFailure(err error, timeout time.Duration, errOut io.Writer) int {
 // command, not in internal/cred: the package that owns the credential must be
 // runnable against a stub without naming production.
 const defaultPortalURL = "https://portal.nousresearch.com"
-
-// loginStateDir is where the journal and the witness live, resolved the same way
-// the daemon must resolve them. KERYX_STATE_DIR wins because that is the drill's
-// and the unit's override; otherwise XDG, otherwise the documented default. A
-// login that used a different directory would store a witness the daemon never
-// reads.
-func loginStateDir(home string) string {
-	if dir := os.Getenv("KERYX_STATE_DIR"); dir != "" {
-		return dir
-	}
-	if dir := os.Getenv("XDG_STATE_HOME"); dir != "" {
-		return filepath.Join(dir, "keryx")
-	}
-	return filepath.Join(home, ".local", "state", "keryx")
-}
 
 // httpsURL refuses anything but https, so a mistyped --portal-url cannot send a
 // token to a plaintext host.

@@ -1481,7 +1481,9 @@ func TestEpochBoundary(t *testing.T) {
 
 // TestSharedStateDirRefusesTheSecondAuthority documents the one-authority
 // assumption: the second authority's lower epoch looks exactly like a restore,
-// and is refused with that message by design.
+// and is refused with that message by design. A real re-login is `keryx login`,
+// which replaces the witness under the lock; a refresh cannot tell a second
+// authority from a restored file, so it refuses instead of spending.
 func TestSharedStateDirRefusesTheSecondAuthority(t *testing.T) {
 	dir := t.TempDir()
 	state := filepath.Join(dir, "state")

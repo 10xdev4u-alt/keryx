@@ -61,22 +61,47 @@ func (r *Refresher) recordHighWater(c Credential) error {
 	return writeFileAtomic(r.highWaterPath(), append(data, '\n'))
 }
 
+// checkWitnessReadable fails when a witness exists but cannot be parsed. A login
+// refuses before writing rather than after: the repair it promises is the
+// witness replacement, and an authority stored without one would be refused by
+// the daemon on bytes the login could not read.
+func (r *Refresher) checkWitnessReadable() error {
+	data, err := os.ReadFile(r.highWaterPath())
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("%w: read the witness %s: %v", ErrUnknownOutcome, r.highWaterPath(), err)
+	}
+	var hw highWater
+	if err := json.Unmarshal(data, &hw); err != nil {
+		return fmt.Errorf("%w: the witness %s is not JSON: %v", ErrUnknownOutcome, r.highWaterPath(), err)
+	}
+	return nil
+}
+
 // refuseRestore stops when the authority carries a lower epoch than one already
 // applied for its chain. An unset epoch is not automatically a restore: a fresh
 // Hermes login rebuilds providers.nous from a whitelist and drops the key. The
 // fingerprint decides which case it is. A new chain passes; the same chain with
 // its epoch dropped is a pre-keryx .bak, whose token has been spent.
+//
+// A new chain that carries an epoch *below* the witness is refused here as well,
+// because the fingerprint cannot prove it is new: a re-login's first refresh
+// gets out of that state through `keryx login`, which replaces the witness after
+// the authority; refusing in the refresh is what keeps a restored file from
+// being posted.
 func (r *Refresher) refuseRestore(c Credential) error {
 	data, err := os.ReadFile(r.highWaterPath())
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("%w: read high-water epoch: %v", ErrUnknownOutcome, err)
+		return fmt.Errorf("%w: read the witness %s: %v", ErrUnknownOutcome, r.highWaterPath(), err)
 	}
 	var hw highWater
 	if err := json.Unmarshal(data, &hw); err != nil {
-		return fmt.Errorf("%w: high-water epoch is not JSON: %v", ErrUnknownOutcome, err)
+		return fmt.Errorf("%w: the witness %s is not JSON: %v", ErrUnknownOutcome, r.highWaterPath(), err)
 	}
 	if !c.EpochSet {
 		if hw.Fingerprint != Fingerprint(c.RefreshToken) {
