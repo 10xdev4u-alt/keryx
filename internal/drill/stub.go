@@ -60,6 +60,10 @@ const (
 	HangAfterRotate
 )
 
+// deviceGrantType is RFC 8628's poll grant. It is the same string keryx sends;
+// a stub that spelled it differently would pass a client that would fail live.
+const deviceGrantType = "urn:ietf:params:oauth:grant-type:device_code"
+
 // modeNames is the flag and query vocabulary, and the only way to reach a Mode
 // from outside this package.
 var modeNames = map[string]Mode{
@@ -103,6 +107,15 @@ type Portal struct {
 	posts   int
 	seq     int
 
+	// The device flow: one code per process, approved after devicePending
+	// polls answer authorization_pending. A login test that never sees a
+	// pending answer would not exercise the state the poll is built for.
+	deviceCode    string
+	userCode      string
+	devicePolls   int
+	devicePending int
+	deviceDenied  bool
+
 	// release is the gate a request in HangAfterRotate parks on, and gates is
 	// every gate handed out since the last Release. Re-arming swaps in a new
 	// gate; without the list, Release would close only the new one and leave a
@@ -120,13 +133,36 @@ type Portal struct {
 // starting a listener.
 func NewPortal() *Portal {
 	return &Portal{
-		mode:    Rotate,
-		access:  "drill-access-1",
-		refresh: "drill-refresh-1",
-		spent:   make(map[string]bool),
-		seq:     1,
-		release: make(chan struct{}),
+		mode:          Rotate,
+		access:        "drill-access-1",
+		refresh:       "drill-refresh-1",
+		spent:         make(map[string]bool),
+		seq:           1,
+		deviceCode:    "drill-device-code-1",
+		userCode:      "DRILL-CODE",
+		devicePending: 1,
+		release:       make(chan struct{}),
 	}
+}
+
+// SetDevicePending is how many polls answer authorization_pending before the
+// grant. Zero grants on the first poll; that is the path a human who approves
+// instantly takes.
+func (p *Portal) SetDevicePending(n int) {
+	if n < 0 {
+		panic("drill: negative device pending count")
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.devicePending = n
+	p.devicePolls = 0
+}
+
+// SetDeviceDenied makes every poll answer access_denied, the human's refusal.
+func (p *Portal) SetDeviceDenied(denied bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.deviceDenied = denied
 }
 
 // Seed replaces the chain, so a drill can copy a keryx-written authority into a
@@ -247,6 +283,8 @@ func (p *Portal) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
 	case "/api/oauth/token":
 		p.serveToken(w, r)
+	case "/api/oauth/device/code":
+		p.serveDeviceCode(w, r)
 	case "/drill/state":
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(p.State())
@@ -350,8 +388,12 @@ func (p *Portal) serveToken(w http.ResponseWriter, r *http.Request) {
 		answerError(w, http.StatusBadRequest, "invalid_request", "body is not a form")
 		return
 	}
+	if r.PostForm.Get("grant_type") == deviceGrantType {
+		p.serveDevicePoll(w, r)
+		return
+	}
 	if r.PostForm.Get("grant_type") != "refresh_token" {
-		answerError(w, http.StatusBadRequest, "invalid_request", "grant_type must be refresh_token")
+		answerError(w, http.StatusBadRequest, "invalid_request", "grant_type must be refresh_token or the device grant")
 		return
 	}
 	if r.PostForm.Get("client_id") != "hermes-cli" {
@@ -390,14 +432,7 @@ func (p *Portal) serveToken(w http.ResponseWriter, r *http.Request) {
 		// be named like the next generated pair (seed "drill-refresh-2" while seq
 		// is 1). Handing back a token this chain already spent would make the next
 		// refresh a reuse, so skip every generated name that is spent.
-		for {
-			p.seq++
-			if !p.spent[fmt.Sprintf("drill-refresh-%d", p.seq)] {
-				break
-			}
-		}
-		p.access = fmt.Sprintf("drill-access-%d", p.seq)
-		p.refresh = fmt.Sprintf("drill-refresh-%d", p.seq)
+		p.mintLocked()
 	}
 	access, refresh := p.access, p.refresh
 	release := p.release
@@ -440,6 +475,87 @@ func (p *Portal) serveToken(w http.ResponseWriter, r *http.Request) {
 			"scope":         "inference:invoke",
 		})
 	}
+}
+
+// mintLocked advances the chain and returns the new pair. The caller holds mu.
+func (p *Portal) mintLocked() (string, string) {
+	for {
+		p.seq++
+		if !p.spent[fmt.Sprintf("drill-refresh-%d", p.seq)] {
+			break
+		}
+	}
+	p.access = fmt.Sprintf("drill-access-%d", p.seq)
+	p.refresh = fmt.Sprintf("drill-refresh-%d", p.seq)
+	return p.access, p.refresh
+}
+
+// serveDeviceCode is the code request: one code, one short human code, and an
+// interval short enough that a test does not wait.
+func (p *Portal) serveDeviceCode(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		answerError(w, http.StatusBadRequest, "invalid_request", "body is not a form")
+		return
+	}
+	if r.PostForm.Get("client_id") != "hermes-cli" {
+		answerError(w, http.StatusBadRequest, "invalid_request", "unknown client_id")
+		return
+	}
+	p.mu.Lock()
+	code, user := p.deviceCode, p.userCode
+	p.mu.Unlock()
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{
+		"device_code":               code,
+		"user_code":                 user,
+		"verification_uri":          "https://portal.invalid/device",
+		"verification_uri_complete": "https://portal.invalid/device?code=" + url.QueryEscape(user),
+		"expires_in":                900,
+		"interval":                  1,
+	})
+}
+
+// serveDevicePoll answers the RFC 8628 poll. The first devicePending requests are
+// authorization_pending, which is the state a login spends its time in; then the
+// human is treated as approved and the chain advances.
+func (p *Portal) serveDevicePoll(w http.ResponseWriter, r *http.Request) {
+	if r.PostForm.Get("client_id") != "hermes-cli" {
+		answerError(w, http.StatusBadRequest, "invalid_request", "unknown client_id")
+		return
+	}
+	p.mu.Lock()
+	if p.deviceDenied {
+		p.mu.Unlock()
+		answerError(w, http.StatusBadRequest, "access_denied", "the human refused the approval")
+		return
+	}
+	if r.PostForm.Get("device_code") != p.deviceCode {
+		p.mu.Unlock()
+		answerError(w, http.StatusBadRequest, "invalid_grant", "unknown device code")
+		return
+	}
+	if p.devicePolls < p.devicePending {
+		p.devicePolls++
+		p.mu.Unlock()
+		answerError(w, http.StatusBadRequest, "authorization_pending", "not approved yet")
+		return
+	}
+	access, refresh := p.mintLocked()
+	p.mu.Unlock()
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{
+		"access_token":  access,
+		"refresh_token": refresh,
+		"token_type":    "Bearer",
+		"expires_in":    3600,
+		"scope":         "inference:invoke",
+	})
 }
 
 func answerError(w http.ResponseWriter, status int, code, description string) {

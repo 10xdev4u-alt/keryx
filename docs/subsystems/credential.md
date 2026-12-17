@@ -115,6 +115,41 @@ where a restart re-POSTs a spent token. Row R's `500` arrives before rotation, s
 code cannot know for a status alone. A journal from a crashed run is 2, not 5: the drill cannot see a
 peer, and a live refresh and a dead one leave the same file.
 
+## Login
+
+`keryx login` is the second writer of the authority, and the only one that can put a credential where
+there was none. It never posts a refresh token and never touches the journal or the witness.
+
+**Device flow.** `POST {portal}/api/oauth/device/code`, form `client_id=hermes-cli&scope=inference:invoke`,
+answers `device_code`, `user_code`, `verification_uri`, `verification_uri_complete`, `expires_in`,
+`interval`. The poll is `POST /api/oauth/token` with
+`grant_type=urn:ietf:params:oauth:grant-type:device_code&client_id&device_code`. `authorization_pending`
+waits one interval; `slow_down` adds five seconds, as RFC 8628 requires; a 5xx or a transport failure is
+retried with a growing delay, because a device code is consumed only by a successful grant and the retry
+spends nothing. `expired_token` and `invalid_grant` exit 2, and `access_denied` exits 2. The interval
+has a one-second floor: a portal that asks to be polled in a tight loop is a portal that rate-limits.
+
+**`--paste` sends nothing.** It reads JSON from stdin and accepts two shapes: a whole `auth.json` (the
+`providers` key decides, so a document with both shapes keeps its other providers) or the token object
+the endpoint answers. Expiry is `expires_at`, else the access token's own `exp` claim, else
+`now+expires_in`; a grant with none of the three is refused, because inventing an expiry is the one
+thing a credential store must never do. A grant whose `scope` is present and does not include
+`inference:invoke` is refused: it would be stored and could not serve.
+
+**Store.** Under `auth.lock`, so a login and a refresh cannot interleave. An existing authority is the
+next epoch; an absent one is `Create` at epoch 1, with the directory made `0700`; an unreadable one is
+`ErrUnknown` and is **not** overwritten, because it is the evidence of what happened. `.bak` is the
+previous authority byte for byte. `agent_key` and `agent_key_expires_at` mirror the access token and
+its expiry, because Hermes and OpenCode read the mirror. A login does **not** write the witness: it
+lives in the daemon's state directory, which a login does not know, and the next refresh replaces it
+when the chain changes.
+
+Nothing in a login prints a token. The URI, the user code, the epoch and the expiry are the whole
+transcript, so the output can go into an issue. `--drill` is the only way `--portal-url` may name a
+loopback portal, and it is held to the same sandbox rule as the drill commands; without it a
+`--portal-url` must be https. The procedure is [docs/runbook/login.md](../runbook/login.md), and
+`make login-e2e` is its mechanical form against the stub.
+
 ## Invariants, one test each
 
 - No POST while a journal for the current credential is unresolved.
@@ -125,6 +160,9 @@ peer, and a live refresh and a dead one leave the same file.
 - An unparseable store is `unknown` and is **never overwritten**.
 - Restoring `.bak` reports `epoch_regressed` and refuses to POST (high-water epoch, not the file).
 - A reset after the POST is `unknown`, never "not sent"; only a dial failure clears the record.
+- A login over an existing authority is the next epoch, never a reset.
+- A login over an unreadable authority is refused and the file is unchanged.
+- A grant with no usable expiry, or a scope without `inference:invoke`, is refused.
 
 ## Failure vocabulary
 

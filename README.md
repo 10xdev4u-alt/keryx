@@ -3,9 +3,10 @@
 One binary that owns a Nous Portal credential and serves it to OpenCode as an
 OpenAI-compatible endpoint on loopback.
 
-**Status: plan accepted, M0 in progress.** No credential-handling code is written yet. That is
-deliberate: the stub portal and the crash drills land before anything that can spend a rotating
-token.
+**Status: M2 in progress.** `login` (device flow and `--paste`) and the crash drills are
+implemented and tested against the stub portal. `serve` is the next milestone. Nothing here has
+touched the live credential yet: the first rotation is a planned cutover with a rollback story, not
+an accident.
 
 ## Why this exists
 
@@ -25,7 +26,7 @@ The proxy is the easy part. Ownership is the product.
 ## Quick start (after M5)
 
 ```sh
-keryx login          # device flow; prints a URL + code, or serves a page
+keryx login          # device flow: prints a URL + code, or --paste an answer
 keryx serve          # 127.0.0.1:8686 — point OpenCode's baseURL here
 keryx status         # what is my state; never redeems
 keryx watch          # one screen, 1 Hz
@@ -39,8 +40,8 @@ keryx watch          # one screen, 1 Hz
 | [docs/plan/PLAN.md](docs/plan/PLAN.md) | the credential state machine and HTTP contract |
 | [docs/plan/UI.md](docs/plan/UI.md) | the three surfaces and their rules |
 | [docs/plan/GIT-PLAN.md](docs/plan/GIT-PLAN.md) | branches, commits, labels, milestones, PR flow |
-| [docs/runbook.md](docs/runbook.md) | the 2am page: six states, exact commands |
 | [docs/runbook/drill.md](docs/runbook/drill.md) | the crash drill: four kills, one control, and what each must leave behind |
+| [docs/runbook/login.md](docs/runbook/login.md) | re-login: when, the device flow, and `--paste` with no browser |
 | [docs/subsystems/credential.md](docs/subsystems/credential.md) | the truth model, linkable by line |
 | [AGENTS.md](AGENTS.md) | entry point for coding agents |
 | [LESSONS.md](LESSONS.md) | what escaped, and the rule that catches it |
@@ -52,4 +53,4 @@ The stored `access_token` is the inference bearer. Refresh tokens rotate. `keryx
 
 ## License
 
-MIT. Private repository until the plan is accepted.
+MIT.

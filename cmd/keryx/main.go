@@ -1,9 +1,8 @@
 // Command keryx owns one Nous Portal credential and serves it on loopback.
 //
-// The serving subcommands are still unimplemented: the stub portal and the
-// crash drills (M1) land before anything that can spend a rotating token.
-// `drill` is real, and it is how docs/runbook/drill.md kills the refresh at each
-// instant that costs a token.
+// `login` and `drill` are real. `login` is the only way to mint a credential;
+// `drill` is how docs/runbook/drill.md kills a refresh at each instant that
+// costs a token. The serving subcommands land in their own milestones.
 package main
 
 import (
@@ -27,14 +26,14 @@ usage:
   keryx drill   boot [--json]                    (docs/runbook/drill.md)
   keryx help
 
-Not implemented yet: login (M2), serve (M3), status and watch (M4).
+Not implemented yet: serve (M3), status and watch (M4).
 See docs/plan/PLAN.md §12 for the phase order.`
 
 func main() {
-	os.Exit(run(os.Args[1:], os.Stdout))
+	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }
 
-func run(args []string, out io.Writer) int {
+func run(args []string, in io.Reader, out, errOut io.Writer) int {
 	if len(args) == 0 {
 		fmt.Fprintln(out, usage)
 		return 0
@@ -47,9 +46,11 @@ func run(args []string, out io.Writer) int {
 		fmt.Fprintln(out, usage)
 		return 0
 	case "drill":
-		return runDrill(args[1:], out, os.Stderr)
-	case "login", "serve", "status", "watch":
-		fmt.Fprintf(out, "keryx %s: not implemented in M0 (see docs/plan/PLAN.md §12)\n", args[0])
+		return runDrill(args[1:], out, errOut)
+	case "login":
+		return runLogin(args[1:], in, out, errOut)
+	case "serve", "status", "watch":
+		fmt.Fprintf(out, "keryx %s: not implemented yet (see docs/plan/PLAN.md §12)\n", args[0])
 		return 4
 	default:
 		fmt.Fprintf(out, "keryx: unknown command %q\n\n%s\n", args[0], usage)

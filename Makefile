@@ -33,6 +33,13 @@ build:
 drill:
 	@GO='$(GO)' bash scripts/drill-e2e.sh
 
+# The mechanical form of docs/runbook/login.md: the device flow against the stub,
+# the --paste path with no request, and the refusals. Like `drill`, it is not part
+# of `check`: it mints a credential (a fake one, in a sandbox) and proves the
+# binary, not the package.
+login-e2e:
+	@GO='$(GO)' bash scripts/login-e2e.sh
+
 # Proves the flake still builds the binary this repository ships.
 nix-check:
 	nix flake check --print-build-logs
