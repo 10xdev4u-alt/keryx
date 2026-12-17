@@ -126,7 +126,8 @@ a loopback spelling it can see, and every dial refuses an address that resolves 
 unspecified address, a private range, or a link-local one. `127.1`, `0x7f.1` and a hosts entry are the
 spellings only the resolver knows; a local portal is what `--drill` is for. Behind an HTTPS proxy the
 check sees the proxy's address, which is the connection this process makes — so a login through a
-local or private proxy is refused too, and `HTTPS_PROXY` has to be unset for the override.
+local, private, unspecified or link-local proxy is refused too. Such a proxy has to be unset for an
+overridden portal, or replaced by one on a public address; a public proxy is accepted.
 
 `POST {portal}/api/oauth/device/code`, form `client_id=hermes-cli&scope=inference:invoke`,
 answers `device_code`, `user_code`, `verification_uri`, `verification_uri_complete`, `expires_in`,
