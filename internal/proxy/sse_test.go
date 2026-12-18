@@ -95,6 +95,8 @@ func TestSawDone(t *testing.T) {
 		{"prefix only", "data: [DO", false},
 		{"inside a value", "data: {\"t\":\"[DONE]\"}\n\n", false},
 		{"no data field", "[DONE]\n\n", false},
+		{"bare token without a newline", "data: [DONE]", false},
+		{"terminator then more text", "data: [DONE]x\n\n", false},
 		{"empty", "", false},
 	}
 	for _, c := range cases {
@@ -103,6 +105,87 @@ func TestSawDone(t *testing.T) {
 				t.Fatalf("sawDone(%q) = %v, want %v", c.tail, got, c.want)
 			}
 		})
+	}
+}
+
+func TestEndsDone(t *testing.T) {
+	cases := []struct {
+		name string
+		tail string
+		want bool
+	}{
+		{"complete line", "data: [DONE]\n\n", true},
+		{"bare token at EOF", "data: [DONE]", true},
+		{"bare crlf token at EOF", "data: [DONE]\r", true},
+		{"bare token with trailing spaces", "data: [DONE]  ", true},
+		{"bare prefix", "data: [DO", false},
+		{"continuation of a value", "x\n\n", false},
+		{"empty", "", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := endsDone([]byte(c.tail)); got != c.want {
+				t.Fatalf("endsDone(%q) = %v, want %v", c.tail, got, c.want)
+			}
+		})
+	}
+}
+
+func TestStreamDoesNotLatchAPartialLine(t *testing.T) {
+	w := &answerWriter{}
+	resp := eventStream([]byte("data: {\"a\":1}\n\ndata: [DONE]"), []byte("x\n\n"))
+	if _, err := new(Server).stream(w, resp); err != nil {
+		t.Fatal(err)
+	}
+	// `data: [DONE]x` is one line and not the terminator, however it was read.
+	want := "data: {\"a\":1}\n\ndata: [DONE]x\n\n" + string(doneFrame)
+	if got := w.buf.String(); got != want {
+		t.Fatalf("body = %q, want %q", got, want)
+	}
+}
+
+func TestStreamAcceptsABareTerminatorAtEOF(t *testing.T) {
+	const body = "data: {\"a\":1}\n\ndata: [DONE]"
+	w := &answerWriter{}
+	if _, err := new(Server).stream(w, eventStream([]byte(body))); err != nil {
+		t.Fatal(err)
+	}
+	if got := w.buf.String(); got != body {
+		t.Fatalf("body = %q, want the upstream's bytes unchanged", got)
+	}
+}
+
+func TestStreamSeesTerminatorBeyondTheWindowInOneRead(t *testing.T) {
+	// The terminator is more than a window away from the end of this read. A
+	// latch that only scans the last 64 bytes would append a second frame.
+	body := "data: {\"a\":1}\n\ndata: [DONE]\n\n" + strings.Repeat(": keepalive\n", 10)
+	w := &answerWriter{}
+	if _, err := new(Server).stream(w, eventStream([]byte(body))); err != nil {
+		t.Fatal(err)
+	}
+	if got := w.buf.String(); got != body {
+		t.Fatalf("body = %q, want the upstream's bytes unchanged", got)
+	}
+}
+
+func TestStreamTerminatorSplitAcrossThreeReads(t *testing.T) {
+	// The middle read is one byte, so the window shift is what carries the
+	// frame's start into the third read. The frame is complete but never
+	// appears whole in any single read.
+	chunks := [][]byte{
+		// Long enough that the window overflows on the next read, while the
+		// frame is still partial: only the shift keeps its start alive.
+		[]byte(strings.Repeat("y", 60) + "\ndata: [D"),
+		[]byte("O"),
+		[]byte("NE]\n\n"),
+	}
+	w := &answerWriter{}
+	if _, err := new(Server).stream(w, eventStream(chunks...)); err != nil {
+		t.Fatal(err)
+	}
+	want := strings.Repeat("y", 60) + "\ndata: [DONE]\n\n"
+	if got := w.buf.String(); got != want {
+		t.Fatalf("body = %q, want %q", got, want)
 	}
 }
 
