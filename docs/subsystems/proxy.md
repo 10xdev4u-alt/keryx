@@ -57,6 +57,19 @@ arrives on the right address; only the name in `Host` says who asked.
 - Response headers are filtered, not copied wholesale. `Origin` must match the request authority and
   `http`, or the request is refused before it reaches upstream.
 
+## 401
+
+A request is sent at most twice. On a 401 the proxy asks the credential for a token newer than the one
+the portal refused, and retries the same request once if it gets a different one. The credential
+decides whether a peer already rotated the token (nothing is redeemed) or a refresh is needed; the
+proxy cannot tell the cases apart, which is the point.
+
+If the credential returns the same token, no token, an error, or the retry is refused again, the
+portal's answer goes to the client unchanged. The first 401 body is closed without being read, and
+only when a retry is actually sent, because the retried answer replaces it. Reading it first would
+hand a portal that stalls its body the power to hang the retry; the cost is one connection not reused.
+A read-only token source leaves `Config.Rotator` nil and the 401 is forwarded as-is.
+
 ## Streaming
 
 A write loop that flushes after every read. Not `httputil.ReverseProxy`: its `FlushInterval: 0` and
@@ -95,5 +108,8 @@ detects that and appends the frame **only** on a clean EOF with no `[DONE]` seen
 - 50 concurrent 401s produce exactly one POST; the rest adopt and retry.
 - A stream that ends cleanly before `[DONE]` gets exactly one appended frame; a complete stream, and a
   cut stream (which reaches the client as a broken connection), get none.
+- A 401 is retried exactly once; a 401 whose token a peer already replaced is retried with the peer's
+  token (the credential decides that; cred's tests pin it); a refused retry goes to the client
+  unchanged.
 - A response body never appears in a log, a UI event, or an error.
 - `-race` clean with a refresh crossing a live stream.
