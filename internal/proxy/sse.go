@@ -38,25 +38,42 @@ func isEventStream(h http.Header) bool {
 	return strings.HasPrefix(ct, prefix)
 }
 
-// sawDone reports whether the remembered tail ends a complete `data: [DONE]`
-// line. Only a whole line counts: a prefix of the token, or `[DONE]` inside a
-// JSON value, is not the terminator and must not suppress the append.
-func sawDone(tail []byte) bool {
-	start := 0
-	for i := 0; i <= len(tail); i++ {
-		if i < len(tail) && tail[i] != '\n' {
-			continue
+// sawDone reports whether b holds a complete `data: [DONE]` line, meaning one
+// terminated by a newline. A trailing fragment without a newline is not a
+// complete line: the next read may continue it, and latching on the fragment
+// would silently drop the terminator that a short stream needs (`data: [DONE]x`
+// read in two pieces must not look finished).
+func sawDone(b []byte) bool {
+	for start := 0; start < len(b); {
+		i := bytes.IndexByte(b[start:], '\n')
+		if i < 0 {
+			return false // the rest is a partial line
 		}
-		line := bytes.TrimSuffix(tail[start:i], carriage)
-		start = i + 1
-		if !bytes.HasPrefix(line, dataField) {
-			continue
-		}
-		if bytes.Equal(bytes.TrimSpace(line[len(dataField):]), doneToken) {
+		if isDoneLine(bytes.TrimSuffix(b[start:start+i], carriage)) {
 			return true
 		}
+		start += i + 1
 	}
 	return false
+}
+
+// endsDone reports whether the stream's last line is a terminator even though
+// it was never newline-terminated. At EOF there is nothing left to continue it,
+// and appending a frame after a bare `data: [DONE]` would write the token
+// twice on one line.
+func endsDone(tail []byte) bool {
+	if sawDone(tail) {
+		return true
+	}
+	start := bytes.LastIndexByte(tail, '\n') + 1
+	return isDoneLine(bytes.TrimSuffix(tail[start:], carriage))
+}
+
+func isDoneLine(line []byte) bool {
+	if !bytes.HasPrefix(line, dataField) {
+		return false
+	}
+	return bytes.Equal(bytes.TrimSpace(line[len(dataField):]), doneToken)
 }
 
 // stream copies an event stream to the client as it arrives, flushing after
@@ -77,6 +94,11 @@ func (s *Server) stream(w http.ResponseWriter, resp *http.Response) (int64, erro
 	buf := make([]byte, 32<<10)
 	tail := make([]byte, doneWindow)
 	tailLen := 0
+	// A terminator can sit anywhere in a read, not only in its last 64 bytes.
+	// Scanning the whole read needs the previous window in front of it to
+	// finish a line that straddles the boundary, so the two are joined in one
+	// fixed buffer: no allocation per read, and no blind spot past the window.
+	joined := make([]byte, 0, doneWindow+len(buf))
 	done := false
 	var written int64
 	for {
@@ -93,13 +115,14 @@ func (s *Server) stream(w http.ResponseWriter, resp *http.Response) (int64, erro
 			if flusher != nil {
 				flusher.Flush()
 			}
-			tailLen = appendTail(tail, tailLen, buf[:n])
-			if !done && sawDone(tail[:tailLen]) {
-				done = true
+			if !done {
+				joined = append(append(joined[:0], tail[:tailLen]...), buf[:n]...)
+				done = sawDone(joined)
 			}
+			tailLen = appendTail(tail, tailLen, buf[:n])
 		}
 		if rerr == io.EOF {
-			if !done {
+			if !done && !endsDone(tail[:tailLen]) {
 				wn, werr := w.Write(doneFrame)
 				written += int64(wn)
 				if werr != nil {

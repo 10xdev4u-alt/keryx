@@ -93,6 +93,7 @@ detects that and appends the frame **only** on a clean EOF with no `[DONE]` seen
 ## Tests that define the subsystem
 
 - 50 concurrent 401s produce exactly one POST; the rest adopt and retry.
-- A stream cut before `[DONE]` gets exactly one appended frame; a complete stream gets none.
+- A stream that ends cleanly before `[DONE]` gets exactly one appended frame; a complete stream, and a
+  cut stream (which reaches the client as a broken connection), get none.
 - A response body never appears in a log, a UI event, or an error.
 - `-race` clean with a refresh crossing a live stream.
