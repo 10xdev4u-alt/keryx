@@ -266,6 +266,76 @@ func TestOnly401Refreshes(t *testing.T) {
 	}
 }
 
+// closeRecorder is a response body that remembers being closed. The refused
+// 401 body is the proxy's own client-side body, so only a direct call can see
+// whether it was closed.
+type closeRecorder struct {
+	closed bool
+}
+
+func (c *closeRecorder) Read([]byte) (int, error) { return 0, io.EOF }
+func (c *closeRecorder) Close() error             { c.closed = true; return nil }
+
+type cancelOnRefresh struct {
+	cancel context.CancelFunc
+}
+
+func (c *cancelOnRefresh) AccessToken(context.Context) (string, error) { return "tok-old", nil }
+func (c *cancelOnRefresh) Refresh(context.Context, string) (string, error) {
+	c.cancel()
+	return "", context.Canceled
+}
+
+func Test401BodyIsClosedWhenTheClientLeavesDuringRefresh(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	body := &closeRecorder{}
+	first := &http.Response{StatusCode: http.StatusUnauthorized, Header: http.Header{}, Body: body}
+	r := httptest.NewRequest("GET", "http://127.0.0.1:8686/v1/models", nil).WithContext(ctx)
+	s := &Server{rotator: &cancelOnRefresh{cancel: cancel}}
+
+	if got := s.retry401(httptest.NewRecorder(), r, nil, "tok-old", first); got != nil {
+		t.Fatal("a retry was attempted after the client left")
+	}
+	if !body.closed {
+		t.Fatal("the refused 401 body was left open with the client gone")
+	}
+}
+
+func Test401BodyIsClosedBeforeTheRetry(t *testing.T) {
+	p := newScriptedPortal(t, func(int) (int, string) { return http.StatusOK, `{"ok":true}` })
+	tokens := &rotatingStub{token: "tok-old", next: "tok-new"}
+	s := newScriptedServer(t, p, tokens, tokens)
+
+	body := &closeRecorder{}
+	first := &http.Response{StatusCode: http.StatusUnauthorized, Header: http.Header{}, Body: body}
+	r := httptest.NewRequest("POST", "http://127.0.0.1:8686/v1/chat/completions", strings.NewReader("x"))
+	got := s.retry401(httptest.NewRecorder(), r, []byte("x"), "tok-old", first)
+	if got == nil {
+		t.Fatal("no retry was attempted")
+	}
+	got.Body.Close()
+	if !body.closed {
+		t.Fatal("the refused 401 body was still open when the retry was sent")
+	}
+}
+
+func Test401WhitespaceTokenDoesNotRetry(t *testing.T) {
+	p := newScriptedPortal(t, func(int) (int, string) {
+		return http.StatusUnauthorized, `{"error":"revoked"}`
+	})
+	tokens := &rotatingStub{token: "tok-old", next: "tok-old "}
+	s := newScriptedServer(t, p, tokens, tokens)
+
+	w := do(s, request{method: "GET", target: "/v1/models"})
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", w.Code)
+	}
+	if p.count() != 1 {
+		t.Fatalf("the portal saw %d requests; a whitespace difference is the same token", p.count())
+	}
+}
+
 func Test401EmptyRefreshTokenDoesNotRetry(t *testing.T) {
 	p := newScriptedPortal(t, func(int) (int, string) {
 		return http.StatusUnauthorized, `{"error":"revoked"}`

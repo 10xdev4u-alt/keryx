@@ -107,7 +107,8 @@ detects that and appends the frame **only** on a clean EOF with no `[DONE]` seen
 - 50 concurrent 401s produce exactly one POST; the rest adopt and retry.
 - A stream that ends cleanly before `[DONE]` gets exactly one appended frame; a complete stream, and a
   cut stream (which reaches the client as a broken connection), get none.
-- A 401 is retried exactly once; a 401 already repaired by a peer is retried with the peer's token and
-  nothing is redeemed; a refused retry goes to the client unchanged.
+- A 401 is retried exactly once; a 401 whose token a peer already replaced is retried with the peer's
+  token (the credential decides that; cred's tests pin it); a refused retry goes to the client
+  unchanged.
 - A response body never appears in a log, a UI event, or an error.
 - `-race` clean with a refresh crossing a live stream.

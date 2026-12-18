@@ -54,6 +54,10 @@ type TokenRotator interface {
 	// another process already replaced that token, it returns the current one
 	// without redeeming anything; that decision belongs to the credential, and
 	// the proxy cannot tell the two cases apart — which is the point.
+	//
+	// The command passes the same credential to Tokens and Rotator, and the
+	// adapter asks for the 401 reason, never a forced rotation: force would
+	// redeem a token a peer already replaced.
 	Refresh(ctx context.Context, failed string) (string, error)
 }
 
@@ -313,11 +317,19 @@ func (s *Server) retry401(w http.ResponseWriter, r *http.Request, body []byte, f
 	next, err := s.rotator.Refresh(r.Context(), failed)
 	if err != nil {
 		if r.Context().Err() != nil {
+			// The client is gone, so the refused answer is nobody's. This
+			// return precedes forward's defer, and an unclosed body holds its
+			// upstream connection for the process's lifetime.
+			first.Body.Close()
 			return nil
 		}
 		s.logf("%s %s -> 401, refresh: %v", r.Method, r.URL.Path, err)
 		return first
 	}
+	// A bearer token cannot carry surrounding whitespace, so a difference
+	// that is only whitespace is no difference: retrying would send the same
+	// value on the wire and spend a request on an answer already known.
+	next = strings.TrimSpace(next)
 	if next == "" || next == failed {
 		s.logf("%s %s -> 401, the credential has no newer token", r.Method, r.URL.Path)
 		return first
