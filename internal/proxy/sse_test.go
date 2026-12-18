@@ -189,6 +189,28 @@ func TestStreamTerminatorSplitAcrossThreeReads(t *testing.T) {
 	}
 }
 
+func TestStreamTerminatorOneBytePerReadThenPings(t *testing.T) {
+	// The frame completes one byte per read, then twenty comment lines follow,
+	// also one byte per read. The latch can only see the frame if each read is
+	// joined with the window in front of it; a read that scans only itself
+	// forgets the terminator and appends a second one at EOF.
+	stream := "data: [DONE]\n\n" + strings.Repeat(": ping\n", 20)
+	chunks := make([][]byte, 0, len(stream))
+	for i := 0; i < len(stream); i++ {
+		chunks = append(chunks, []byte{stream[i]})
+	}
+	w := &answerWriter{}
+	if _, err := new(Server).stream(w, eventStream(chunks...)); err != nil {
+		t.Fatal(err)
+	}
+	if got := w.buf.String(); got != stream {
+		t.Fatalf("body = %q, want the upstream's bytes unchanged", got)
+	}
+	if got := strings.Count(w.buf.String(), "[DONE]"); got != 1 {
+		t.Fatalf("the terminator appears %d times, want 1", got)
+	}
+}
+
 func TestStreamKeepsACompleteStream(t *testing.T) {
 	const body = "data: {\"a\":1}\n\ndata: [DONE]\n\n"
 	w := &answerWriter{}
