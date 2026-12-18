@@ -62,12 +62,22 @@ arrives on the right address; only the name in `Host` says who asked.
 A write loop that flushes after every read. Not `httputil.ReverseProxy`: its `FlushInterval: 0` and
 `Content-Length` copying are both wrong for SSE.
 
+The streaming path is taken only for a `200` whose `Content-Type` is `text/event-stream`. Every other
+answer is a document and is copied whole: appending a frame to JSON would stop it being JSON.
+
+A cut stream reaches the client as a broken connection (or a body that does not end cleanly), not as a
+clean EOF. That failure is deliberate: a clean EOF is a complete-looking half answer, and the retry it
+provokes is the SDK's own fresh request. Do not "fix" the abort into a clean EOF to quiet retry noise.
+
 ## The `[DONE]` shim
 
 Some upstreams end a stream without the terminating `data: [DONE]` frame. A bounded rolling tail
 detects that and appends the frame **only** on a clean EOF with no `[DONE]` seen. Rules:
 
-- O(1) memory on arbitrarily long streams.
+- O(1) memory on arbitrarily long streams: one fixed 64-byte window (enough for a frame split across
+  two reads) and one boolean that latches once a complete `data: [DONE]` line has been seen.
+- Only a whole `data:` line counts. `[DONE]` inside a JSON value, or a truncated `data: [DO`, is not
+  the terminator and must not suppress the append.
 - Never append after an error, a client disconnect, or a non-200.
 - Never rewrite a frame; append one.
 

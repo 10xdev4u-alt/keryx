@@ -254,7 +254,17 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, body []byte, to
 
 	filteredResponse(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
-	n, copyErr := io.Copy(w, resp.Body)
+	// An event stream is copied as it arrives, because a completion that pauses
+	// between tokens must not wait for a buffer to fill. Every other answer is a
+	// document and is copied whole. The shim lives in the streaming path only:
+	// appending a frame to JSON would corrupt it.
+	var n int64
+	var copyErr error
+	if resp.StatusCode == http.StatusOK && isEventStream(resp.Header) {
+		n, copyErr = s.stream(w, resp)
+	} else {
+		n, copyErr = io.Copy(w, resp.Body)
+	}
 	if copyErr != nil {
 		s.logf("%s %s -> %d, body cut after %d bytes: %v", r.Method, r.URL.Path, resp.StatusCode, n, copyErr)
 		// The status is already on the wire, so the truncation cannot be told to
