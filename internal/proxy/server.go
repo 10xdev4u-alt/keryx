@@ -46,6 +46,17 @@ type AccessTokens interface {
 	AccessToken(ctx context.Context) (string, error)
 }
 
+// TokenRotator is the recovery half of the credential. It is separate from
+// AccessTokens so a read-only source is still a complete token source: the
+// proxy then forwards a 401 instead of pretending it can fix one.
+type TokenRotator interface {
+	// Refresh returns a token to retry with after failed was refused. When
+	// another process already replaced that token, it returns the current one
+	// without redeeming anything; that decision belongs to the credential, and
+	// the proxy cannot tell the two cases apart — which is the point.
+	Refresh(ctx context.Context, failed string) (string, error)
+}
+
 // Config is everything the server needs. Client and Logger have defaults;
 // Upstream, Addr and Tokens are required, because a proxy without any of them
 // is a request forwarder with no policy.
@@ -57,6 +68,10 @@ type Config struct {
 	Addr string
 	// Tokens supplies the access token a forwarded request carries.
 	Tokens AccessTokens
+	// Rotator recovers a 401 once. Default: nil, which means a 401 reaches the
+	// client as the portal sent it, because a read-only credential cannot fix
+	// one.
+	Rotator TokenRotator
 	// Client is the upstream client. Default: NewClient. A drill must pass
 	// NewDrillClient, or an exported HTTP proxy can receive the stub's traffic.
 	Client *http.Client
@@ -70,6 +85,7 @@ type Server struct {
 	upstream *url.URL
 	port     string
 	tokens   AccessTokens
+	rotator  TokenRotator
 	client   *http.Client
 	logger   *log.Logger
 }
@@ -121,6 +137,7 @@ func New(cfg Config) (*Server, error) {
 		upstream: cfg.Upstream,
 		port:     port,
 		tokens:   cfg.Tokens,
+		rotator:  cfg.Rotator,
 		client:   client,
 		logger:   logger,
 	}, nil
@@ -250,6 +267,17 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, body []byte, to
 		s.refuse(w, r, http.StatusBadGateway, "upstream_unavailable", "the portal could not be reached")
 		return
 	}
+	// A 401 is the one answer worth sending twice. The portal rejected the
+	// token before doing any work, so the request was not executed; another
+	// process may already have rotated the credential. At most one retry, and
+	// the credential decides whether the failed token is stale.
+	if resp.StatusCode == http.StatusUnauthorized && s.rotator != nil {
+		next := s.retry401(w, r, body, token, resp)
+		if next == nil {
+			return // the answer was already written, or the client is gone
+		}
+		resp = next
+	}
 	defer resp.Body.Close()
 
 	filteredResponse(w.Header(), resp.Header)
@@ -275,6 +303,48 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, body []byte, to
 		panic(http.ErrAbortHandler)
 	}
 	s.logf("%s %s -> %d, %d bytes", r.Method, r.URL.Path, resp.StatusCode, n)
+}
+
+// retry401 asks the credential for a token newer than the one the portal
+// refused, and sends the same request once more if it gets one. A refresh that
+// fails, or returns the same token, leaves the portal's 401 untouched: the
+// client learns the truth and a human runs `keryx login`.
+func (s *Server) retry401(w http.ResponseWriter, r *http.Request, body []byte, failed string, first *http.Response) *http.Response {
+	next, err := s.rotator.Refresh(r.Context(), failed)
+	if err != nil {
+		if r.Context().Err() != nil {
+			return nil
+		}
+		s.logf("%s %s -> 401, refresh: %v", r.Method, r.URL.Path, err)
+		return first
+	}
+	if next == "" || next == failed {
+		s.logf("%s %s -> 401, the credential has no newer token", r.Method, r.URL.Path)
+		return first
+	}
+	// The first answer's body is the portal's explanation of a 401 that no
+	// longer applies, and the retried answer is what the client gets. Drain
+	// what is already buffered so the connection can be reused, then close.
+	io.Copy(io.Discard, io.LimitReader(first.Body, 64<<10))
+	first.Body.Close()
+
+	req, err := s.upstreamRequest(r, body, next)
+	if err != nil {
+		s.logf("%s %s -> 502 build after refresh: %v", r.Method, r.URL.Path, err)
+		s.refuse(w, r, http.StatusBadGateway, "upstream_unavailable", "keryx could not build the upstream request")
+		return nil
+	}
+	resp, err := s.client.Do(req)
+	if err != nil {
+		if r.Context().Err() != nil {
+			return nil
+		}
+		s.logf("%s %s -> 502 after refresh: %v", r.Method, r.URL.Path, consequence(err))
+		s.refuse(w, r, http.StatusBadGateway, "upstream_unavailable", "the portal could not be reached")
+		return nil
+	}
+	s.logf("%s %s -> 401, retried once with a rotated token", r.Method, r.URL.Path)
+	return resp
 }
 
 // upstreamRequest builds the message that leaves this process. The client's
