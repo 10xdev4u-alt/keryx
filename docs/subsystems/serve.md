@@ -1,0 +1,122 @@
+# Serve subsystem
+
+Source: `cmd/keryx/serve.go`, `internal/owner/`. Plan: [PLAN.md §3–4, §7](../plan/PLAN.md).
+Claim: [ADR 0007](../adr/0007-owner-claim-is-flock.md).
+
+## Shape
+
+`keryx serve [--addr 127.0.0.1:8686]` is one process with two halves. The command owns everything
+stateful — the claim, the journal replay, the token read, the refresh — and the handler in
+`internal/proxy` owns none of it. The handler is the same value the tests drive; serve only binds it.
+
+`keryx` with no arguments still prints usage. The plan's `[serve]` default is deliberately not taken:
+a bare `keryx` in a terminal must not start a daemon that holds the claim and the port. The unit names
+the subcommand.
+
+## Boot order
+
+| # | Step | Failure |
+|---|---|---|
+| 1 | `--addr` names a loopback host | exit 4; nothing is created, claimed, or replayed |
+| 2 | claim `<state-dir>/owner.lock` | exit 3 when another keryx holds it |
+| 3 | read the authority once | exit 2, `run keryx login` |
+| 4 | `cred.ProveExclusion` on `auth.lock` | exit 4 for a filesystem without working `flock`; exit 5 while a peer refreshes |
+| 5 | `Replay()` the journal | exit 2 for a state a human must decide; exit 5 for a peer's lock |
+| 6 | bind `--addr` | exit 3 when the port is in use; otherwise 4 |
+| 7 | build the handler with the **bound** address | exit 4 |
+| 8 | serve until SIGINT/SIGTERM | exit 0 |
+
+The address check comes first so a daemon told to listen on `0.0.0.0` never creates a state directory
+on its way to refusing. The single read comes before the replay so a fresh machine gets "run `keryx
+login`" rather than an error about a lock inside a directory that does not exist yet.
+
+The handler is built from `ln.Addr()`, never from the configured string: `--addr 127.0.0.1:0` has no
+port until the kernel picks one, and the Host gate compares against the port that was actually bound.
+Passing the configured value would give a daemon that refuses every request it serves.
+
+## The owner claim
+
+One process per state directory. The claim is `flock(LOCK_EX|LOCK_NB)` on
+`<state-dir>/owner.lock`, held for the process's life; the kernel releases it on death. The file
+records the holder's pid, and that pid appears in the refusal message, but the pid is not the claim:
+a stale file is not an owner, and the next start succeeds. [ADR 0007](../adr/0007-owner-claim-is-flock.md)
+explains why this is not the plan's `O_EXCL` file.
+
+The loss is not fatal for a would-be second daemon: the refresh path has its own lock and journal, so
+two daemons would not redeem twice. What they would do is race the journal and the witness and leave
+no answer to "which one is running". The claim is taken before the replay for that reason: a losing
+process that replayed on its way out would be a second writer after all.
+
+The state directory is created `0700` by the claim. The authority stays where it is —
+`~/.hermes/auth.json` — because the claim is about the state, not the credential.
+
+## Serving the credential
+
+`diskCredential` reads `providers.nous` on **every** request. That is deliberate: during the 30-day
+coexistence Hermes can rotate `auth.json`, and a cached access token would keep presenting the spent
+one until the next restart. The read is a few kilobytes at most, once per request, and the token it
+returns is exactly what the proxy forwards.
+
+A read failure is the proxy's `503 credential_unavailable`; the daemon log carries the reason, and the
+client body points at the runbook. An expired token is **not** refused here: the portal will answer
+`401`, and the 401 path refreshes. The one exception is the unknown journal below.
+
+`Refresh` is the 401 half. It hands the refresher a context detached from the client with
+`context.WithoutCancel`, because a disconnect must cancel the answer, never a POST that may already
+have spent the token. The refresher's own bounds (30 s lock wait, 75 s POST) are the only deadline;
+detaching does not create an unbounded goroutine.
+
+## An unknown journal
+
+A `sent` journal for this credential's refresh chain means a POST may have been received and not
+answered. Boot keeps it, reports it, and serves the on-disk token if it is still valid. Nothing
+re-posts, on boot or on a 401.
+
+Once that token expires the daemon has nothing it may send and must not buy a refresh: the request
+gets `503 credential_unavailable`, with the runbook in the body. The check is per request, not a flag
+latched at boot: a peer rotation discards the journal while the process runs, and a latched
+"unknown" would keep answering `503` after the state healed.
+
+## Shutdown
+
+SIGINT and SIGTERM stop accepting, give in-flight requests ten seconds, then close what remains. A
+completion still running after ten seconds has had its time; a daemon restart is not a reason to hold
+the port.
+
+There is no read or write deadline on the server: a completion may think for minutes, and a deadline
+here would turn a slow model into a failure. `ReadHeaderTimeout` is ten seconds, which bounds only a
+client that opens a connection and stalls the request line.
+
+## Exit codes
+
+| Exit | Meaning |
+|---|---|
+| `0` | stopped by a signal |
+| `2` | no credential, an unreadable authority, a terminal refusal, an epoch regression, or a journal a human must resolve |
+| `3` | another keryx owns the state directory, or the port is already in use |
+| `4` | a non-loopback `--addr`, a filesystem without working `flock`, or a failed bind |
+| `5` | the authority lock was contended at boot, or the listener failed after it started |
+
+Exit 3 and 5 are restartable; the unit's `Restart=on-failure` handles 5 without a human. Exit 2 must
+not burn the restart budget, which is why `RestartPreventExitStatus=2` exists in the plan.
+
+## What is not here
+
+- The proactive refresh ticker (#52). Without it the first request after expiry pays the refresh;
+  the 401 path still makes that invisible to the client.
+- `/health` and the status surfaces (M4).
+- A stub-portal drill (`--drill`, #53). The tests drive `serve` directly with a temp authority and an
+  `httptest` upstream, so no flag exists that could point a bearer token at a host nobody vetted.
+
+## Tests that define the subsystem
+
+- A second serve in the same state directory exits 3 while the first keeps answering.
+- A killed owner (SIGKILL, no cleanup) does not block the next start; a stale pid file is not a claim.
+- The bound port, not `--addr 127.0.0.1:0`, is what the Host gate accepts.
+- The authority is read on every request, so a peer rewrite is served immediately and nothing is
+  redeemed.
+- An `answered` journal is applied before the port opens and the file is gone afterwards; a `sent`
+  journal is kept and never re-POSTed.
+- A client disconnect during a refresh still completes the refresh and writes the new authority.
+- An expired token with a `sent` journal is `503`, and the upstream sees no request at all.
+- `-race` clean while a server is starting, serving, and shutting down.

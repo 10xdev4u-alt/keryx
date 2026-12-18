@@ -3,10 +3,11 @@
 One binary that owns a Nous Portal credential and serves it to OpenCode as an
 OpenAI-compatible endpoint on loopback.
 
-**Status: M2 in progress.** `login` (device flow and `--paste`) and the crash drills are
-implemented and tested against the stub portal. `serve` is the next milestone. Nothing here has
-touched the live credential yet: the first rotation is a planned cutover with a rollback story, not
-an accident.
+**Status: M3, proxy complete.** `login` (device flow and `--paste`), the crash drills, and `serve`
+are implemented and tested against a stub portal: the daemon binds 8686, owns its state directory,
+replays a crashed refresh before the port opens, and serves one credential. The proactive refresh
+ticker (#52) is next. Nothing here has touched the live credential yet: the first rotation is a
+planned cutover with a rollback story, not an accident.
 
 ## Why this exists
 
@@ -43,6 +44,7 @@ keryx watch          # one screen, 1 Hz
 | [docs/runbook/drill.md](docs/runbook/drill.md) | the crash drill: four kills, one control, and what each must leave behind |
 | [docs/runbook/login.md](docs/runbook/login.md) | re-login: when, the device flow, and `--paste` with no browser |
 | [docs/subsystems/credential.md](docs/subsystems/credential.md) | the truth model, linkable by line |
+| [docs/subsystems/serve.md](docs/subsystems/serve.md) | boot order, the owner claim, exit codes |
 | [AGENTS.md](AGENTS.md) | entry point for coding agents |
 | [LESSONS.md](LESSONS.md) | what escaped, and the rule that catches it |
 

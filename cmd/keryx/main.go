@@ -1,8 +1,9 @@
 // Command keryx owns one Nous Portal credential and serves it on loopback.
 //
-// `login` and `drill` are real. `login` is the only way to mint a credential;
-// `drill` is how docs/runbook/drill.md kills a refresh at each instant that
-// costs a token. The serving subcommands land in their own milestones.
+// `login`, `serve` and `drill` are real. `login` is the only way to mint a
+// credential; `serve` is the one process that holds it; `drill` is how
+// docs/runbook/drill.md kills a refresh at each instant that costs a token.
+// `status` and `watch` land in M4.
 package main
 
 import (
@@ -26,7 +27,7 @@ usage:
   keryx drill   boot [--json]                    (docs/runbook/drill.md)
   keryx help
 
-Not implemented yet: serve (M3), status and watch (M4).
+Not implemented yet: status and watch (M4).
 See docs/plan/PLAN.md §12 for the phase order.`
 
 func main() {
@@ -49,7 +50,9 @@ func run(args []string, in io.Reader, out, errOut io.Writer) int {
 		return runDrill(args[1:], out, errOut)
 	case "login":
 		return runLogin(args[1:], in, out, errOut)
-	case "serve", "status", "watch":
+	case "serve":
+		return runServe(args[1:], out, errOut)
+	case "status", "watch":
 		fmt.Fprintf(out, "keryx %s: not implemented yet (see docs/plan/PLAN.md §12)\n", args[0])
 		return 4
 	default:

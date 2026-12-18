@@ -34,6 +34,38 @@ const endpoint = "/api/oauth/token"`)
 	}
 }
 
+// TestTheDaemonMayNotRedeem: cmd/keryx is not a test file, so the endpoint in
+// its production code is the second redeemer the rule exists for. serve reads
+// the token and calls the refresher; nothing in the command posts a refresh.
+func TestTheDaemonMayNotRedeem(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, filepath.Join("cmd", "keryx", "serve.go"), `package main
+const endpoint = "/api/oauth/token"`)
+	got, err := Scan(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Rule != RuleSecondRedeemer {
+		t.Fatalf("violations = %v, want one second-redeemer", got)
+	}
+}
+
+// TestAFakePortalMayNameTheEndpoint: a test that answers a refresh POST has to
+// recognize the path. The rule is about the shipping binary, and the file name
+// is the distinction it makes.
+func TestAFakePortalMayNameTheEndpoint(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, filepath.Join("cmd", "keryx", "serve_test.go"), `package main
+const endpoint = "/api/oauth/token"`)
+	got, err := Scan(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("violations = %v, want none in a _test.go", got)
+	}
+}
+
 func TestOwnerMayRedeem(t *testing.T) {
 	root := t.TempDir()
 	write(t, root, "internal/cred/refresh.go", `package cred

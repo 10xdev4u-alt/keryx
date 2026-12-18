@@ -1,0 +1,955 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/10xdev4u-alt/keryx/internal/cred"
+)
+
+// hit is one request a fake portal saw. It records the bearer and the refresh
+// header separately: a test about not refreshing must be able to say the token
+// endpoint was never touched.
+type hit struct {
+	path    string
+	auth    string
+	refresh string
+	body    string
+}
+
+type fakePortal struct {
+	mu      sync.Mutex
+	hits    []hit
+	status  int
+	refresh string
+}
+
+func (p *fakePortal) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	p.mu.Lock()
+	p.hits = append(p.hits, hit{
+		path:    r.URL.Path,
+		auth:    r.Header.Get("Authorization"),
+		refresh: r.Header.Get("x-nous-refresh-token"),
+		body:    string(body),
+	})
+	status, answer := p.status, p.refresh
+	p.mu.Unlock()
+
+	w.Header().Set("Content-Type", "application/json")
+	if r.URL.Path == "/api/oauth/token" {
+		if answer == "" {
+			answer = `{"access_token":"tok-refreshed","refresh_token":"rt-refreshed","expires_in":3600}`
+		}
+		w.WriteHeader(http.StatusOK)
+		io.WriteString(w, answer)
+		return
+	}
+	if status == 0 {
+		status = http.StatusOK
+	}
+	w.WriteHeader(status)
+	io.WriteString(w, `{"ok":true}`)
+}
+
+func (p *fakePortal) seen() []hit {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]hit(nil), p.hits...)
+}
+
+func (p *fakePortal) refreshPosts() int {
+	n := 0
+	for _, h := range p.seen() {
+		if h.path == "/api/oauth/token" {
+			n++
+		}
+	}
+	return n
+}
+
+// syncBuffer is a log sink the serving goroutine may write while the test reads
+// it under -race.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+type runningServe struct {
+	addr   string
+	cancel context.CancelFunc
+	done   chan int
+	errOut *syncBuffer
+}
+
+func startServe(t *testing.T, opt serveOptions) *runningServe {
+	t.Helper()
+	if opt.out == nil {
+		opt.out = io.Discard
+	}
+	buf := &syncBuffer{}
+	opt.errOut = buf
+	ctx, cancel := context.WithCancel(context.Background())
+	ready := make(chan string, 1)
+	opt.ready = func(addr string) { ready <- addr }
+	done := make(chan int, 1)
+	go func() { done <- serve(ctx, opt) }()
+
+	select {
+	case addr := <-ready:
+		return &runningServe{addr: addr, cancel: cancel, done: done, errOut: buf}
+	case code := <-done:
+		cancel()
+		t.Fatalf("serve exited %d before it was ready:\n%s", code, buf.String())
+	case <-time.After(10 * time.Second):
+		cancel()
+		t.Fatalf("serve never became ready:\n%s", buf.String())
+	}
+	return nil
+}
+
+func (s *runningServe) stop(t *testing.T) {
+	t.Helper()
+	s.cancel()
+	select {
+	case code := <-s.done:
+		if code != 0 {
+			t.Fatalf("serve exit = %d, want 0:\n%s", code, s.errOut.String())
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatalf("serve did not stop:\n%s", s.errOut.String())
+	}
+}
+
+func mustURL(t *testing.T, raw string) *url.URL {
+	t.Helper()
+	u, err := url.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return u
+}
+
+// writeAuthority writes the smallest valid authority. expires_at is RFC 3339,
+// which is what cred.Parse requires.
+func writeAuthority(t *testing.T, path, access, refresh string, expires time.Time) {
+	t.Helper()
+	doc := fmt.Sprintf(
+		`{"providers":{"nous":{"access_token":%q,"refresh_token":%q,"token_type":"Bearer","scope":"inference:invoke","expires_at":%q}}}`,
+		access, refresh, expires.UTC().Format(time.RFC3339))
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(doc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// rewriteAuthority replaces the file atomically, the way a peer's store does,
+// so a serving read sees one document or the other and never half of each.
+func rewriteAuthority(t *testing.T, path, access, refresh string, expires time.Time) {
+	t.Helper()
+	tmp := path + ".tmp"
+	writeAuthority(t, tmp, access, refresh, expires)
+	if err := os.Rename(tmp, path); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func do(t *testing.T, addr, method, path, body string) *http.Response {
+	t.Helper()
+	req, err := http.NewRequest(method, "http://"+addr+path, bytes.NewBufferString(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Timeout: 10 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { resp.Body.Close() })
+	return resp
+}
+
+func readAll(t *testing.T, r io.Reader) string {
+	t.Helper()
+	b, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func TestServeForwardsTheDiskToken(t *testing.T) {
+	portal := &fakePortal{}
+	upstream := httptest.NewServer(portal)
+	defer upstream.Close()
+
+	dir := t.TempDir()
+	auth := filepath.Join(dir, "home", ".hermes", "auth.json")
+	writeAuthority(t, auth, "tok-a", "rt-a", time.Now().Add(time.Hour))
+
+	s := startServe(t, serveOptions{
+		addr:     "127.0.0.1:0",
+		upstream: mustURL(t, upstream.URL),
+		authPath: auth,
+		stateDir: filepath.Join(dir, "state"),
+	})
+	defer s.stop(t)
+
+	resp := do(t, s.addr, "POST", "/v1/chat/completions", `{"model":"x"}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", resp.StatusCode, readAll(t, resp.Body))
+	}
+	seen := portal.seen()
+	if len(seen) != 1 {
+		t.Fatalf("the portal saw %d requests, want 1", len(seen))
+	}
+	if seen[0].auth != "Bearer tok-a" {
+		t.Fatalf("authorization = %q, want the disk token", seen[0].auth)
+	}
+	if seen[0].body != `{"model":"x"}` {
+		t.Fatalf("body = %q", seen[0].body)
+	}
+}
+
+// TestServeBindsThePortItGates: the proxy's Host gate compares against the port
+// the kernel chose, not the :0 in --addr. If serve passed the configured string,
+// every request would be refused with host_not_allowed.
+func TestServeBindsThePortItGates(t *testing.T) {
+	portal := &fakePortal{}
+	upstream := httptest.NewServer(portal)
+	defer upstream.Close()
+
+	dir := t.TempDir()
+	auth := filepath.Join(dir, ".hermes", "auth.json")
+	writeAuthority(t, auth, "tok-a", "rt-a", time.Now().Add(time.Hour))
+
+	s := startServe(t, serveOptions{
+		addr: "127.0.0.1:0", upstream: mustURL(t, upstream.URL),
+		authPath: auth, stateDir: filepath.Join(dir, "state"),
+	})
+	defer s.stop(t)
+
+	if _, port, err := net.SplitHostPort(s.addr); err != nil || port == "0" || port == "" {
+		t.Fatalf("bound address = %q, want a real port", s.addr)
+	}
+	resp := do(t, s.addr, "GET", "/v1/models", "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", resp.StatusCode, readAll(t, resp.Body))
+	}
+}
+
+func TestServeRefusesASecondOwner(t *testing.T) {
+	portal := &fakePortal{}
+	upstream := httptest.NewServer(portal)
+	defer upstream.Close()
+
+	dir := t.TempDir()
+	auth := filepath.Join(dir, ".hermes", "auth.json")
+	writeAuthority(t, auth, "tok-a", "rt-a", time.Now().Add(time.Hour))
+	state := filepath.Join(dir, "state")
+
+	first := startServe(t, serveOptions{
+		addr: "127.0.0.1:0", upstream: mustURL(t, upstream.URL),
+		authPath: auth, stateDir: state,
+	})
+	defer first.stop(t)
+
+	// The second command runs asynchronously and is expected to return at once.
+	// The timeout matters for the mutant: a serve that forgets the claim would
+	// start a second daemon and block here instead of failing a comparison.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errOut := &syncBuffer{}
+	codec := make(chan int, 1)
+	go func() {
+		codec <- serve(ctx, serveOptions{
+			addr: "127.0.0.1:0", upstream: mustURL(t, upstream.URL),
+			authPath: auth, stateDir: state,
+			out: io.Discard, errOut: errOut,
+		})
+	}()
+	select {
+	case code := <-codec:
+		if code != 3 {
+			t.Fatalf("second serve exit = %d, want 3:\n%s", code, errOut.String())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("the second serve did not refuse an owned state directory:\n%s", errOut.String())
+	}
+	if !bytes.Contains([]byte(errOut.String()), []byte("owns")) {
+		t.Fatalf("refusal = %q, want the owner named", errOut.String())
+	}
+	resp := do(t, first.addr, "GET", "/v1/models", "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("the first daemon stopped answering: %d", resp.StatusCode)
+	}
+}
+
+// TestServeReadsTheAuthorityOnEveryRequest: during the 30-day coexistence Hermes
+// can rotate auth.json. A cached token would keep presenting the spent one until
+// a restart; a disk read sees the peer immediately and redeems nothing.
+func TestServeReadsTheAuthorityOnEveryRequest(t *testing.T) {
+	portal := &fakePortal{}
+	upstream := httptest.NewServer(portal)
+	defer upstream.Close()
+
+	dir := t.TempDir()
+	auth := filepath.Join(dir, ".hermes", "auth.json")
+	writeAuthority(t, auth, "tok-a", "rt-a", time.Now().Add(time.Hour))
+
+	s := startServe(t, serveOptions{
+		addr: "127.0.0.1:0", upstream: mustURL(t, upstream.URL),
+		authPath: auth, stateDir: filepath.Join(dir, "state"),
+	})
+	defer s.stop(t)
+
+	if resp := do(t, s.addr, "GET", "/v1/models", ""); resp.StatusCode != http.StatusOK {
+		t.Fatalf("first request: %d", resp.StatusCode)
+	}
+	rewriteAuthority(t, auth, "tok-peer", "rt-peer", time.Now().Add(time.Hour))
+	if resp := do(t, s.addr, "GET", "/v1/models", ""); resp.StatusCode != http.StatusOK {
+		t.Fatalf("second request: %d", resp.StatusCode)
+	}
+
+	seen := portal.seen()
+	if len(seen) != 2 {
+		t.Fatalf("the portal saw %d requests, want 2", len(seen))
+	}
+	if seen[0].auth != "Bearer tok-a" {
+		t.Fatalf("first authorization = %q", seen[0].auth)
+	}
+	if seen[1].auth != "Bearer tok-peer" {
+		t.Fatalf("second authorization = %q, want the peer's token", seen[1].auth)
+	}
+	if portal.refreshPosts() != 0 {
+		t.Fatalf("a peer rotation was refreshed instead of adopted: %d POSTs", portal.refreshPosts())
+	}
+}
+
+func TestServeReplaysAJournalAtBoot(t *testing.T) {
+	portal := &fakePortal{}
+	upstream := httptest.NewServer(portal)
+	defer upstream.Close()
+
+	dir := t.TempDir()
+	auth := filepath.Join(dir, ".hermes", "auth.json")
+	state := filepath.Join(dir, "state")
+	writeAuthority(t, auth, "tok-a", "rt-a", time.Now().Add(time.Hour))
+	writeJournal(t, state, cred.Journal{
+		Phase:              cred.PhaseAnswered,
+		Epoch:              0,
+		SentAt:             time.Now().Add(-time.Minute),
+		AnsweredAt:         time.Now().Add(-time.Minute),
+		RefreshFingerprint: cred.Fingerprint("rt-a"),
+		Status:             http.StatusOK,
+		Body:               `{"access_token":"tok-replayed","refresh_token":"rt-b","expires_in":3600}`,
+	})
+
+	s := startServe(t, serveOptions{
+		addr: "127.0.0.1:0", upstream: mustURL(t, upstream.URL),
+		authPath: auth, stateDir: state,
+	})
+	defer s.stop(t)
+
+	stored, err := cred.Read(auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.AccessToken != "tok-replayed" {
+		t.Fatalf("access token = %q, want the replayed answer", stored.AccessToken)
+	}
+	if !stored.EpochSet || stored.Epoch != 1 {
+		t.Fatalf("epoch = %d (set %v), want 1", stored.Epoch, stored.EpochSet)
+	}
+	if _, ok, err := cred.ReadJournal(cred.JournalPath(state)); err != nil || ok {
+		t.Fatalf("journal still present after replay: ok=%v err=%v", ok, err)
+	}
+
+	if resp := do(t, s.addr, "GET", "/v1/models", ""); resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	seen := portal.seen()
+	if len(seen) != 1 || seen[0].auth != "Bearer tok-replayed" {
+		t.Fatalf("portal saw %+v, want one request with the replayed token", seen)
+	}
+	if portal.refreshPosts() != 0 {
+		t.Fatalf("replay POSTed %d times", portal.refreshPosts())
+	}
+}
+
+func TestServeKeepsASentJournalAndServes(t *testing.T) {
+	portal := &fakePortal{}
+	upstream := httptest.NewServer(portal)
+	defer upstream.Close()
+
+	dir := t.TempDir()
+	auth := filepath.Join(dir, ".hermes", "auth.json")
+	state := filepath.Join(dir, "state")
+	writeAuthority(t, auth, "tok-a", "rt-a", time.Now().Add(time.Hour))
+	writeJournal(t, state, cred.Journal{
+		Phase:              cred.PhaseSent,
+		Epoch:              0,
+		SentAt:             time.Now().Add(-time.Minute),
+		RefreshFingerprint: cred.Fingerprint("rt-a"),
+	})
+
+	s := startServe(t, serveOptions{
+		addr: "127.0.0.1:0", upstream: mustURL(t, upstream.URL),
+		authPath: auth, stateDir: state,
+	})
+	defer s.stop(t)
+
+	if resp := do(t, s.addr, "GET", "/v1/models", ""); resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want the unexpired token served", resp.StatusCode)
+	}
+	if portal.refreshPosts() != 0 {
+		t.Fatalf("a sent journal was re-POSTed")
+	}
+	if _, ok, err := cred.ReadJournal(cred.JournalPath(state)); err != nil || !ok {
+		t.Fatalf("the sent journal was removed: ok=%v err=%v", ok, err)
+	}
+}
+
+func TestServeUnknownJournalAndExpiredTokenIs503(t *testing.T) {
+	portal := &fakePortal{}
+	upstream := httptest.NewServer(portal)
+	defer upstream.Close()
+
+	dir := t.TempDir()
+	auth := filepath.Join(dir, ".hermes", "auth.json")
+	state := filepath.Join(dir, "state")
+	writeAuthority(t, auth, "tok-old", "rt-a", time.Now().Add(-time.Minute))
+	writeJournal(t, state, cred.Journal{
+		Phase:              cred.PhaseSent,
+		Epoch:              0,
+		SentAt:             time.Now().Add(-time.Hour),
+		RefreshFingerprint: cred.Fingerprint("rt-a"),
+	})
+
+	s := startServe(t, serveOptions{
+		addr: "127.0.0.1:0", upstream: mustURL(t, upstream.URL),
+		authPath: auth, stateDir: state,
+	})
+	defer s.stop(t)
+
+	resp := do(t, s.addr, "GET", "/v1/models", "")
+	body := readAll(t, resp.Body)
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503: %s", resp.StatusCode, body)
+	}
+	if !bytes.Contains([]byte(body), []byte("credential_unavailable")) {
+		t.Fatalf("body = %q, want the credential refusal", body)
+	}
+	if len(portal.seen()) != 0 {
+		t.Fatalf("the portal saw %d requests; an expired token with a journal must not leave this process", len(portal.seen()))
+	}
+}
+
+func TestServeRefreshSurvivesClientDisconnect(t *testing.T) {
+	portal := &fakePortal{}
+	upstream := httptest.NewServer(portal)
+	defer upstream.Close()
+
+	dir := t.TempDir()
+	auth := filepath.Join(dir, ".hermes", "auth.json")
+	state := filepath.Join(dir, "state")
+	writeAuthority(t, auth, "tok-a", "rt-a", time.Now().Add(time.Hour))
+
+	source := &diskCredential{
+		authPath: auth,
+		stateDir: state,
+		now:      time.Now,
+		refresher: &cred.Refresher{
+			AuthPath:  auth,
+			StateDir:  state,
+			PortalURL: upstream.URL,
+		},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // the client hung up before the credential was asked
+
+	token, err := source.Refresh(ctx, "tok-a")
+	if err != nil {
+		t.Fatalf("a client disconnect cancelled the refresh: %v", err)
+	}
+	if token != "tok-refreshed" {
+		t.Fatalf("token = %q, want the refreshed one", token)
+	}
+	stored, err := cred.Read(auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.AccessToken != "tok-refreshed" {
+		t.Fatalf("the authority carries %q, want the refreshed token", stored.AccessToken)
+	}
+	seen := portal.seen()
+	if len(seen) != 1 || seen[0].path != "/api/oauth/token" {
+		t.Fatalf("portal saw %+v, want exactly one refresh POST", seen)
+	}
+	if seen[0].refresh != "rt-a" {
+		t.Fatalf("refresh header = %q, want the disk token", seen[0].refresh)
+	}
+	if _, ok, err := cred.ReadJournal(cred.JournalPath(state)); err != nil || ok {
+		t.Fatalf("journal left behind: ok=%v err=%v", ok, err)
+	}
+}
+
+func TestServeRefusesANonLoopbackAddress(t *testing.T) {
+	dir := t.TempDir()
+	auth := filepath.Join(dir, ".hermes", "auth.json")
+	writeAuthority(t, auth, "tok-a", "rt-a", time.Now().Add(time.Hour))
+
+	var errOut bytes.Buffer
+	code := serve(context.Background(), serveOptions{
+		addr: "0.0.0.0:0", upstream: mustURL(t, "http://127.0.0.1:1"),
+		authPath: auth, stateDir: filepath.Join(dir, "state"),
+		out: io.Discard, errOut: &errOut,
+	})
+	if code != 4 {
+		t.Fatalf("exit = %d, want 4:\n%s", code, errOut.String())
+	}
+	if !bytes.Contains(errOut.Bytes(), []byte("not loopback")) {
+		t.Fatalf("output = %q", errOut.String())
+	}
+}
+
+func TestServeRefusesAPortAlreadyInUse(t *testing.T) {
+	// The listener occupies the port; serve's own bind is the failure under
+	// test, so this socket stays open for the whole test.
+	occupied, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer occupied.Close()
+
+	dir := t.TempDir()
+	auth := filepath.Join(dir, ".hermes", "auth.json")
+	writeAuthority(t, auth, "tok-a", "rt-a", time.Now().Add(time.Hour))
+
+	var errOut bytes.Buffer
+	code := serve(context.Background(), serveOptions{
+		addr: occupied.Addr().String(), upstream: mustURL(t, "http://127.0.0.1:1"),
+		authPath: auth, stateDir: filepath.Join(dir, "state"),
+		out: io.Discard, errOut: &errOut,
+	})
+	if code != 3 {
+		t.Fatalf("exit = %d, want 3:\n%s", code, errOut.String())
+	}
+}
+
+func TestServeWithoutACredentialIsExit2(t *testing.T) {
+	dir := t.TempDir()
+	var errOut bytes.Buffer
+	code := serve(context.Background(), serveOptions{
+		addr: "127.0.0.1:0", upstream: mustURL(t, "http://127.0.0.1:1"),
+		authPath: filepath.Join(dir, ".hermes", "auth.json"),
+		stateDir: filepath.Join(dir, "state"),
+		out:      io.Discard, errOut: &errOut,
+	})
+	if code != 2 {
+		t.Fatalf("exit = %d, want 2:\n%s", code, errOut.String())
+	}
+	if !bytes.Contains(errOut.Bytes(), []byte("keryx login")) {
+		t.Fatalf("output = %q, want the login hint", errOut.String())
+	}
+}
+
+func writeJournal(t *testing.T, stateDir string, j cred.Journal) {
+	t.Helper()
+	if err := cred.WriteJournal(cred.JournalPath(stateDir), j); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestRunServeWithoutAnAuthority: the command resolves ~/.hermes/auth.json and
+// the state directory itself. A fresh home must exit 2 with the login hint, not
+// create anything and not hold the port.
+func TestRunServeWithoutAnAuthority(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("KERYX_STATE_DIR", filepath.Join(home, ".local", "state", "keryx"))
+	var errOut bytes.Buffer
+	code := runServe([]string{"--addr", "127.0.0.1:0"}, io.Discard, &errOut)
+	if code != 2 {
+		t.Fatalf("exit = %d, want 2:\n%s", code, errOut.String())
+	}
+	if !bytes.Contains(errOut.Bytes(), []byte("keryx login")) {
+		t.Fatalf("output = %q, want the login hint", errOut.String())
+	}
+	if _, err := os.Stat(filepath.Join(home, ".hermes")); !os.IsNotExist(err) {
+		t.Fatalf("serve created ~/.hermes before there was a credential: %v", err)
+	}
+}
+
+func TestLockExitDistinguishesAPeerFromAFilesystem(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want int
+	}{
+		{"peer holds the lock", fmt.Errorf("boot: %w", cred.ErrLocked), 5},
+		{"the lock file was replaced", fmt.Errorf("boot: %w", cred.ErrLockReplaced), 5},
+		{"flock excludes nobody", fmt.Errorf("boot: %w", cred.ErrNoLock), 4},
+		{"unsupported platform", fmt.Errorf("boot: %w", cred.ErrUnsupported), 4},
+		{"an unclassified failure", errors.New("open: permission denied"), 4},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := lockExit(tc.err); got != tc.want {
+				t.Fatalf("lockExit(%v) = %d, want %d", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestServeRefusesACorruptJournal: an unreadable journal is the one state where
+// boot cannot know whether a POST was accepted. Guessing "no" is the mistake that
+// spends the token twice, so the daemon does not start.
+func TestServeRefusesACorruptJournal(t *testing.T) {
+	dir := t.TempDir()
+	auth := filepath.Join(dir, ".hermes", "auth.json")
+	state := filepath.Join(dir, "state")
+	writeAuthority(t, auth, "tok-a", "rt-a", time.Now().Add(time.Hour))
+	if err := os.MkdirAll(state, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cred.JournalPath(state), []byte("not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var errOut bytes.Buffer
+	code := serve(context.Background(), serveOptions{
+		addr: "127.0.0.1:0", upstream: mustURL(t, "http://127.0.0.1:1"),
+		authPath: auth, stateDir: state,
+		out: io.Discard, errOut: &errOut,
+	})
+	if code != 2 {
+		t.Fatalf("exit = %d, want 2:\n%s", code, errOut.String())
+	}
+	if !bytes.Contains(errOut.Bytes(), []byte("cannot be read with confidence")) {
+		t.Fatalf("output = %q", errOut.String())
+	}
+}
+
+// TestRunServeWithoutAHome: with no $HOME there is no authority path to build, so
+// the command must say so rather than serve something derived from a guess.
+func TestRunServeWithoutAHome(t *testing.T) {
+	t.Setenv("HOME", "")
+	var errOut bytes.Buffer
+	if code := runServe([]string{"--addr", "127.0.0.1:0"}, io.Discard, &errOut); code != 4 {
+		t.Fatalf("exit = %d, want 4:\n%s", code, errOut.String())
+	}
+	if errOut.Len() == 0 {
+		t.Fatal("no explanation for a missing home directory")
+	}
+}
+
+// TestServeRefusesACorruptAuthority: a file that does not parse is not "log in
+// again". Overwriting it would destroy the evidence of what happened, and serve
+// cannot know which grant it would be serving, so it exits 2 and points at the
+// runbook a human follows.
+func TestServeRefusesACorruptAuthority(t *testing.T) {
+	dir := t.TempDir()
+	auth := filepath.Join(dir, ".hermes", "auth.json")
+	if err := os.MkdirAll(filepath.Dir(auth), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(auth, []byte(`{"providers":{"nous":`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var errOut bytes.Buffer
+	code := serve(context.Background(), serveOptions{
+		addr: "127.0.0.1:0", upstream: mustURL(t, "http://127.0.0.1:1"),
+		authPath: auth, stateDir: filepath.Join(dir, "state"),
+		out: io.Discard, errOut: &errOut,
+	})
+	if code != 2 {
+		t.Fatalf("exit = %d, want 2:\n%s", code, errOut.String())
+	}
+	if !bytes.Contains(errOut.Bytes(), []byte("cannot be read with confidence")) {
+		t.Fatalf("output = %q, want the unreadable-authority hint", errOut.String())
+	}
+	if !bytes.Contains(errOut.Bytes(), []byte("docs/runbook/login.md")) {
+		t.Fatalf("output = %q, want the runbook", errOut.String())
+	}
+}
+
+// TestServeStopsWhenAPeerHoldsTheAuthLock: ProveExclusion is only safety if the
+// lock excludes someone. While a peer refreshes, serve must not boot and assume
+// the lock is its own; exit 5 says "restart", and the unit does.
+func TestServeStopsWhenAPeerHoldsTheAuthLock(t *testing.T) {
+	dir := t.TempDir()
+	auth := filepath.Join(dir, ".hermes", "auth.json")
+	writeAuthority(t, auth, "tok-a", "rt-a", time.Now().Add(time.Hour))
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	peerDone := make(chan error, 1)
+	go func() {
+		peerDone <- cred.WithAuthLock(auth, 0, func() error {
+			close(started)
+			<-release
+			return nil
+		})
+	}()
+	<-started
+	defer func() {
+		close(release)
+		if err := <-peerDone; err != nil {
+			t.Errorf("peer lock: %v", err)
+		}
+	}()
+
+	// A peer-owned lock is refused by the exclusion proof, which tries once. A
+	// serve that skipped the proof would wait out the refresher's 30-second lock
+	// timeout instead, so the bound is what distinguishes "the lock excludes
+	// someone" from "boots anyway and learns the same thing later".
+	start := time.Now()
+	var errOut bytes.Buffer
+	code := serve(context.Background(), serveOptions{
+		addr: "127.0.0.1:0", upstream: mustURL(t, "http://127.0.0.1:1"),
+		authPath: auth, stateDir: filepath.Join(dir, "state"),
+		out: io.Discard, errOut: &errOut,
+	})
+	elapsed := time.Since(start)
+	if code != 5 {
+		t.Fatalf("exit = %d, want 5 while a peer refreshes:\n%s", code, errOut.String())
+	}
+	if elapsed > 5*time.Second {
+		t.Fatalf("a peer-owned lock took %s to refuse; the exclusion proof is what refuses it", elapsed)
+	}
+	if !bytes.Contains(errOut.Bytes(), []byte("another owner is refreshing")) {
+		t.Fatalf("output = %q, want the restart hint", errOut.String())
+	}
+}
+
+// TestServeStopsOnATerminalJournal: a replayed answer the portal rejected is a
+// sign-in, not a retry. Serving a credential the portal has already refused turns
+// one clear 401 into a wall of them.
+func TestServeStopsOnATerminalJournal(t *testing.T) {
+	dir := t.TempDir()
+	auth := filepath.Join(dir, ".hermes", "auth.json")
+	state := filepath.Join(dir, "state")
+	writeAuthority(t, auth, "tok-a", "rt-a", time.Now().Add(time.Hour))
+	writeJournal(t, state, cred.Journal{
+		Phase:              cred.PhaseAnswered,
+		Epoch:              0,
+		SentAt:             time.Now().Add(-time.Minute),
+		AnsweredAt:         time.Now().Add(-time.Minute),
+		RefreshFingerprint: cred.Fingerprint("rt-a"),
+		Status:             http.StatusUnauthorized,
+		Body:               `{"error":"invalid_grant","error_description":"refresh token revoked"}`,
+	})
+
+	var errOut bytes.Buffer
+	code := serve(context.Background(), serveOptions{
+		addr: "127.0.0.1:0", upstream: mustURL(t, "http://127.0.0.1:1"),
+		authPath: auth, stateDir: state,
+		out: io.Discard, errOut: &errOut,
+	})
+	if code != 2 {
+		t.Fatalf("exit = %d, want 2:\n%s", code, errOut.String())
+	}
+	if !bytes.Contains(errOut.Bytes(), []byte("run `keryx login`")) {
+		t.Fatalf("output = %q, want the login hint", errOut.String())
+	}
+}
+
+// TestServeReplies503WhenTheAuthorityDisappears: the file is read per request, so
+// a peer that removes it is seen immediately. The daemon keeps its claim and its
+// port; it simply has nothing to send.
+func TestServeReplies503WhenTheAuthorityDisappears(t *testing.T) {
+	portal := &fakePortal{}
+	upstream := httptest.NewServer(portal)
+	defer upstream.Close()
+
+	dir := t.TempDir()
+	auth := filepath.Join(dir, ".hermes", "auth.json")
+	writeAuthority(t, auth, "tok-a", "rt-a", time.Now().Add(time.Hour))
+
+	s := startServe(t, serveOptions{
+		addr: "127.0.0.1:0", upstream: mustURL(t, upstream.URL),
+		authPath: auth, stateDir: filepath.Join(dir, "state"),
+	})
+	defer s.stop(t)
+
+	if resp := do(t, s.addr, "GET", "/v1/models", ""); resp.StatusCode != http.StatusOK {
+		t.Fatalf("first request: %d", resp.StatusCode)
+	}
+	if err := os.Remove(auth); err != nil {
+		t.Fatal(err)
+	}
+	resp := do(t, s.addr, "GET", "/v1/models", "")
+	body := readAll(t, resp.Body)
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503: %s", resp.StatusCode, body)
+	}
+	if !bytes.Contains([]byte(body), []byte(`"credential_unavailable"`)) {
+		t.Fatalf("body = %q, want the credential refusal", body)
+	}
+	if len(portal.seen()) != 1 {
+		t.Fatalf("the portal saw %d requests; a missing authority must never be sent", len(portal.seen()))
+	}
+}
+
+// TestServeForwardsThe401WhenARefreshFails: when the refresh cannot mint a token,
+// the client gets the portal's own refusal rather than a keryx-shaped guess, and
+// nothing half-written lands in the authority.
+func TestServeForwardsThe401WhenARefreshFails(t *testing.T) {
+	portal := &fakePortal{status: http.StatusUnauthorized, refresh: `{"error":"server_error"}`}
+	upstream := httptest.NewServer(portal)
+	defer upstream.Close()
+
+	dir := t.TempDir()
+	auth := filepath.Join(dir, ".hermes", "auth.json")
+	writeAuthority(t, auth, "tok-a", "rt-a", time.Now().Add(time.Hour))
+
+	s := startServe(t, serveOptions{
+		addr: "127.0.0.1:0", upstream: mustURL(t, upstream.URL),
+		authPath: auth, stateDir: filepath.Join(dir, "state"),
+	})
+	defer s.stop(t)
+
+	resp := do(t, s.addr, "GET", "/v1/models", "")
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want the portal's 401", resp.StatusCode)
+	}
+	stored, err := cred.Read(auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.AccessToken != "tok-a" {
+		t.Fatalf("access token = %q; a failed refresh must not write a credential", stored.AccessToken)
+	}
+	if portal.refreshPosts() != 1 {
+		t.Fatalf("refresh POSTs = %d, want exactly 1", portal.refreshPosts())
+	}
+}
+
+// TestServeDoesNotRefreshOverACorruptJournal: a journal that appears while the
+// daemon is running is read by the refresh path, not only at boot. A corrupt one
+// there means "the last POST is unknown", so the 401 is forwarded and nothing is
+// re-posted; guessing would spend the single-use token twice.
+func TestServeDoesNotRefreshOverACorruptJournal(t *testing.T) {
+	portal := &fakePortal{status: http.StatusUnauthorized}
+	upstream := httptest.NewServer(portal)
+	defer upstream.Close()
+
+	dir := t.TempDir()
+	auth := filepath.Join(dir, ".hermes", "auth.json")
+	state := filepath.Join(dir, "state")
+	// Expired, with no journal at boot: the 401 path is what this covers.
+	writeAuthority(t, auth, "tok-old", "rt-a", time.Now().Add(-time.Minute))
+
+	s := startServe(t, serveOptions{
+		addr: "127.0.0.1:0", upstream: mustURL(t, upstream.URL),
+		authPath: auth, stateDir: state,
+	})
+	defer s.stop(t)
+
+	if err := os.MkdirAll(state, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cred.JournalPath(state), []byte("not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resp := do(t, s.addr, "GET", "/v1/models", "")
+	body := readAll(t, resp.Body)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want the portal's 401: %s", resp.StatusCode, body)
+	}
+	if portal.refreshPosts() != 0 {
+		t.Fatal("the daemon re-posted over an unreadable journal")
+	}
+}
+
+func TestServeRefusesAnAddrWithoutAPort(t *testing.T) {
+	dir := t.TempDir()
+	auth := filepath.Join(dir, ".hermes", "auth.json")
+	writeAuthority(t, auth, "tok-a", "rt-a", time.Now().Add(time.Hour))
+
+	var errOut bytes.Buffer
+	code := serve(context.Background(), serveOptions{
+		addr: "127.0.0.1", upstream: mustURL(t, "http://127.0.0.1:1"),
+		authPath: auth, stateDir: filepath.Join(dir, "state"),
+		out: io.Discard, errOut: &errOut,
+	})
+	if code != 4 {
+		t.Fatalf("exit = %d, want 4:\n%s", code, errOut.String())
+	}
+	if _, err := os.Stat(filepath.Join(dir, "state")); !os.IsNotExist(err) {
+		t.Fatalf("a malformed --addr created the state directory: %v", err)
+	}
+}
+
+func TestServeRefusesAnUnusablePort(t *testing.T) {
+	dir := t.TempDir()
+	auth := filepath.Join(dir, ".hermes", "auth.json")
+	writeAuthority(t, auth, "tok-a", "rt-a", time.Now().Add(time.Hour))
+
+	var errOut bytes.Buffer
+	code := serve(context.Background(), serveOptions{
+		addr: "127.0.0.1:99999", upstream: mustURL(t, "http://127.0.0.1:1"),
+		authPath: auth, stateDir: filepath.Join(dir, "state"),
+		out: io.Discard, errOut: &errOut,
+	})
+	if code != 4 {
+		t.Fatalf("exit = %d, want 4:\n%s", code, errOut.String())
+	}
+	if !bytes.Contains(errOut.Bytes(), []byte("bind")) {
+		t.Fatalf("output = %q, want the bind failure", errOut.String())
+	}
+}
+
+func TestRunServeRejectsAnUnknownFlagAndAStrayArgument(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"unknown flag", []string{"--bogus"}, "flag provided but not defined"},
+		{"stray argument", []string{"now"}, "unexpected argument"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var errOut bytes.Buffer
+			if code := runServe(tc.args, io.Discard, &errOut); code != 4 {
+				t.Fatalf("exit = %d, want 4", code)
+			}
+			if !bytes.Contains(errOut.Bytes(), []byte(tc.want)) {
+				t.Fatalf("output = %q, want %q", errOut.String(), tc.want)
+			}
+		})
+	}
+}
