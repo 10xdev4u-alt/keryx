@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // exchange is one request the portal saw, with the two headers that decide a
@@ -317,6 +318,44 @@ func Test401BodyIsClosedBeforeTheRetry(t *testing.T) {
 	got.Body.Close()
 	if !body.closed {
 		t.Fatal("the refused 401 body was still open when the retry was sent")
+	}
+}
+
+// blockingBody is a response body that can never be read until it is closed:
+// the portal sent 401 headers and then stalled. Draining it would hang.
+type blockingBody struct {
+	closed chan struct{}
+}
+
+func (b *blockingBody) Read([]byte) (int, error) {
+	<-b.closed
+	return 0, io.EOF
+}
+
+func (b *blockingBody) Close() error {
+	close(b.closed)
+	return nil
+}
+
+func Test401BodyIsNotDrainedBeforeARetry(t *testing.T) {
+	p := newScriptedPortal(t, func(int) (int, string) { return http.StatusOK, `{"ok":true}` })
+	tokens := &rotatingStub{token: "tok-old", next: "tok-new"}
+	s := newScriptedServer(t, p, tokens, tokens)
+
+	first := &http.Response{StatusCode: http.StatusUnauthorized, Header: http.Header{},
+		Body: &blockingBody{closed: make(chan struct{})}}
+	r := httptest.NewRequest("POST", "http://127.0.0.1:8686/v1/chat/completions", strings.NewReader("x"))
+
+	done := make(chan *http.Response, 1)
+	go func() { done <- s.retry401(httptest.NewRecorder(), r, []byte("x"), "tok-old", first) }()
+	select {
+	case got := <-done:
+		if got == nil {
+			t.Fatal("no retry was attempted")
+		}
+		got.Body.Close()
+	case <-time.After(2 * time.Second):
+		t.Fatal("disposal of the refused 401 body blocked the retry")
 	}
 }
 

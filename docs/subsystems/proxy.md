@@ -65,9 +65,10 @@ decides whether a peer already rotated the token (nothing is redeemed) or a refr
 proxy cannot tell the cases apart, which is the point.
 
 If the credential returns the same token, no token, an error, or the retry is refused again, the
-portal's answer goes to the client unchanged. The first 401 body is drained and dropped only when a
-retry is actually sent, because the retried answer replaces it. A read-only token source leaves
-`Config.Rotator` nil and the 401 is forwarded as-is.
+portal's answer goes to the client unchanged. The first 401 body is closed without being read, and
+only when a retry is actually sent, because the retried answer replaces it. Reading it first would
+hand a portal that stalls its body the power to hang the retry; the cost is one connection not reused.
+A read-only token source leaves `Config.Rotator` nil and the 401 is forwarded as-is.
 
 ## Streaming
 

@@ -335,9 +335,12 @@ func (s *Server) retry401(w http.ResponseWriter, r *http.Request, body []byte, f
 		return first
 	}
 	// The first answer's body is the portal's explanation of a 401 that no
-	// longer applies, and the retried answer is what the client gets. Drain
-	// what is already buffered so the connection can be reused, then close.
-	io.Copy(io.Discard, io.LimitReader(first.Body, 64<<10))
+	// longer applies, and the retried answer is what the client gets. Close it
+	// without draining: a LimitReader bounds bytes, not time, and a portal that
+	// sends 401 headers then stalls its body would hang the retry before it is
+	// sent. The upstream client has no read deadline on purpose, so the only
+	// safe disposal is the one that cannot read. The cost is one connection not
+	// reused on a path that should be rare.
 	first.Body.Close()
 
 	req, err := s.upstreamRequest(r, body, next)
