@@ -54,6 +54,12 @@ const defaultInferenceURL = "https://inference-api.nousresearch.com"
 // process first, the journal keeps the successor from re-posting.
 const refreshGrace = cred.DefaultPostTimeout
 
+// tickerEvery is how often serve checks whether the credential has entered the
+// refresher's ten-minute window. Minute granularity puts the proactive refresh
+// between nine and ten minutes before expiry; cred.Refresher decides whether a
+// tick is actually due, so a fresh credential costs one check, not a POST.
+const tickerEvery = time.Minute
+
 const serveUsage = `usage:
   keryx serve [--addr 127.0.0.1:8686]
 
@@ -141,6 +147,14 @@ type serveOptions struct {
 	// stopGrace bounds the HTTP drain on shutdown. Zero means the production ten
 	// seconds; a test that needs to reach the refresh wait sets it smaller.
 	stopGrace time.Duration
+	// refreshEvery is the proactive refresh ticker period. Zero means
+	// tickerEvery (one minute); tests set it smaller to drive the ticker.
+	refreshEvery time.Duration
+	// lockWait and refreshTimeout override the refresher's defaults when
+	// positive. Tests use them to make a contended lock fail fast; production
+	// leaves them zero and gets the 30 s / 75 s defaults.
+	lockWait       time.Duration
+	refreshTimeout time.Duration
 }
 
 func serve(ctx context.Context, opt serveOptions) int {
@@ -217,6 +231,8 @@ func serve(ctx context.Context, opt serveOptions) int {
 		AuthPath:  opt.authPath,
 		StateDir:  opt.stateDir,
 		PortalURL: opt.portal.String(),
+		LockWait:  opt.lockWait,
+		Timeout:   opt.refreshTimeout,
 	}
 	if code := boot(refresher, logger, opt.errOut); code != 0 {
 		return code
@@ -259,6 +275,14 @@ func serve(ctx context.Context, opt serveOptions) int {
 
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- srv.Serve(ln) }()
+
+	// The ticker starts with the listener and is stopped by the same context.
+	// A separate derived context also ends it on the listener-failure exit.
+	// Shutdown waits for its work through refreshes, not through this goroutine.
+	runCtx, stopBackground := context.WithCancel(ctx)
+	defer stopBackground()
+	go source.ticker(runCtx, opt.refreshEvery, logger)
+
 	fmt.Fprintf(opt.out, "keryx: serving http://%s -> %s\n", addr, opt.upstream.Redacted())
 	if opt.ready != nil {
 		opt.ready(addr)
@@ -269,8 +293,9 @@ func serve(ctx context.Context, opt serveOptions) int {
 		// Stop admitting refresh POSTs as soon as the stop is requested, not
 		// only after the connection drain: a handler still winding down from the
 		// drain that gets a 401 must not start a POST the process has already
-		// stopped waiting for.
+		// stopped waiting for. The ticker is canceled by the same context.
 		source.refreshes.close()
+		stopBackground()
 		logger.Printf("shutting down")
 		grace := opt.stopGrace
 		if grace <= 0 {
@@ -298,12 +323,14 @@ func serve(ctx context.Context, opt serveOptions) int {
 		}
 		return 0
 	case err := <-serveErr:
+		stopBackground()
 		if errors.Is(err, http.ErrServerClosed) {
 			return 0
 		}
 		// The listener failed on its own. In-flight handlers may still hold a
 		// refresh POST; the gate and wait apply on this exit too.
-		if !source.refreshes.drain(refreshGrace) {
+		drained := source.refreshes.drain(refreshGrace)
+		if !drained {
 			logger.Printf("serve: a refresh was still in flight after %s; its journal keeps the successor from re-posting", refreshGrace)
 		}
 		logger.Printf("serve: %v", err)
@@ -426,6 +453,69 @@ func (d *diskCredential) Refresh(ctx context.Context, failed string) (string, er
 		return "", err
 	}
 	return c.AccessToken, nil
+}
+
+// errTickerClosed is returned by tickerRefresh when shutdown has closed the
+// refresh gate; the ticker loop exits on it instead of logging.
+var errTickerClosed = errors.New("ticker refresh refused: shutting down")
+
+// ticker is the proactive half of the credential. It asks the refresher for a
+// scheduled refresh on every tick and never decides due-ness itself: the
+// refresher's ten-minute window is the single rule. A failed tick does not stop
+// the loop; the same failure is logged once per streak and retried next tick,
+// while requests keep using the on-disk token. A terminal refusal is not
+// re-POSTed for the same refresh-token fingerprint: the skip clears when the
+// authority changes (a new login or a peer rotation). Quarantine in cred (#56)
+// will make this local guard unnecessary.
+func (d *diskCredential) ticker(ctx context.Context, every time.Duration, logger *log.Logger) {
+	if every <= 0 {
+		every = tickerEvery
+	}
+	t := time.NewTicker(every)
+	defer t.Stop()
+	var logged, terminalFP string
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			if terminalFP != "" {
+				if c, err := cred.Read(d.authPath); err == nil && cred.Fingerprint(c.RefreshToken) == terminalFP {
+					continue
+				}
+				terminalFP = ""
+			}
+			err := d.tickerRefresh(ctx)
+			if err == nil {
+				logged = ""
+				continue
+			}
+			if errors.Is(err, errTickerClosed) {
+				return
+			}
+			if errors.Is(err, cred.ErrTerminal) {
+				if c, readErr := cred.Read(d.authPath); readErr == nil {
+					terminalFP = cred.Fingerprint(c.RefreshToken)
+				}
+			}
+			if key := err.Error(); key != logged {
+				logger.Printf("ticker: %v", err)
+				logged = key
+			}
+		}
+	}
+}
+
+// tickerRefresh is the ticker's door to the same single-flight refresher and the
+// same shutdown gate as a 401. The POST is detached from ctx for the same reason
+// a 401's is: once sent, a portal answer must be recorded even while stopping.
+func (d *diskCredential) tickerRefresh(ctx context.Context) error {
+	if !d.refreshes.enter() {
+		return errTickerClosed
+	}
+	defer d.refreshes.leave()
+	_, _, err := d.refresher.Refresh(context.WithoutCancel(ctx), cred.WhyTicker, "")
+	return err
 }
 
 // refreshes counts work that is still running, so a stop can wait for its last
