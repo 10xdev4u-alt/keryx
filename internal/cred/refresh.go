@@ -63,12 +63,21 @@ var (
 	// it, and the credentials are kept for forensics.
 	ErrTerminal = errors.New("refresh rejected: sign-in required")
 
-	// ErrRetryable means this attempt produced no credential, and the record of
-	// it is gone. A 5xx from a proxy in front of the endpoint can arrive after
-	// the token was consumed, so "retryable" is the better bet than declaring a
-	// dead credential: the cost of being wrong is the reuse error, which is what
-	// the answer would have said anyway.
+	// ErrRetryable means this attempt produced no credential and no ambiguous
+	// portal answer is in question: a failure before the POST (lock, journal,
+	// dial, unsendable request) or an edge challenge. A 5xx or an unrecognised
+	// non-2xx from the endpoint wraps ErrPossiblySpent as well, because it may
+	// have arrived after the token was consumed; a demand-driven 401 retry can
+	// still try again, but an unattended retry must not.
 	ErrRetryable = errors.New("refresh refused temporarily")
+
+	// ErrPossiblySpent means the portal answered a non-2xx after the POST, so the
+	// single-use refresh token may already have been consumed even though the
+	// answer carried no credential. It wraps ErrRetryable for the caller's exit
+	// classification, and tells an unattended retry (the serve ticker) to stop
+	// re-POSTing the same grant until the authority changes. Resolving the
+	// ambiguity in cred itself is #36.
+	ErrPossiblySpent = errors.New("refresh answer did not rule out a spent token")
 
 	// ErrJournalPending means a journal exists for credentials that have not
 	// moved since: a POST may have been received and unanswered. A journal
@@ -170,7 +179,7 @@ func (r *Refresher) Refresh(ctx context.Context, why Why, failedAccessToken stri
 			out = resolved
 		}
 		if err != nil {
-			return err
+			return bindGrant(err, disk)
 		}
 		if handled {
 			out, outcome = resolved, resolvedOutcome
@@ -196,7 +205,7 @@ func (r *Refresher) Refresh(ctx context.Context, why Why, failedAccessToken stri
 			if next.AccessToken != "" {
 				out = next
 			}
-			return err
+			return bindGrant(err, disk)
 		}
 		out, outcome = next, OutcomeRefreshed
 		return nil
@@ -617,7 +626,7 @@ func clipStatus(status int, body string) string {
 // leaves the daemon serving until the next attempt.
 func terminalOrRetryable(status int, mitigated string, body []byte) error {
 	if status >= 500 {
-		return fmt.Errorf("%w: portal answered %d", ErrRetryable, status)
+		return fmt.Errorf("%w: portal answered %d: %w", ErrRetryable, status, ErrPossiblySpent)
 	}
 	// The portal sits behind an edge that challenges non-browser clients. That
 	// is the edge, not the grant, so credentials are kept. A replay has no
@@ -646,8 +655,39 @@ func terminalOrRetryable(status int, mitigated string, body []byte) error {
 	case strings.Contains(strings.ToLower(payload.Description), "reuse"):
 		return fmt.Errorf("%w: the portal named the rejection as token reuse", ErrTerminal)
 	default:
-		return fmt.Errorf("%w: status %d, %s", ErrRetryable, status, portalCode(code))
+		return fmt.Errorf("%w: status %d, %s: %w", ErrRetryable, status, portalCode(code), ErrPossiblySpent)
 	}
+}
+
+// grantError attaches the refresh-token fingerprint a terminal or possibly
+// spent refusal was about. Its message and errors.Is behaviour are unchanged.
+type grantError struct {
+	fingerprint string
+	err         error
+}
+
+func (e *grantError) Error() string { return e.err.Error() }
+func (e *grantError) Unwrap() error { return e.err }
+
+// bindGrant wraps a refusal that names a grant with the fingerprint of the
+// credential the refresher actually judged, read under auth.lock.
+func bindGrant(err error, disk Credential) error {
+	if errors.Is(err, ErrTerminal) || errors.Is(err, ErrPossiblySpent) {
+		return &grantError{fingerprint: Fingerprint(disk.RefreshToken), err: err}
+	}
+	return err
+}
+
+// RejectedFingerprint returns the refresh-token fingerprint of the grant a
+// refresh error refused or may have spent. Callers that suppress re-POSTing a
+// grant (the serve ticker) bind the suppression to this value, not to whatever
+// happens to be on disk after the lock has been released.
+func RejectedFingerprint(err error) (string, bool) {
+	var ge *grantError
+	if errors.As(err, &ge) {
+		return ge.fingerprint, true
+	}
+	return "", false
 }
 
 // portalCode maps the portal's error field onto a closed set. It exists because

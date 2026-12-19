@@ -1416,6 +1416,64 @@ func TestTerminalRefusalDoesNotEchoThePortalBody(t *testing.T) {
 	if strings.Contains(edge.Error(), "CANARY") {
 		t.Fatalf("edge refusal %q echoes the mitigation header", edge.Error())
 	}
+	if errors.Is(edge, ErrPossiblySpent) {
+		t.Fatalf("edge refusal = %v; an edge challenge happens before the grant is touched", edge)
+	}
+}
+
+// TestRefusalsCarryTheRejectedFingerprint: a caller that suppresses a refused
+// grant (the serve ticker) must bind the suppression to the grant cred judged
+// under auth.lock, not to whatever is on disk after the lock is released.
+func TestRefusalsCarryTheRejectedFingerprint(t *testing.T) {
+	tests := []struct {
+		name      string
+		status    int
+		body      string
+		terminal  bool
+		possibly  bool
+		mitigated string
+	}{
+		{"terminal", http.StatusBadRequest, `{"error":"invalid_grant"}`, true, false, ""},
+		{"5xx after post", http.StatusBadGateway, `{"error":"server_error"}`, false, true, ""},
+		{"unrecognised code", http.StatusBadRequest, `{"error":"mystery"}`, false, true, ""},
+		{"edge challenge", http.StatusTooManyRequests, ``, false, false, "challenge"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			state := filepath.Join(dir, "state")
+			auth := writeAuth(t, dir, "old-access", "old-refresh", testNow().Add(time.Hour), 3)
+			portal := newPortal(t, func(w http.ResponseWriter, r *http.Request) {
+				if tc.mitigated != "" {
+					w.Header().Set("x-vercel-mitigated", tc.mitigated)
+				}
+				w.WriteHeader(tc.status)
+				io.WriteString(w, tc.body)
+			})
+			r := testRefresher(auth, state, portal.srv.URL)
+			_, _, err := r.Refresh(context.Background(), WhyForce, "")
+			if err == nil {
+				t.Fatal("Refresh succeeded, want a refusal")
+			}
+			if tc.terminal != errors.Is(err, ErrTerminal) {
+				t.Fatalf("err = %v, terminal=%v want %v", err, errors.Is(err, ErrTerminal), tc.terminal)
+			}
+			if !tc.terminal && !errors.Is(err, ErrRetryable) {
+				t.Fatalf("err = %v, want ErrRetryable classification", err)
+			}
+			if tc.possibly != errors.Is(err, ErrPossiblySpent) {
+				t.Fatalf("err = %v, possiblySpent=%v want %v", err, errors.Is(err, ErrPossiblySpent), tc.possibly)
+			}
+			fp, ok := RejectedFingerprint(err)
+			if tc.terminal || tc.possibly {
+				if !ok || fp != Fingerprint("old-refresh") {
+					t.Fatalf("RejectedFingerprint = %q, %v; want the judged grant", fp, ok)
+				}
+			} else if ok {
+				t.Fatalf("RejectedFingerprint = %q for a pre-grant edge challenge", fp)
+			}
+		})
+	}
 }
 
 type failingBody struct{}

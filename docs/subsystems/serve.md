@@ -80,6 +80,37 @@ endpoints and assert the upstream sees zero refresh POSTs.
 have spent the token. The refresher's own bounds (30 s lock wait, 75 s POST) are the only deadline;
 detaching does not create an unbounded goroutine.
 
+## Proactive refresh
+
+A ticker starts with the listener and asks the refresher for a scheduled refresh every `tickerEvery`
+(one minute). Due-ness is not reimplemented in `serve`: `cred.Refresher` returns without a POST while
+the token has more than its ten-minute window left. A daemon that has been running across the
+boundary therefore refreshes between nine and ten minutes before expiry. A credential that is
+already inside the window when the daemon starts waits up to one tick (one minute) for its first
+attempt, and a token whose tick fails is still served until the 401 path or expiry handles it.
+`serveOptions.refreshEvery` is the test override for the period.
+
+A ticker tick uses the same single-flight refresher and the same shutdown gate as a 401. A failed
+tick never stops the server or the loop: each distinct failure is logged once per streak
+(`ticker: ...`) and retried on the next tick, while requests keep being answered from the token on
+disk. A success or a changed refresh token resets the streak. A lock held by a peer (`ErrLocked`),
+an edge challenge (`ErrRetryable`), and a failure before the POST are retried this way; `ErrLocked`
+is logged even before the token is due because cred takes the lock before its due check.
+
+A ticker refusal that names a grant is not re-POSTed automatically for that refresh-token
+fingerprint: `ErrTerminal`, and `ErrPossiblySpent` (a 5xx or unrecognised non-2xx after the POST,
+which also wraps `ErrRetryable` and may have consumed the single-use token). The suppression is
+bound to the fingerprint cred reports from under `auth.lock`, clears only when a successful read
+shows a different refresh token (a new login or peer rotation), and stays in place while the
+authority is unreadable. It is in-memory for this process only and applies to the ticker, not the
+demand-driven 401 path; durable quarantine covering both paths, with a bound for a misclassified
+terminal refusal, is #56. Resolving the 5xx ambiguity inside cred is #36; until then the ticker does
+not make that retry automatic.
+
+Shutdown cancels the ticker with the same context that stops the server; a tick that wakes after
+cancellation is dropped before it can start a refresh, and an idle ticker does not delay a stop. A
+tick whose refresh is already in flight is counted by `refreshes` and waited for like a 401 refresh.
+
 ## An unknown journal
 
 A `sent` journal for this credential's refresh chain means a POST may have been received and not
@@ -141,8 +172,6 @@ not burn the restart budget, which is why `RestartPreventExitStatus=2` exists in
 
 ## What is not here
 
-- The proactive refresh ticker (#52). Without it the first request after expiry pays the refresh;
-  the 401 path still makes that invisible to the client.
 - `/health` and the status surfaces (M4).
 - A stub-portal drill (`--drill`, #54). The tests drive `serve` directly with a temp authority and an
   `httptest` upstream, so no flag exists that could point a bearer token at a host nobody vetted.
@@ -169,4 +198,12 @@ not burn the restart budget, which is why `RestartPreventExitStatus=2` exists in
 - Stop waits for an in-flight refresh and leaves `auth.json` refreshed with no journal left behind.
 - Portal error text is not echoed in logged refusal messages; only a closed-set classification
   reaches the error.
+- A credential inside the ten-minute window is refreshed by the ticker before any request; a fresh
+  credential is left alone.
+- A lock-contended or edge-retryable ticker failure logs once per streak and retries while requests
+  keep being answered. A terminal or possibly-spent ticker refusal is not re-posted for that grant
+  until the refresh token changes, including across an unreadable authority and a new grant whose
+  refusal has the same text.
+- Shutdown cancels an hour-long ticker promptly (the goroutine is observed gone), and a ticker
+  refresh already in flight is waited for like a 401 refresh.
 - `-race` clean while a server is starting, serving, and shutting down.

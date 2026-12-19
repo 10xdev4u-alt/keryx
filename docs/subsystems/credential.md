@@ -44,7 +44,9 @@ refresh(why):                          # why = ticker | 401 | force
   journal{sent} durable     -> POST, 10 s connect / 75 s total
   200                       -> journal{answered,200,body,mitigated} durable -> apply -> epoch+=1
   timeout                   -> stay "sent": unknown; serve if unexpired; never re-POST
-  non-2xx                   -> classify, unlink; terminal -> sign-in, else retryable
+  non-2xx                   -> classify, unlink; terminal -> sign-in;
+                               endpoint 5xx/unrecognised -> retryable + possibly-spent (ticker skips);
+                               edge challenge -> retryable
 ```
 
 Boot replays `answered` and discards it if the authority already carries its epoch — replay is
@@ -111,8 +113,11 @@ follow [PLAN.md §7](../plan/PLAN.md): 0 done, 2 a human decides (`ErrUnknownOut
 terminal refusal), 5 another owner holds the lock or the portal answered without a grant
 (`ErrRetryable`). Exit 5 does **not** by itself mean the token was unspent: a `500` **after** the portal
 rotated answers `ErrRetryable` too, and that case is [#36](https://github.com/10xdev4u-alt/keryx/issues/36),
-where a restart re-POSTs a spent token. Row R's `500` arrives before rotation, so that row is safe; the
-code cannot know for a status alone. A journal from a crashed run is 2, not 5: the drill cannot see a
+where a restart re-POSTs a spent token. A 5xx or an unrecognised non-2xx from the endpoint also wraps
+`ErrPossiblySpent` and carries the refused grant's fingerprint (`RejectedFingerprint`), so the serve
+ticker does not re-POST that grant automatically; the demand-driven 401 path is unchanged until #36
+is resolved and durable quarantine is #56. Row R's `500` arrives before rotation, so that row is safe;
+the code cannot know for a status alone. A journal from a crashed run is 2, not 5: the drill cannot see a
 peer, and a live refresh and a dead one leave the same file.
 
 ## Login
