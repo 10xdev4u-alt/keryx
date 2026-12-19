@@ -34,6 +34,12 @@ type fakePortal struct {
 	hits    []hit
 	status  int
 	refresh string
+	// entered, when non-nil, is closed when a token POST arrives; hold, when
+	// non-nil, blocks the answer until it is closed. Together they let a test
+	// cancel serve while the POST is certainly unanswered, instead of racing a
+	// fixed sleep.
+	entered chan struct{}
+	hold    chan struct{}
 }
 
 func (p *fakePortal) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -50,10 +56,28 @@ func (p *fakePortal) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		body:    string(body),
 	})
 	status, answer := p.status, p.refresh
+	entered, hold := p.entered, p.hold
+	p.entered = nil // close once, on the first token POST
 	p.mu.Unlock()
 
-	w.Header().Set("Content-Type", "application/json")
 	if r.URL.Path == "/api/oauth/token" {
+		if entered != nil {
+			close(entered)
+		}
+		if hold != nil {
+			<-hold
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if status != 0 && status != http.StatusOK {
+			// A portal can refuse the refresh itself; the test that forwards that
+			// refusal sets the status here.
+			if answer == "" {
+				answer = `{"error":"server_error"}`
+			}
+			w.WriteHeader(status)
+			io.WriteString(w, answer)
+			return
+		}
 		if answer == "" {
 			answer = `{"access_token":"tok-refreshed","refresh_token":"rt-refreshed","expires_in":3600}`
 		}
@@ -61,11 +85,24 @@ func (p *fakePortal) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, answer)
 		return
 	}
+	w.Header().Set("Content-Type", "application/json")
 	if status == 0 {
 		status = http.StatusOK
 	}
 	w.WriteHeader(status)
 	io.WriteString(w, `{"ok":true}`)
+}
+
+// newTokenEndpoint starts the credential portal on a server of its own. It is
+// deliberately not the fake a test forwards upstream traffic to: serve once
+// wired the refresher to the upstream, and one shared handler could not tell that
+// leak from a correct POST.
+func newTokenEndpoint(t *testing.T) (*fakePortal, *url.URL) {
+	t.Helper()
+	p := &fakePortal{}
+	srv := httptest.NewServer(p)
+	t.Cleanup(srv.Close)
+	return p, mustURL(t, srv.URL)
 }
 
 func (p *fakePortal) seen() []hit {
@@ -158,6 +195,20 @@ func mustURL(t *testing.T, raw string) *url.URL {
 	return u
 }
 
+// waitFor polls until the condition holds. It exists for the tests that must
+// catch a goroutine mid-flight (a refresh POST, a request the drain will cut):
+// the event has a beginning but no completion to wait on.
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if !time.Now().Before(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 // writeAuthority writes the smallest valid authority. expires_at is RFC 3339,
 // which is what cred.Parse requires.
 func writeAuthority(t *testing.T, path, access, refresh string, expires time.Time) {
@@ -165,6 +216,21 @@ func writeAuthority(t *testing.T, path, access, refresh string, expires time.Tim
 	doc := fmt.Sprintf(
 		`{"providers":{"nous":{"access_token":%q,"refresh_token":%q,"token_type":"Bearer","scope":"inference:invoke","expires_at":%q}}}`,
 		access, refresh, expires.UTC().Format(time.RFC3339))
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(doc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// writeAuthorityAtEpoch writes an authority that carries credential_epoch, so a
+// test can put a journal's epoch on either side of the authority's.
+func writeAuthorityAtEpoch(t *testing.T, path, access, refresh string, expires time.Time, epoch int64) {
+	t.Helper()
+	doc := fmt.Sprintf(
+		`{"providers":{"nous":{"access_token":%q,"refresh_token":%q,"token_type":"Bearer","scope":"inference:invoke","expires_at":%q,"credential_epoch":%d}}}`,
+		access, refresh, expires.UTC().Format(time.RFC3339), epoch)
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -212,6 +278,7 @@ func TestServeForwardsTheDiskToken(t *testing.T) {
 	portal := &fakePortal{}
 	upstream := httptest.NewServer(portal)
 	defer upstream.Close()
+	token, tokenURL := newTokenEndpoint(t)
 
 	dir := t.TempDir()
 	auth := filepath.Join(dir, "home", ".hermes", "auth.json")
@@ -219,7 +286,7 @@ func TestServeForwardsTheDiskToken(t *testing.T) {
 
 	s := startServe(t, serveOptions{
 		addr:     "127.0.0.1:0",
-		upstream: mustURL(t, upstream.URL),
+		upstream: mustURL(t, upstream.URL), portal: tokenURL,
 		authPath: auth,
 		stateDir: filepath.Join(dir, "state"),
 	})
@@ -239,6 +306,9 @@ func TestServeForwardsTheDiskToken(t *testing.T) {
 	if seen[0].body != `{"model":"x"}` {
 		t.Fatalf("body = %q", seen[0].body)
 	}
+	if token.refreshPosts() != 0 {
+		t.Fatal("a valid disk token was refreshed")
+	}
 }
 
 // TestServeBindsThePortItGates: the proxy's Host gate compares against the port
@@ -248,13 +318,14 @@ func TestServeBindsThePortItGates(t *testing.T) {
 	portal := &fakePortal{}
 	upstream := httptest.NewServer(portal)
 	defer upstream.Close()
+	_, tokenURL := newTokenEndpoint(t)
 
 	dir := t.TempDir()
 	auth := filepath.Join(dir, ".hermes", "auth.json")
 	writeAuthority(t, auth, "tok-a", "rt-a", time.Now().Add(time.Hour))
 
 	s := startServe(t, serveOptions{
-		addr: "127.0.0.1:0", upstream: mustURL(t, upstream.URL),
+		addr: "127.0.0.1:0", upstream: mustURL(t, upstream.URL), portal: tokenURL,
 		authPath: auth, stateDir: filepath.Join(dir, "state"),
 	})
 	defer s.stop(t)
@@ -272,6 +343,7 @@ func TestServeRefusesASecondOwner(t *testing.T) {
 	portal := &fakePortal{}
 	upstream := httptest.NewServer(portal)
 	defer upstream.Close()
+	_, tokenURL := newTokenEndpoint(t)
 
 	dir := t.TempDir()
 	auth := filepath.Join(dir, ".hermes", "auth.json")
@@ -279,7 +351,7 @@ func TestServeRefusesASecondOwner(t *testing.T) {
 	state := filepath.Join(dir, "state")
 
 	first := startServe(t, serveOptions{
-		addr: "127.0.0.1:0", upstream: mustURL(t, upstream.URL),
+		addr: "127.0.0.1:0", upstream: mustURL(t, upstream.URL), portal: tokenURL,
 		authPath: auth, stateDir: state,
 	})
 	defer first.stop(t)
@@ -293,7 +365,7 @@ func TestServeRefusesASecondOwner(t *testing.T) {
 	codec := make(chan int, 1)
 	go func() {
 		codec <- serve(ctx, serveOptions{
-			addr: "127.0.0.1:0", upstream: mustURL(t, upstream.URL),
+			addr: "127.0.0.1:0", upstream: mustURL(t, upstream.URL), portal: tokenURL,
 			authPath: auth, stateDir: state,
 			out: io.Discard, errOut: errOut,
 		})
@@ -322,13 +394,14 @@ func TestServeReadsTheAuthorityOnEveryRequest(t *testing.T) {
 	portal := &fakePortal{}
 	upstream := httptest.NewServer(portal)
 	defer upstream.Close()
+	token, tokenURL := newTokenEndpoint(t)
 
 	dir := t.TempDir()
 	auth := filepath.Join(dir, ".hermes", "auth.json")
 	writeAuthority(t, auth, "tok-a", "rt-a", time.Now().Add(time.Hour))
 
 	s := startServe(t, serveOptions{
-		addr: "127.0.0.1:0", upstream: mustURL(t, upstream.URL),
+		addr: "127.0.0.1:0", upstream: mustURL(t, upstream.URL), portal: tokenURL,
 		authPath: auth, stateDir: filepath.Join(dir, "state"),
 	})
 	defer s.stop(t)
@@ -351,8 +424,8 @@ func TestServeReadsTheAuthorityOnEveryRequest(t *testing.T) {
 	if seen[1].auth != "Bearer tok-peer" {
 		t.Fatalf("second authorization = %q, want the peer's token", seen[1].auth)
 	}
-	if portal.refreshPosts() != 0 {
-		t.Fatalf("a peer rotation was refreshed instead of adopted: %d POSTs", portal.refreshPosts())
+	if portal.refreshPosts() != 0 || token.refreshPosts() != 0 {
+		t.Fatal("a peer rotation was refreshed instead of adopted")
 	}
 }
 
@@ -360,6 +433,7 @@ func TestServeReplaysAJournalAtBoot(t *testing.T) {
 	portal := &fakePortal{}
 	upstream := httptest.NewServer(portal)
 	defer upstream.Close()
+	token, tokenURL := newTokenEndpoint(t)
 
 	dir := t.TempDir()
 	auth := filepath.Join(dir, ".hermes", "auth.json")
@@ -376,7 +450,7 @@ func TestServeReplaysAJournalAtBoot(t *testing.T) {
 	})
 
 	s := startServe(t, serveOptions{
-		addr: "127.0.0.1:0", upstream: mustURL(t, upstream.URL),
+		addr: "127.0.0.1:0", upstream: mustURL(t, upstream.URL), portal: tokenURL,
 		authPath: auth, stateDir: state,
 	})
 	defer s.stop(t)
@@ -402,8 +476,8 @@ func TestServeReplaysAJournalAtBoot(t *testing.T) {
 	if len(seen) != 1 || seen[0].auth != "Bearer tok-replayed" {
 		t.Fatalf("portal saw %+v, want one request with the replayed token", seen)
 	}
-	if portal.refreshPosts() != 0 {
-		t.Fatalf("replay POSTed %d times", portal.refreshPosts())
+	if portal.refreshPosts() != 0 || token.refreshPosts() != 0 {
+		t.Fatal("replay POSTed")
 	}
 }
 
@@ -411,6 +485,7 @@ func TestServeKeepsASentJournalAndServes(t *testing.T) {
 	portal := &fakePortal{}
 	upstream := httptest.NewServer(portal)
 	defer upstream.Close()
+	token, tokenURL := newTokenEndpoint(t)
 
 	dir := t.TempDir()
 	auth := filepath.Join(dir, ".hermes", "auth.json")
@@ -424,7 +499,7 @@ func TestServeKeepsASentJournalAndServes(t *testing.T) {
 	})
 
 	s := startServe(t, serveOptions{
-		addr: "127.0.0.1:0", upstream: mustURL(t, upstream.URL),
+		addr: "127.0.0.1:0", upstream: mustURL(t, upstream.URL), portal: tokenURL,
 		authPath: auth, stateDir: state,
 	})
 	defer s.stop(t)
@@ -432,11 +507,58 @@ func TestServeKeepsASentJournalAndServes(t *testing.T) {
 	if resp := do(t, s.addr, "GET", "/v1/models", ""); resp.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d, want the unexpired token served", resp.StatusCode)
 	}
-	if portal.refreshPosts() != 0 {
-		t.Fatalf("a sent journal was re-POSTed")
+	if portal.refreshPosts() != 0 || token.refreshPosts() != 0 {
+		t.Fatal("a sent journal was re-POSTed")
 	}
 	if _, ok, err := cred.ReadJournal(cred.JournalPath(state)); err != nil || !ok {
 		t.Fatalf("the sent journal was removed: ok=%v err=%v", ok, err)
+	}
+}
+
+// TestAnExpiredTokenWhoseSentJournalTheAuthorityOutranIsServed: resolveJournalLocked
+// discards a sent journal at an earlier epoch than the authority's, because the
+// same refresh token surviving a rotation proves the POST was never accepted. The
+// preflight must use the same rule; latching here would turn a healthy credential
+// into a permanent 503.
+func TestAnExpiredTokenWhoseSentJournalTheAuthorityOutranIsServed(t *testing.T) {
+	dir := t.TempDir()
+	auth := filepath.Join(dir, ".hermes", "auth.json")
+	state := filepath.Join(dir, "state")
+	writeAuthorityAtEpoch(t, auth, "tok-a", "rt-a", time.Now().Add(-time.Minute), 2)
+	writeJournal(t, state, cred.Journal{
+		Phase:              cred.PhaseSent,
+		Epoch:              1,
+		SentAt:             time.Now().Add(-time.Minute),
+		RefreshFingerprint: cred.Fingerprint("rt-a"),
+	})
+
+	source := &diskCredential{authPath: auth, stateDir: state, now: time.Now}
+	token, err := source.AccessToken(context.Background())
+	if err != nil {
+		t.Fatalf("a journal the authority outran forbade the token: %v", err)
+	}
+	if token != "tok-a" {
+		t.Fatalf("token = %q, want the disk token", token)
+	}
+}
+
+// TestAnExpiredTokenWithASentJournalAtItsEpochIsRefused: the same epoch means the
+// POST may still have been accepted, so the token must not leave the process.
+func TestAnExpiredTokenWithASentJournalAtItsEpochIsRefused(t *testing.T) {
+	dir := t.TempDir()
+	auth := filepath.Join(dir, ".hermes", "auth.json")
+	state := filepath.Join(dir, "state")
+	writeAuthorityAtEpoch(t, auth, "tok-a", "rt-a", time.Now().Add(-time.Minute), 2)
+	writeJournal(t, state, cred.Journal{
+		Phase:              cred.PhaseSent,
+		Epoch:              2,
+		SentAt:             time.Now().Add(-time.Minute),
+		RefreshFingerprint: cred.Fingerprint("rt-a"),
+	})
+
+	source := &diskCredential{authPath: auth, stateDir: state, now: time.Now}
+	if _, err := source.AccessToken(context.Background()); !errors.Is(err, cred.ErrUnknownOutcome) {
+		t.Fatalf("err = %v, want the unexpired-journal refusal", err)
 	}
 }
 
@@ -444,6 +566,7 @@ func TestServeUnknownJournalAndExpiredTokenIs503(t *testing.T) {
 	portal := &fakePortal{}
 	upstream := httptest.NewServer(portal)
 	defer upstream.Close()
+	token, tokenURL := newTokenEndpoint(t)
 
 	dir := t.TempDir()
 	auth := filepath.Join(dir, ".hermes", "auth.json")
@@ -457,7 +580,7 @@ func TestServeUnknownJournalAndExpiredTokenIs503(t *testing.T) {
 	})
 
 	s := startServe(t, serveOptions{
-		addr: "127.0.0.1:0", upstream: mustURL(t, upstream.URL),
+		addr: "127.0.0.1:0", upstream: mustURL(t, upstream.URL), portal: tokenURL,
 		authPath: auth, stateDir: state,
 	})
 	defer s.stop(t)
@@ -470,8 +593,8 @@ func TestServeUnknownJournalAndExpiredTokenIs503(t *testing.T) {
 	if !bytes.Contains([]byte(body), []byte("credential_unavailable")) {
 		t.Fatalf("body = %q, want the credential refusal", body)
 	}
-	if len(portal.seen()) != 0 {
-		t.Fatalf("the portal saw %d requests; an expired token with a journal must not leave this process", len(portal.seen()))
+	if len(portal.seen()) != 0 || len(token.seen()) != 0 {
+		t.Fatal("an expired token with a journal left this process")
 	}
 }
 
@@ -531,7 +654,7 @@ func TestServeRefusesANonLoopbackAddress(t *testing.T) {
 
 	var errOut bytes.Buffer
 	code := serve(context.Background(), serveOptions{
-		addr: "0.0.0.0:0", upstream: mustURL(t, "http://127.0.0.1:1"),
+		addr: "0.0.0.0:0", upstream: mustURL(t, "http://127.0.0.1:1"), portal: mustURL(t, "http://127.0.0.1:2"),
 		authPath: auth, stateDir: filepath.Join(dir, "state"),
 		out: io.Discard, errOut: &errOut,
 	})
@@ -558,7 +681,7 @@ func TestServeRefusesAPortAlreadyInUse(t *testing.T) {
 
 	var errOut bytes.Buffer
 	code := serve(context.Background(), serveOptions{
-		addr: occupied.Addr().String(), upstream: mustURL(t, "http://127.0.0.1:1"),
+		addr: occupied.Addr().String(), upstream: mustURL(t, "http://127.0.0.1:1"), portal: mustURL(t, "http://127.0.0.1:2"),
 		authPath: auth, stateDir: filepath.Join(dir, "state"),
 		out: io.Discard, errOut: &errOut,
 	})
@@ -571,7 +694,7 @@ func TestServeWithoutACredentialIsExit2(t *testing.T) {
 	dir := t.TempDir()
 	var errOut bytes.Buffer
 	code := serve(context.Background(), serveOptions{
-		addr: "127.0.0.1:0", upstream: mustURL(t, "http://127.0.0.1:1"),
+		addr: "127.0.0.1:0", upstream: mustURL(t, "http://127.0.0.1:1"), portal: mustURL(t, "http://127.0.0.1:2"),
 		authPath: filepath.Join(dir, ".hermes", "auth.json"),
 		stateDir: filepath.Join(dir, "state"),
 		out:      io.Discard, errOut: &errOut,
@@ -649,7 +772,7 @@ func TestServeRefusesACorruptJournal(t *testing.T) {
 
 	var errOut bytes.Buffer
 	code := serve(context.Background(), serveOptions{
-		addr: "127.0.0.1:0", upstream: mustURL(t, "http://127.0.0.1:1"),
+		addr: "127.0.0.1:0", upstream: mustURL(t, "http://127.0.0.1:1"), portal: mustURL(t, "http://127.0.0.1:2"),
 		authPath: auth, stateDir: state,
 		out: io.Discard, errOut: &errOut,
 	})
@@ -690,7 +813,7 @@ func TestServeRefusesACorruptAuthority(t *testing.T) {
 
 	var errOut bytes.Buffer
 	code := serve(context.Background(), serveOptions{
-		addr: "127.0.0.1:0", upstream: mustURL(t, "http://127.0.0.1:1"),
+		addr: "127.0.0.1:0", upstream: mustURL(t, "http://127.0.0.1:1"), portal: mustURL(t, "http://127.0.0.1:2"),
 		authPath: auth, stateDir: filepath.Join(dir, "state"),
 		out: io.Discard, errOut: &errOut,
 	})
@@ -738,7 +861,7 @@ func TestServeStopsWhenAPeerHoldsTheAuthLock(t *testing.T) {
 	start := time.Now()
 	var errOut bytes.Buffer
 	code := serve(context.Background(), serveOptions{
-		addr: "127.0.0.1:0", upstream: mustURL(t, "http://127.0.0.1:1"),
+		addr: "127.0.0.1:0", upstream: mustURL(t, "http://127.0.0.1:1"), portal: mustURL(t, "http://127.0.0.1:2"),
 		authPath: auth, stateDir: filepath.Join(dir, "state"),
 		out: io.Discard, errOut: &errOut,
 	})
@@ -774,7 +897,7 @@ func TestServeStopsOnATerminalJournal(t *testing.T) {
 
 	var errOut bytes.Buffer
 	code := serve(context.Background(), serveOptions{
-		addr: "127.0.0.1:0", upstream: mustURL(t, "http://127.0.0.1:1"),
+		addr: "127.0.0.1:0", upstream: mustURL(t, "http://127.0.0.1:1"), portal: mustURL(t, "http://127.0.0.1:2"),
 		authPath: auth, stateDir: state,
 		out: io.Discard, errOut: &errOut,
 	})
@@ -793,13 +916,14 @@ func TestServeReplies503WhenTheAuthorityDisappears(t *testing.T) {
 	portal := &fakePortal{}
 	upstream := httptest.NewServer(portal)
 	defer upstream.Close()
+	_, tokenURL := newTokenEndpoint(t)
 
 	dir := t.TempDir()
 	auth := filepath.Join(dir, ".hermes", "auth.json")
 	writeAuthority(t, auth, "tok-a", "rt-a", time.Now().Add(time.Hour))
 
 	s := startServe(t, serveOptions{
-		addr: "127.0.0.1:0", upstream: mustURL(t, upstream.URL),
+		addr: "127.0.0.1:0", upstream: mustURL(t, upstream.URL), portal: tokenURL,
 		authPath: auth, stateDir: filepath.Join(dir, "state"),
 	})
 	defer s.stop(t)
@@ -827,16 +951,21 @@ func TestServeReplies503WhenTheAuthorityDisappears(t *testing.T) {
 // the client gets the portal's own refusal rather than a keryx-shaped guess, and
 // nothing half-written lands in the authority.
 func TestServeForwardsThe401WhenARefreshFails(t *testing.T) {
-	portal := &fakePortal{status: http.StatusUnauthorized, refresh: `{"error":"server_error"}`}
+	portal := &fakePortal{status: http.StatusUnauthorized}
 	upstream := httptest.NewServer(portal)
 	defer upstream.Close()
+	// The token endpoint is a different host and the one that must refuse; a
+	// shared fake would let a miswired POST pass as the right one.
+	token, tokenURL := newTokenEndpoint(t)
+	token.status = http.StatusUnauthorized
+	token.refresh = `{"error":"server_error"}`
 
 	dir := t.TempDir()
 	auth := filepath.Join(dir, ".hermes", "auth.json")
 	writeAuthority(t, auth, "tok-a", "rt-a", time.Now().Add(time.Hour))
 
 	s := startServe(t, serveOptions{
-		addr: "127.0.0.1:0", upstream: mustURL(t, upstream.URL),
+		addr: "127.0.0.1:0", upstream: mustURL(t, upstream.URL), portal: tokenURL,
 		authPath: auth, stateDir: filepath.Join(dir, "state"),
 	})
 	defer s.stop(t)
@@ -852,8 +981,11 @@ func TestServeForwardsThe401WhenARefreshFails(t *testing.T) {
 	if stored.AccessToken != "tok-a" {
 		t.Fatalf("access token = %q; a failed refresh must not write a credential", stored.AccessToken)
 	}
-	if portal.refreshPosts() != 1 {
-		t.Fatalf("refresh POSTs = %d, want exactly 1", portal.refreshPosts())
+	if token.refreshPosts() != 1 {
+		t.Fatalf("the token endpoint saw %d POSTs, want exactly 1", token.refreshPosts())
+	}
+	if portal.refreshPosts() != 0 {
+		t.Fatalf("the refresh token was sent to the inference host %d times", portal.refreshPosts())
 	}
 }
 
@@ -865,6 +997,7 @@ func TestServeDoesNotRefreshOverACorruptJournal(t *testing.T) {
 	portal := &fakePortal{status: http.StatusUnauthorized}
 	upstream := httptest.NewServer(portal)
 	defer upstream.Close()
+	token, tokenURL := newTokenEndpoint(t)
 
 	dir := t.TempDir()
 	auth := filepath.Join(dir, ".hermes", "auth.json")
@@ -873,7 +1006,7 @@ func TestServeDoesNotRefreshOverACorruptJournal(t *testing.T) {
 	writeAuthority(t, auth, "tok-old", "rt-a", time.Now().Add(-time.Minute))
 
 	s := startServe(t, serveOptions{
-		addr: "127.0.0.1:0", upstream: mustURL(t, upstream.URL),
+		addr: "127.0.0.1:0", upstream: mustURL(t, upstream.URL), portal: tokenURL,
 		authPath: auth, stateDir: state,
 	})
 	defer s.stop(t)
@@ -889,7 +1022,7 @@ func TestServeDoesNotRefreshOverACorruptJournal(t *testing.T) {
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("status = %d, want the portal's 401: %s", resp.StatusCode, body)
 	}
-	if portal.refreshPosts() != 0 {
+	if portal.refreshPosts() != 0 || token.refreshPosts() != 0 {
 		t.Fatal("the daemon re-posted over an unreadable journal")
 	}
 }
@@ -901,7 +1034,7 @@ func TestServeRefusesAnAddrWithoutAPort(t *testing.T) {
 
 	var errOut bytes.Buffer
 	code := serve(context.Background(), serveOptions{
-		addr: "127.0.0.1", upstream: mustURL(t, "http://127.0.0.1:1"),
+		addr: "127.0.0.1", upstream: mustURL(t, "http://127.0.0.1:1"), portal: mustURL(t, "http://127.0.0.1:2"),
 		authPath: auth, stateDir: filepath.Join(dir, "state"),
 		out: io.Discard, errOut: &errOut,
 	})
@@ -920,7 +1053,7 @@ func TestServeRefusesAnUnusablePort(t *testing.T) {
 
 	var errOut bytes.Buffer
 	code := serve(context.Background(), serveOptions{
-		addr: "127.0.0.1:99999", upstream: mustURL(t, "http://127.0.0.1:1"),
+		addr: "127.0.0.1:99999", upstream: mustURL(t, "http://127.0.0.1:1"), portal: mustURL(t, "http://127.0.0.1:2"),
 		authPath: auth, stateDir: filepath.Join(dir, "state"),
 		out: io.Discard, errOut: &errOut,
 	})
@@ -929,6 +1062,242 @@ func TestServeRefusesAnUnusablePort(t *testing.T) {
 	}
 	if !bytes.Contains(errOut.Bytes(), []byte("bind")) {
 		t.Fatalf("output = %q, want the bind failure", errOut.String())
+	}
+}
+
+// TestServeRefreshesAtThePortalAndRetries: the refresh token is a secret for the
+// credential portal, and the inference host is not that portal. A refresh that
+// reaches the upstream would hand it a single-use secret; the retry proving the
+// new bearer reached the upstream, while the only POST is on the token endpoint,
+// is what pins the two destinations apart.
+func TestServeRefreshesAtThePortalAndRetries(t *testing.T) {
+	upstream := &fakePortal{status: http.StatusUnauthorized}
+	upstreamSrv := httptest.NewServer(upstream)
+	defer upstreamSrv.Close()
+	token, tokenURL := newTokenEndpoint(t)
+
+	dir := t.TempDir()
+	auth := filepath.Join(dir, ".hermes", "auth.json")
+	writeAuthority(t, auth, "tok-a", "rt-a", time.Now().Add(time.Hour))
+
+	s := startServe(t, serveOptions{
+		addr: "127.0.0.1:0", upstream: mustURL(t, upstreamSrv.URL), portal: tokenURL,
+		authPath: auth, stateDir: filepath.Join(dir, "state"),
+	})
+	defer s.stop(t)
+
+	// The fake upstream refuses both attempts, so the client still sees 401; what
+	// it means to test is which bearer the second attempt carried.
+	if resp := do(t, s.addr, "GET", "/v1/models", ""); resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want the upstream's 401", resp.StatusCode)
+	}
+
+	seen := upstream.seen()
+	if len(seen) != 2 {
+		t.Fatalf("the upstream saw %d requests, want the first and the retry", len(seen))
+	}
+	if seen[0].auth != "Bearer tok-a" {
+		t.Fatalf("first authorization = %q, want the disk token", seen[0].auth)
+	}
+	if seen[1].auth != "Bearer tok-refreshed" {
+		t.Fatalf("retry authorization = %q, want the portal's answer", seen[1].auth)
+	}
+	if n := token.refreshPosts(); n != 1 {
+		t.Fatalf("the token endpoint saw %d POSTs, want 1", n)
+	}
+	if n := upstream.refreshPosts(); n != 0 {
+		t.Fatalf("the refresh token reached the inference host %d times", n)
+	}
+	posts := token.seen()
+	if len(posts) != 1 || posts[0].path != "/api/oauth/token" || posts[0].refresh != "rt-a" {
+		t.Fatalf("token endpoint saw %+v, want one POST carrying the disk refresh token", posts)
+	}
+}
+
+// TestBusyWaitsForTheLastLeaver pins the counter the shutdown wait is built on: a
+// wait that returns while work is running would restore the bug it exists for.
+// TestRefreshesDrainWaitsForTheLastLeaver pins the counter the shutdown wait is
+// built on and the gate it closes: a drain begun while work is running must not
+// return until the last leaver, and an enter after drain is refused so a handler
+// unwinding from the connection drain cannot start a refresh nobody waits for.
+func TestRefreshesDrainWaitsForTheLastLeaver(t *testing.T) {
+	var b refreshes
+	if !b.enter() {
+		t.Fatal("enter refused before drain")
+	}
+	drained := make(chan bool, 1)
+	go func() { drained <- b.drain(2 * time.Second) }()
+	waitFor(t, "the drain to close the gate", func() bool {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		return b.closing
+	})
+
+	select {
+	case <-drained:
+		t.Fatal("drain returned while a refresh was still running")
+	case <-time.After(50 * time.Millisecond):
+	}
+	if b.enter() {
+		t.Fatal("enter succeeded after drain closed the gate")
+	}
+	b.leave()
+	select {
+	case ok := <-drained:
+		if !ok {
+			t.Fatal("drain reported a timeout after the refresh left")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("drain did not return after the refresh left")
+	}
+}
+
+// TestRefreshesDrainReportsATimeout: the stop is bounded. A POST that outlives
+// the limit makes drain report false so the caller can log it; the gate stays
+// closed either way.
+func TestRefreshesDrainReportsATimeout(t *testing.T) {
+	var b refreshes
+	if !b.enter() {
+		t.Fatal("enter refused before drain")
+	}
+	if b.drain(20 * time.Millisecond) {
+		t.Fatal("drain reported idle while a refresh was running")
+	}
+	if b.enter() {
+		t.Fatal("enter succeeded after a timed-out drain")
+	}
+	b.leave()
+	if !b.drain(time.Second) {
+		t.Fatal("drain did not report idle after the refresh left")
+	}
+}
+
+// TestServeRefusesToStartWithoutAPortal: the refresher cannot guess where the
+// token endpoint is, and a default guess is how a refresh token reaches a host
+// nobody vetted. A missing destination is a wiring bug, not a runtime condition.
+func TestServeRefusesToStartWithoutAPortal(t *testing.T) {
+	dir := t.TempDir()
+	auth := filepath.Join(dir, ".hermes", "auth.json")
+	writeAuthority(t, auth, "tok-a", "rt-a", time.Now().Add(time.Hour))
+
+	var errOut bytes.Buffer
+	code := serve(context.Background(), serveOptions{
+		addr: "127.0.0.1:0", upstream: mustURL(t, "http://127.0.0.1:1"),
+		authPath: auth, stateDir: filepath.Join(dir, "state"),
+		out: io.Discard, errOut: &errOut,
+	})
+	if code != 4 {
+		t.Fatalf("exit = %d, want 4:\n%s", code, errOut.String())
+	}
+	if !bytes.Contains(errOut.Bytes(), []byte("portal")) {
+		t.Fatalf("output = %q, want the missing destination named", errOut.String())
+	}
+}
+
+// TestServeRefusesAnUnreadableWitness: the witness is how boot tells an ordinary
+// authority from a restored backup whose refresh token is spent. An unresolved
+// POST may still be served, because the disk token may work and the journal stops
+// a re-post; an unreadable witness answers a different question and has no safe
+// default, so the port stays closed.
+func TestServeRefusesAnUnreadableWitness(t *testing.T) {
+	dir := t.TempDir()
+	auth := filepath.Join(dir, ".hermes", "auth.json")
+	state := filepath.Join(dir, "state")
+	writeAuthority(t, auth, "tok-a", "rt-a", time.Now().Add(time.Hour))
+	if err := os.MkdirAll(state, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(state, "credential-epoch"), []byte("not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var errOut bytes.Buffer
+	code := serve(context.Background(), serveOptions{
+		addr: "127.0.0.1:0", upstream: mustURL(t, "http://127.0.0.1:1"), portal: mustURL(t, "http://127.0.0.1:2"),
+		authPath: auth, stateDir: state,
+		out: io.Discard, errOut: &errOut,
+	})
+	if code != 2 {
+		t.Fatalf("exit = %d, want 2:\n%s", code, errOut.String())
+	}
+	if !bytes.Contains(errOut.Bytes(), []byte("witness cannot be read")) {
+		t.Fatalf("output = %q, want the witness named", errOut.String())
+	}
+	if !bytes.Contains(errOut.Bytes(), []byte("docs/runbook/login.md")) {
+		t.Fatalf("output = %q, want the runbook", errOut.String())
+	}
+}
+
+// TestServeWaitsForAnInFlightRefreshOnStop: the refresh POST is detached from the
+// client on purpose, so the connection drain does not wait for it. A stop that
+// exits between the POST and the journal leaves a `sent` record the successor
+// refuses to resolve, and once the old access token lapses the daemon has nothing
+// to serve. The process must wait for the answer to be recorded.
+func TestServeWaitsForAnInFlightRefreshOnStop(t *testing.T) {
+	upstream := &fakePortal{status: http.StatusUnauthorized}
+	upstreamSrv := httptest.NewServer(upstream)
+	defer upstreamSrv.Close()
+	token, tokenURL := newTokenEndpoint(t)
+	// The answer is held until this test releases it. A sleep-based fake could
+	// finish before the stop begins and let a missing wait pass.
+	entered := make(chan struct{})
+	token.entered = entered
+	token.hold = make(chan struct{})
+
+	dir := t.TempDir()
+	auth := filepath.Join(dir, ".hermes", "auth.json")
+	state := filepath.Join(dir, "state")
+	writeAuthority(t, auth, "tok-a", "rt-a", time.Now().Add(time.Hour))
+
+	s := startServe(t, serveOptions{
+		addr: "127.0.0.1:0", upstream: mustURL(t, upstreamSrv.URL), portal: tokenURL,
+		authPath: auth, stateDir: state,
+		// Short enough that the connection drain gives up while the POST is
+		// still unanswered, so the refresh wait is the thing under test.
+		stopGrace: 50 * time.Millisecond,
+	})
+
+	// The client is expected to be cut by the drain; its outcome is not the point.
+	client := &http.Client{Timeout: 5 * time.Second}
+	go func() {
+		if resp, err := client.Get("http://" + s.addr + "/v1/models"); err == nil {
+			resp.Body.Close()
+		}
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the refresh POST never reached the token endpoint")
+	}
+
+	s.cancel()
+	// The drain expires after stopGrace. While the POST is held, serve must not
+	// return; without the refresh wait it exits here and fails this assertion.
+	select {
+	case code := <-s.done:
+		t.Fatalf("serve exited %d while a refresh was still in flight:\n%s", code, s.errOut.String())
+	case <-time.After(250 * time.Millisecond):
+	}
+
+	close(token.hold)
+	select {
+	case code := <-s.done:
+		if code != 0 {
+			t.Fatalf("serve exit = %d, want 0:\n%s", code, s.errOut.String())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("serve did not stop after the refresh was answered")
+	}
+
+	stored, err := cred.Read(auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.AccessToken != "tok-refreshed" {
+		t.Fatalf("the authority carries %q; the process exited before the answer was recorded", stored.AccessToken)
+	}
+	if _, ok, err := cred.ReadJournal(cred.JournalPath(state)); err != nil || ok {
+		t.Fatalf("journal ok=%v err=%v, want the answer applied and unlinked", ok, err)
 	}
 }
 

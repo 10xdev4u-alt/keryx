@@ -24,6 +24,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 
@@ -36,7 +37,22 @@ import (
 // (PLAN.md §2). It is not the portal: the portal mints credentials, and the
 // inference API spends them. The command names production here, so internal/cred
 // and internal/proxy stay runnable against a stub without knowing it.
+//
+// The two hosts are separate and confusing them is a credential leak: a refresh
+// POST carries the single-use refresh token in a header, and its endpoint lives
+// on the portal, not on the inference API. defaultPortalURL lives in login.go
+// because that is where the flow that mints the credential names it, and one
+// constant must serve both.
 const defaultInferenceURL = "https://inference-api.nousresearch.com"
+
+// refreshGrace bounds the wait for an in-flight refresh after the HTTP drain. It
+// matches the refresher's own 75 s POST timeout, so a POST that was already
+// running when the stop began gets the full time the refresher would have given
+// it. With the ten-second drain this stays inside systemd's ninety-second stop
+// timeout. A refresh that is also waiting out the 30 s authority lock can still
+// exceed the budget; systemd ends it there, and the journal keeps the successor
+// from re-posting.
+const refreshGrace = 75 * time.Second
 
 const serveUsage = `usage:
   keryx serve [--addr 127.0.0.1:8686]
@@ -75,11 +91,17 @@ func runServe(args []string, out, errOut io.Writer) int {
 		fmt.Fprintf(errOut, "keryx serve: %v\n", err)
 		return 4
 	}
+	portal, err := url.Parse(defaultPortalURL)
+	if err != nil {
+		fmt.Fprintf(errOut, "keryx serve: %v\n", err)
+		return 4
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	return serve(ctx, serveOptions{
 		addr:     *addr,
 		upstream: upstream,
+		portal:   portal,
 		authPath: filepath.Join(home, ".hermes", "auth.json"),
 		stateDir: cred.StateDir(home),
 		out:      out,
@@ -91,8 +113,12 @@ func runServe(args []string, out, errOut io.Writer) int {
 // tests bind an ephemeral port and a temp authority, so nothing here reads the
 // environment or the real home.
 type serveOptions struct {
-	addr     string
+	addr string
+	// upstream is what a request is forwarded to; portal is what a refresh POST
+	// goes to. They are different hosts, and swapping them sends the refresh
+	// token to the inference API, which must never see it.
 	upstream *url.URL
+	portal   *url.URL
 	authPath string
 	stateDir string
 	out      io.Writer
@@ -100,6 +126,9 @@ type serveOptions struct {
 	// ready is called once the listener is bound and the handler is built, with
 	// the address the kernel actually chose.
 	ready func(addr string)
+	// stopGrace bounds the HTTP drain on shutdown. Zero means the production ten
+	// seconds; a test that needs to reach the refresh wait sets it smaller.
+	stopGrace time.Duration
 }
 
 func serve(ctx context.Context, opt serveOptions) int {
@@ -168,10 +197,14 @@ func serve(ctx context.Context, opt serveOptions) int {
 		return code
 	}
 
+	if opt.portal == nil {
+		fmt.Fprintln(opt.errOut, "keryx serve: no portal URL; a refresh would have nowhere safe to POST")
+		return 4
+	}
 	refresher := &cred.Refresher{
 		AuthPath:  opt.authPath,
 		StateDir:  opt.stateDir,
-		PortalURL: opt.upstream.String(),
+		PortalURL: opt.portal.String(),
 	}
 	if code := boot(refresher, logger, opt.errOut); code != 0 {
 		return code
@@ -222,16 +255,31 @@ func serve(ctx context.Context, opt serveOptions) int {
 	select {
 	case <-ctx.Done():
 		logger.Printf("shutting down")
-		shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		grace := opt.stopGrace
+		if grace <= 0 {
+			grace = 10 * time.Second
+		}
+		shutdown, cancel := context.WithTimeout(context.Background(), grace)
 		err := srv.Shutdown(shutdown)
 		cancel()
 		if err != nil {
-			// A completion still running has had its ten seconds. Closing is
-			// the honest end: a daemon restart is not a reason to hold the port.
+			// A completion still running has had its time. Closing is the honest
+			// end: a daemon restart is not a reason to hold the port.
 			_ = srv.Close()
-			logger.Printf("shutdown did not finish in 10s; remaining connections closed")
+			logger.Printf("shutdown did not finish in %s; remaining connections closed", grace)
 		}
 		<-serveErr
+		// The drain above is about connections. A refresh POST is deliberately
+		// detached from the client that asked for it, so it can outlive both the
+		// client and the drain; exiting here would leave a `sent` journal the
+		// successor refuses to resolve, and once the old access token lapses
+		// there is nothing left to serve. Closing the gate first refuses any
+		// refresh a still-unwinding handler has not started yet, then the wait
+		// lets the running ones record their answer, bounded so a stop still
+		// ends inside systemd's ninety seconds.
+		if !source.refreshes.drain(refreshGrace) {
+			logger.Printf("shutdown: a refresh was still in flight after %s; its journal keeps the successor from re-posting", refreshGrace)
+		}
 		return 0
 	case err := <-serveErr:
 		if errors.Is(err, http.ErrServerClosed) {
@@ -271,6 +319,14 @@ func boot(r *cred.Refresher, logger *log.Logger, errOut io.Writer) int {
 	}
 
 	switch {
+	case errors.Is(err, cred.ErrWitnessUnreadable):
+		// Nothing was sent, so this is not an unanswered POST: the witness is how
+		// boot decides whether the authority on disk is a restore, and there is no
+		// safe default for that question. Serving an authority that may be a
+		// backup spends a token the portal has already retired.
+		fmt.Fprintf(errOut, "keryx serve: %v\n", err)
+		fmt.Fprintln(errOut, "keryx serve: the credential witness cannot be read, so a restored authority cannot be ruled out; see docs/runbook/login.md")
+		return 2
 	case errors.Is(err, cred.ErrUnknownOutcome):
 		logger.Printf("boot: %v", err)
 		logger.Printf("boot: serving the on-disk token; a refresh POST may already have happened, so nothing will re-post")
@@ -311,6 +367,9 @@ type diskCredential struct {
 	stateDir  string
 	refresher *cred.Refresher
 	now       func() time.Time
+	// refreshes counts POSTs that are still running. They outlive the client on
+	// purpose, so shutdown cannot learn about them from the connection drain.
+	refreshes refreshes
 }
 
 func (d *diskCredential) AccessToken(context.Context) (string, error) {
@@ -335,11 +394,87 @@ func (d *diskCredential) AccessToken(context.Context) (string, error) {
 // The refresher has its own bounds (30 s lock wait, 75 s POST), so detaching
 // here does not create an unbounded goroutine.
 func (d *diskCredential) Refresh(ctx context.Context, failed string) (string, error) {
+	if !d.refreshes.enter() {
+		return "", errors.New("keryx is shutting down; no refresh was started")
+	}
+	defer d.refreshes.leave()
 	c, _, err := d.refresher.Refresh(context.WithoutCancel(ctx), cred.Why401, failed)
 	if err != nil {
 		return "", err
 	}
 	return c.AccessToken, nil
+}
+
+// refreshes counts work that is still running, so a stop can wait for its last
+// write instead of exiting between the POST and the journal. Closing the gate
+// refuses new work: once shutdown has begun, a handler still unwinding from the
+// connection drain must not start a POST the process has stopped waiting for.
+//
+// A mutex and a channel rather than sync.WaitGroup: an Add that races a Wait is
+// a documented misuse of WaitGroup, and a handler can reach enter between the
+// drain and the wait. The gate removes the late arrival, and the re-checking
+// loop in drain handles a leaver closing the idle channel before the waiter
+// wakes. A refresh that is already counted is left to finish.
+type refreshes struct {
+	mu      sync.Mutex
+	n       int
+	closing bool
+	idle    chan struct{} // created at the first enter and closed when n returns to zero
+}
+
+// enter reports whether a refresh may start. Once drain has been called it
+// returns false for good.
+func (b *refreshes) enter() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closing {
+		return false
+	}
+	if b.n == 0 {
+		b.idle = make(chan struct{})
+	}
+	b.n++
+	return true
+}
+
+func (b *refreshes) leave() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.n--
+	if b.n == 0 {
+		close(b.idle)
+		b.idle = nil
+	}
+}
+
+// drain closes the gate to new refreshes and waits until the counted ones have
+// left, or the limit elapses. It reports whether it saw the count reach zero,
+// so the caller can say which case the stop ended in.
+func (b *refreshes) drain(limit time.Duration) bool {
+	deadline := time.Now().Add(limit)
+	b.mu.Lock()
+	b.closing = true
+	for {
+		if b.n == 0 {
+			b.mu.Unlock()
+			return true
+		}
+		idle := b.idle
+		b.mu.Unlock()
+
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return false
+		}
+		timer := time.NewTimer(remaining)
+		select {
+		case <-idle:
+			timer.Stop()
+		case <-timer.C:
+			return false
+		}
+		b.mu.Lock()
+	}
 }
 
 // journalForbidsRefresh reports the one journal state that blocks a POST for
@@ -350,5 +485,12 @@ func (d *diskCredential) journalForbidsRefresh(c cred.Credential) bool {
 	if err != nil || !ok {
 		return false
 	}
-	return j.Phase == cred.PhaseSent && j.RefreshFingerprint == cred.Fingerprint(c.RefreshToken)
+	if j.Phase != cred.PhaseSent || j.RefreshFingerprint != cred.Fingerprint(c.RefreshToken) {
+		return false
+	}
+	// Mirror resolveJournalLocked: the same refresh token on disk at a later
+	// epoch than the POST proves the POST was never accepted, so there is nothing
+	// to protect and the token is good to serve. Latching here would turn a
+	// healthy credential into a permanent 503.
+	return !(c.EpochSet && c.Epoch > j.Epoch)
 }

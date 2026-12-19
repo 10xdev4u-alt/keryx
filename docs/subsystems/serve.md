@@ -21,14 +21,20 @@ the subcommand.
 | 2 | claim `<state-dir>/owner.lock` | exit 3 when another keryx holds it |
 | 3 | read the authority once | exit 2, `run keryx login` |
 | 4 | `cred.ProveExclusion` on `auth.lock` | exit 4 for a filesystem without working `flock`; exit 5 while a peer refreshes |
-| 5 | `Replay()` the journal | exit 2 for a state a human must decide; exit 5 for a peer's lock |
-| 6 | bind `--addr` | exit 3 when the port is in use; otherwise 4 |
-| 7 | build the handler with the **bound** address | exit 4 |
-| 8 | serve until SIGINT/SIGTERM | exit 0 |
+| 5 | require a portal URL | exit 4 when `serveOptions.portal` is nil; a refresh would have nowhere safe to POST |
+| 6 | `Replay()` the journal | exit 2 for a state a human must decide, including `cred.ErrWitnessUnreadable` when `<state-dir>/credential-epoch` exists but cannot be read or parsed; exit 5 for a peer's lock |
+| 7 | bind `--addr` | exit 3 when the port is in use; otherwise 4 |
+| 8 | build the handler with the **bound** address | exit 4 |
+| 9 | serve until SIGINT/SIGTERM | exit 0 |
 
 The address check comes first so a daemon told to listen on `0.0.0.0` never creates a state directory
 on its way to refusing. The single read comes before the replay so a fresh machine gets "run `keryx
 login`" rather than an error about a lock inside a directory that does not exist yet.
+
+An unreadable witness (`cred.ErrWitnessUnreadable`) refuses startup: serve does not open the port
+and exits 2, naming the witness and `docs/runbook/login.md`. This is deliberately distinct from a
+sent journal (`cred.ErrUnknownOutcome`), where boot logs the unknown outcome and serves the
+unexpired on-disk token.
 
 The handler is built from `ln.Addr()`, never from the configured string: `--addr 127.0.0.1:0` has no
 port until the kernel picks one, and the Host gate compares against the port that was actually bound.
@@ -61,6 +67,14 @@ A read failure is the proxy's `503 credential_unavailable`; the daemon log carri
 client body points at the runbook. An expired token is **not** refused here: the portal will answer
 `401`, and the 401 path refreshes. The one exception is the unknown journal below.
 
+Refresh POSTs go to the credential portal, not the inference upstream. `serve` sets
+`Refresher.PortalURL` from `defaultPortalURL` in `cmd/keryx/login.go`
+(`https://portal.nousresearch.com`); the proxy forwards traffic to `defaultInferenceURL`
+(`https://inference-api.nousresearch.com`). The refresh token is a secret for the portal and must
+never reach the inference host. `serve` refuses with exit 4 when `serveOptions.portal` is nil,
+because a refresh would have nowhere safe to POST. The tests inject separate upstream and token
+endpoints and assert the upstream sees zero refresh POSTs.
+
 `Refresh` is the 401 half. It hands the refresher a context detached from the client with
 `context.WithoutCancel`, because a disconnect must cancel the answer, never a POST that may already
 have spent the token. The refresher's own bounds (30 s lock wait, 75 s POST) are the only deadline;
@@ -77,11 +91,26 @@ gets `503 credential_unavailable`, with the runbook in the body. The check is pe
 latched at boot: a peer rotation discards the journal while the process runs, and a latched
 "unknown" would keep answering `503` after the state healed.
 
+`journalForbidsRefresh` mirrors the epoch rule in `resolveJournalLocked` (`internal/cred/refresh.go`):
+a `sent` journal for the same refresh-token fingerprint at an older epoch than the authority's
+`credential_epoch` is discarded, because the same refresh token surviving a rotation proves the POST
+was never accepted. The expired token is then served. At the same epoch, or when the authority
+carries no epoch, the `503` refusal stands.
+
 ## Shutdown
 
 SIGINT and SIGTERM stop accepting, give in-flight requests ten seconds, then close what remains. A
 completion still running after ten seconds has had its time; a daemon restart is not a reason to hold
-the port.
+the port. The drain is ten seconds in production and is overridable via `serveOptions.stopGrace` in
+tests.
+
+After the drain, serve closes the refresh gate — a handler still unwinding from the drain cannot
+start a new POST the process has stopped waiting for — and waits up to `refreshGrace` (75 s, the
+refresher's own POST timeout) for in-flight detached refresh POSTs to finish recording their answer
+before returning 0. If one is still running after that it logs and still exits 0; the `sent` journal
+keeps the successor from re-posting. The ten-second drain plus this wait stays inside systemd's 90 s
+stop timeout; a refresh that is also waiting out the 30 s authority lock can exceed it, and systemd's
+stop timeout ends the process with the journal still protecting the successor.
 
 There is no read or write deadline on the server: a completion may think for minutes, and a deadline
 here would turn a slow model into a failure. `ReadHeaderTimeout` is ten seconds, which bounds only a
@@ -92,9 +121,9 @@ client that opens a connection and stalls the request line.
 | Exit | Meaning |
 |---|---|
 | `0` | stopped by a signal |
-| `2` | no credential, an unreadable authority, a terminal refusal, an epoch regression, or a journal a human must resolve |
+| `2` | no credential, an unreadable authority, an unreadable credential witness, a terminal refusal, an epoch regression, or a journal a human must resolve |
 | `3` | another keryx owns the state directory, or the port is already in use |
-| `4` | a non-loopback `--addr`, a filesystem without working `flock`, or a failed bind |
+| `4` | a non-loopback `--addr`, a filesystem without working `flock`, a missing portal URL, or a failed bind |
 | `5` | the authority lock was contended at boot, or the listener failed after it started |
 
 Exit 3 and 5 are restartable; the unit's `Restart=on-failure` handles 5 without a human. Exit 2 must
@@ -119,4 +148,12 @@ not burn the restart budget, which is why `RestartPreventExitStatus=2` exists in
   journal is kept and never re-POSTed.
 - A client disconnect during a refresh still completes the refresh and writes the new authority.
 - An expired token with a `sent` journal is `503`, and the upstream sees no request at all.
+- An expired token with a `sent` journal at an older epoch than the authority's is served, while the
+  same epoch stays `503`.
+- A refresh POST lands on the token endpoint and never on the inference upstream; the tests inject
+  separate upstream and token endpoints and assert the upstream sees zero refresh POSTs.
+- An unreadable credential witness refuses startup with exit 2 and no listener.
+- Stop waits for an in-flight refresh and leaves `auth.json` refreshed with no journal left behind.
+- Portal error text is not echoed in logged refusal messages; only a closed-set classification
+  reaches the error.
 - `-race` clean while a server is starting, serving, and shutting down.
