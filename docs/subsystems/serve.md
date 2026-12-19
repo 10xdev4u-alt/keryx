@@ -118,8 +118,9 @@ A refresh that was already counted can be waiting out the 30 s authority lock wh
 and the POST after it gets its own 75 s budget. The ten-second drain plus the 75 s wait stays inside
 systemd's 90 s stop timeout for the common case, but lock wait plus POST can exceed it; if systemd's
 stop timeout ends the process first, the journal still keeps the successor from re-posting. The bound
-is a deliberate tradeoff: the daemon never exits between an accepted POST and its journal by its own
-choice, but it cannot make a portal answer arrive before the stop budget ends.
+is a deliberate tradeoff: a counted refresh is waited for up to the budget so its answer can be
+recorded, but the daemon will not wait past the budget for an answer that never arrives; the `sent`
+journal then keeps the successor from re-posting until a human re-authenticates.
 
 There is no read or write deadline on the server: a completion may think for minutes, and a deadline
 here would turn a slow model into a failure. `ReadHeaderTimeout` is ten seconds, which bounds only a

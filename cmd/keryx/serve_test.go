@@ -34,9 +34,9 @@ type fakePortal struct {
 	hits    []hit
 	status  int
 	refresh string
-	// entered, when non-nil, is closed when a token POST arrives; hold, when
+	// entered, when non-nil, is closed when a request arrives; hold, when
 	// non-nil, blocks the answer until it is closed. Together they let a test
-	// cancel serve while the POST is certainly unanswered, instead of racing a
+	// cancel serve while a request is certainly unanswered, instead of racing a
 	// fixed sleep.
 	entered chan struct{}
 	hold    chan struct{}
@@ -57,16 +57,16 @@ func (p *fakePortal) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	})
 	status, answer := p.status, p.refresh
 	entered, hold := p.entered, p.hold
-	p.entered = nil // close once, on the first token POST
+	p.entered = nil // close once, on the first held request
 	p.mu.Unlock()
 
+	if entered != nil {
+		close(entered)
+	}
+	if hold != nil {
+		<-hold
+	}
 	if r.URL.Path == "/api/oauth/token" {
-		if entered != nil {
-			close(entered)
-		}
-		if hold != nil {
-			<-hold
-		}
 		w.Header().Set("Content-Type", "application/json")
 		if status != 0 && status != http.StatusOK {
 			// A portal can refuse the refresh itself; the test that forwards that
@@ -1433,6 +1433,94 @@ func TestServeWaitsForAnInFlightRefreshOnStop(t *testing.T) {
 	}
 	if _, ok, err := cred.ReadJournal(cred.JournalPath(state)); err != nil || ok {
 		t.Fatalf("journal ok=%v err=%v, want the answer applied and unlinked", ok, err)
+	}
+}
+
+// TestServeClosesTheRefreshGateWhenStopBegins: the gate must shut when the
+// stop is requested, before the connection drain waits for handlers. Otherwise
+// a request admitted before the stop can be held upstream, receive a 401 during
+// the drain, and start a refresh POST after the process has stopped counting on
+// waiting for it. The 401 is released only after the listener is closed (so the
+// shutdown path has run); the connection is still draining under stopGrace.
+func TestServeClosesTheRefreshGateWhenStopBegins(t *testing.T) {
+	upstream := &fakePortal{status: http.StatusUnauthorized}
+	upstreamSrv := httptest.NewServer(upstream)
+	defer upstreamSrv.Close()
+	hit := make(chan struct{})
+	hold := make(chan struct{})
+	upstream.entered = hit
+	upstream.hold = hold
+	token, tokenURL := newTokenEndpoint(t)
+
+	dir := t.TempDir()
+	auth := filepath.Join(dir, ".hermes", "auth.json")
+	state := filepath.Join(dir, "state")
+	writeAuthority(t, auth, "tok-a", "rt-a", time.Now().Add(time.Hour))
+
+	s := startServe(t, serveOptions{
+		addr: "127.0.0.1:0", upstream: mustURL(t, upstreamSrv.URL), portal: tokenURL,
+		authPath: auth, stateDir: state,
+		// Long enough that the handler is still draining when the 401 lands.
+		stopGrace: 5 * time.Second,
+	})
+	joined := false
+	t.Cleanup(func() {
+		s.cancel()
+		if joined {
+			return
+		}
+		select {
+		case <-s.done:
+		case <-time.After(10 * time.Second):
+			t.Errorf("serve did not stop during cleanup:\n%s", s.errOut.String())
+		}
+	})
+
+	client := &http.Client{Timeout: 15 * time.Second}
+	go func() {
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://"+s.addr+"/v1/models", nil)
+		if err != nil {
+			return
+		}
+		if resp, err := client.Do(req); err == nil {
+			io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+		}
+	}()
+	select {
+	case <-hit:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the upstream request never arrived")
+	}
+
+	s.cancel()
+	// The listener closes at the start of Shutdown, after the gate is shut. Poll
+	// it closed rather than sleeping: this orders the release after close().
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		conn, err := net.DialTimeout("tcp", s.addr, 50*time.Millisecond)
+		if err != nil {
+			break
+		}
+		conn.Close()
+		if time.Now().After(deadline) {
+			t.Fatal("serve never closed its listener after the stop")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	close(hold)
+
+	select {
+	case code := <-s.done:
+		joined = true
+		if code != 0 {
+			t.Fatalf("serve exit = %d, want 0:\n%s", code, s.errOut.String())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("serve did not stop")
+	}
+	if n := token.refreshPosts(); n != 0 {
+		t.Fatalf("the token endpoint saw %d POSTs after stop was requested; a handler in the drain started a refresh with the gate open", n)
 	}
 }
 
