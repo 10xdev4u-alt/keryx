@@ -22,6 +22,7 @@ is the derivation.
 | `~/.hermes/auth.json` → `credential_pool.nous[0]` | **derived** row, re-seeded from the authority on every start | keryx best-effort |
 | `~/.local/state/keryx/refresh-inflight.json` | the journal: `phase: sent \| answered`, epoch, fingerprints, status, body, edge header | keryx, atomically |
 | `~/.local/state/keryx/credential-epoch` | the last epoch this process applied for one refresh-token chain (fingerprint), out of reach of an `auth.json` restore | keryx, atomically |
+| `~/.local/state/keryx/credential-quarantine.json` | a terminal refusal for one refresh-token chain (fingerprint, epoch, closed-set reason, time); refuses POSTs until a new login | keryx, atomically; removed by login |
 | `~/.hermes/shared/nous_auth.json` | stale mirror. **Never read, never write.** Its one reader redeems what it reads | nobody |
 
 The journal sits outside `~/.hermes` because Hermes repair paths may rewrite that tree.
@@ -33,6 +34,7 @@ refresh(why):                          # why = ticker | 401 | force
   lock auth.lock, fail closed          # contention -> exit 5, never POST
   re-read providers.nous
   high-water epoch > disk epoch     -> refuse (backup restore), runbook
+  quarantine names this grant       -> ErrTerminal, never POST (login clears)
   journal for another credential     -> discard, it describes a session that is gone
   journal sent, later disk epoch     -> discard: an accepted refresh rotates, so it never was
   journal sent, same credential      -> unresolved: never POST (re-login changes the token)
@@ -44,7 +46,7 @@ refresh(why):                          # why = ticker | 401 | force
   journal{sent} durable     -> POST, 10 s connect / 75 s total
   200                       -> journal{answered,200,body,mitigated} durable -> apply -> epoch+=1
   timeout                   -> stay "sent": unknown; serve if unexpired; never re-POST
-  non-2xx                   -> classify, unlink; terminal -> sign-in;
+  non-2xx                   -> classify, unlink; terminal -> record quarantine (fingerprint+epoch), sign-in;
                                endpoint 5xx/unrecognised -> retryable + possibly-spent (ticker skips);
                                edge challenge -> retryable
 ```
@@ -63,6 +65,15 @@ that carries the chain's previous token is still refused. The ticker gate is a f
 plan's jitter exists to break a herd, and one-owner means there is no herd. One state directory
 belongs to one authority; a second authority sharing it has a lower epoch and is refused with the
 same restore-shaped `ErrEpochRegressed` by design — the state dir is per daemon, not per user.
+
+A terminal refusal is recorded in `credential-quarantine.json` with the refused refresh-token
+fingerprint, epoch, a closed-set reason and a timestamp. `Refresher.Refresh`, `Replay` and
+`CheckQuarantine` (used by `serve`'s `AccessToken`) refuse a matching grant with `ErrTerminal`
+without POSTing, across restarts; a record for another fingerprint is stale and ignored, and a
+restored older authority of the same chain still carries the matching fingerprint. A successful
+`StoreLogin` removes the file. An unreadable quarantine is `ErrQuarantineUnreadable` and refuses
+refresh, replay and serving rather than guessing; a 5xx-after-spend `ErrPossiblySpent` is not a
+terminal refusal and stays the ticker's local guard, with its ambiguity tracked in #36.
 
 ## The drill seam, and the two commands that drive it
 
@@ -116,9 +127,10 @@ rotated answers `ErrRetryable` too, and that case is [#36](https://github.com/10
 where a restart re-POSTs a spent token. A 5xx or an unrecognised non-2xx from the endpoint also wraps
 `ErrPossiblySpent` and carries the refused grant's fingerprint (`RejectedFingerprint`), so the serve
 ticker does not re-POST that grant automatically; the demand-driven 401 path is unchanged until #36
-is resolved and durable quarantine is #56. Row R's `500` arrives before rotation, so that row is safe;
-the code cannot know for a status alone. A journal from a crashed run is 2, not 5: the drill cannot see a
-peer, and a live refresh and a dead one leave the same file.
+is resolved. Terminal refusals are quarantined durably as described above. Row R's `500` arrives
+before rotation, so that row is safe; the code cannot know for a status alone. A journal from a
+crashed run is 2, not 5: the drill cannot see a peer, and a live refresh and a dead one leave the same
+file.
 
 ## Login
 
@@ -245,6 +257,10 @@ loopback portal, and it is held to the same sandbox rule as the drill commands; 
 - A login over an existing authority is the next epoch, never a reset.
 - A login over an unreadable authority is refused and the file is unchanged.
 - A grant with no usable expiry, or a scope without `inference:invoke`, is refused.
+- A terminal refusal is quarantined across restarts; a restored older authority of the same chain
+  and an unreadable quarantine both refuse to POST; a new login clears it.
+- A ticker-refused 5xx (`ErrPossiblySpent`) is not re-posted automatically while the refresh token
+  is unchanged; a grant change clears the local skip.
 
 ## Failure vocabulary
 

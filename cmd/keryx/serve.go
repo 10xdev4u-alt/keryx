@@ -377,6 +377,10 @@ func boot(r *cred.Refresher, logger *log.Logger, errOut io.Writer) int {
 		fmt.Fprintf(errOut, "keryx serve: %v\n", err)
 		fmt.Fprintln(errOut, "keryx serve: the credential witness cannot be read, so a restored authority cannot be ruled out; see docs/runbook/login.md")
 		return 2
+	case errors.Is(err, cred.ErrQuarantineUnreadable):
+		fmt.Fprintf(errOut, "keryx serve: %v\n", err)
+		fmt.Fprintln(errOut, "keryx serve: the credential quarantine cannot be read, so a terminally refused grant cannot be ruled out; see docs/runbook/login.md")
+		return 2
 	case errors.Is(err, cred.ErrUnknownOutcome):
 		logger.Printf("boot: %v", err)
 		logger.Printf("boot: serving the on-disk token; a refresh POST may already have happened, so nothing will re-post")
@@ -425,6 +429,11 @@ type diskCredential struct {
 func (d *diskCredential) AccessToken(context.Context) (string, error) {
 	c, err := cred.Read(d.authPath)
 	if err != nil {
+		return "", err
+	}
+	// A terminal refusal quarantines the grant: serving its token would invite
+	// a 401 and another POST of a token the portal already rejected.
+	if err := cred.CheckQuarantine(c, d.stateDir); err != nil {
 		return "", err
 	}
 	// An expired token normally buys a 401 and then a refresh. A journal that

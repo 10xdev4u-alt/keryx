@@ -205,7 +205,7 @@ and then use it at 2am.
 `posts()` to zero.
 
 ```sh
-rm -rf "$KERYX_STATE_DIR/refresh-inflight.json" "$KERYX_STATE_DIR/credential-epoch"
+rm -rf "$KERYX_STATE_DIR/refresh-inflight.json" "$KERYX_STATE_DIR/credential-epoch" "$KERYX_STATE_DIR/credential-quarantine.json"
 cp ~/.hermes/auth.json "$AUTH"
 start_stub
 F0="$(fp)"
@@ -280,7 +280,7 @@ epoch(); fp(); posts(); phase()
 Run it first, on a fresh sandbox, before any kill. If it fails, the drill is not measuring anything.
 
 ```sh
-rm -rf "$KERYX_STATE_DIR/refresh-inflight.json" "$KERYX_STATE_DIR/credential-epoch"
+rm -rf "$KERYX_STATE_DIR/refresh-inflight.json" "$KERYX_STATE_DIR/credential-epoch" "$KERYX_STATE_DIR/credential-quarantine.json"
 cp ~/.hermes/auth.json "$AUTH"
 start_stub
 HOME="$DRILL_HOME" ./dist/keryx drill refresh --drill --portal-url "$STUB"; echo "exit $?"

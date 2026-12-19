@@ -444,6 +444,10 @@ func StoreLogin(authPath, stateDir string, c Credential, wait time.Duration, now
 		if err := r.replaceWitness(stored); err != nil {
 			return fmt.Errorf("%w: %v", ErrStoredUnwitnessed, err)
 		}
+		// A login is a deliberate replacement of the grant: the old grant's
+		// quarantine must not describe the new chain. Best effort — a stale
+		// record names the old fingerprint and is ignored by CheckQuarantine.
+		_ = RemoveQuarantine(stateDir)
 		return nil
 	})
 	if errors.Is(err, ErrStoredUnwitnessed) {

@@ -171,6 +171,11 @@ func (r *Refresher) Refresh(ctx context.Context, why Why, failedAccessToken stri
 		if err := r.refuseRestore(disk); err != nil {
 			return err
 		}
+		// A terminal refusal is durable: do not resolve journals or POST for a
+		// grant the portal already rejected until a new login replaces it.
+		if err := CheckQuarantine(disk, r.StateDir); err != nil {
+			return bindGrant(err, disk)
+		}
 
 		// A journal is resolved before anything else: applying its answer is
 		// the one path that completes a refresh without a second POST.
@@ -235,6 +240,12 @@ func (r *Refresher) Replay() (Outcome, error) {
 			return err
 		}
 		if err := r.refuseRestore(disk); err != nil {
+			return err
+		}
+		// A quarantine that names this grant means the portal already rejected
+		// it: boot refuses (exit 2) until a login replaces the chain. An
+		// unreadable quarantine refuses for the same reason.
+		if err := CheckQuarantine(disk, r.StateDir); err != nil {
 			return err
 		}
 		_, resolvedOutcome, handled, err := r.resolveJournalLocked(disk, true)
@@ -327,10 +338,16 @@ func (r *Refresher) resolveJournalLocked(disk Credential, atBoot bool) (Credenti
 	}
 
 	if j.Status != http.StatusOK {
+		classification := terminalOrRetryable(j.Status, j.Mitigated, []byte(j.Body))
+		if errors.Is(classification, ErrTerminal) {
+			if qerr := r.recordQuarantine(disk); qerr != nil {
+				classification = errors.Join(classification, qerr)
+			}
+		}
 		if err := RemoveJournal(path); err != nil {
 			return Credential{}, "", false, err
 		}
-		return Credential{}, "", true, terminalOrRetryable(j.Status, j.Mitigated, []byte(j.Body))
+		return Credential{}, "", true, classification
 	}
 
 	answeredAt := j.AnsweredAt
@@ -415,13 +432,19 @@ func (r *Refresher) redeem(ctx context.Context, c Credential) (Credential, error
 	}
 
 	if status != http.StatusOK {
+		classification := terminalOrRetryable(status, answer.Mitigated, body)
+		if errors.Is(classification, ErrTerminal) {
+			if qerr := r.recordQuarantine(c); qerr != nil {
+				classification = errors.Join(classification, qerr)
+			}
+		}
 		if err := RemoveJournal(r.journalPath()); err != nil && journalErr == nil {
 			journalErr = err
 		}
 		// Classification outranks the journal's fate: the caller needs to know
 		// whether to sign in again. Only the classification leaves here; the
 		// portal's body and headers are never echoed.
-		return Credential{}, terminalOrRetryable(status, answer.Mitigated, body)
+		return Credential{}, classification
 	}
 
 	// A 200 is applied from memory even if its journal is not durable: the
