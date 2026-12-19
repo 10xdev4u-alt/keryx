@@ -975,8 +975,8 @@ func TestRestoreWithAJournalIsRefusedBeforeTheAnswer(t *testing.T) {
 }
 
 // TestSentJournalWithALaterEpochIsDiscarded: the same refresh token at a later
-// epoch proves the POST was never accepted (an accepted refresh rotates), so the
-// record must not latch.
+// epoch means a newer answer has already been applied without rotating the
+// token, so the older sent record is obsolete and must not latch.
 func TestSentJournalWithALaterEpochIsDiscarded(t *testing.T) {
 	dir := t.TempDir()
 	state := filepath.Join(dir, "state")

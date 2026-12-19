@@ -274,6 +274,20 @@ func readAll(t *testing.T, r io.Reader) string {
 	return string(b)
 }
 
+// serveRefused runs serve on a context with a short deadline and writes its
+// stderr into errOut. A refusal test whose refusal regresses would otherwise
+// serve forever and hang the package until go test's own timeout; here the
+// deadline fires and serve exits 0, so the code assertion fails with its
+// message instead.
+func serveRefused(t *testing.T, errOut *bytes.Buffer, opt serveOptions) int {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	opt.out = io.Discard
+	opt.errOut = errOut
+	return serve(ctx, opt)
+}
+
 func TestServeForwardsTheDiskToken(t *testing.T) {
 	portal := &fakePortal{}
 	upstream := httptest.NewServer(portal)
@@ -516,10 +530,11 @@ func TestServeKeepsASentJournalAndServes(t *testing.T) {
 }
 
 // TestAnExpiredTokenWhoseSentJournalTheAuthorityOutranIsServed: resolveJournalLocked
-// discards a sent journal at an earlier epoch than the authority's, because the
-// same refresh token surviving a rotation proves the POST was never accepted. The
-// preflight must use the same rule; latching here would turn a healthy credential
-// into a permanent 503.
+// discards a sent journal at an earlier epoch than the authority's: a newer
+// answer was applied at the later epoch without rotating the refresh token, so
+// the older sent record is obsolete (a failed answered-journal write after a
+// successful POST leaves exactly this state). The preflight must use the same
+// rule; latching here would turn a healthy credential into a permanent 503.
 func TestAnExpiredTokenWhoseSentJournalTheAuthorityOutranIsServed(t *testing.T) {
 	dir := t.TempDir()
 	auth := filepath.Join(dir, ".hermes", "auth.json")
@@ -699,10 +714,9 @@ func TestServeRefusesANonLoopbackAddress(t *testing.T) {
 	writeAuthority(t, auth, "tok-a", "rt-a", time.Now().Add(time.Hour))
 
 	var errOut bytes.Buffer
-	code := serve(context.Background(), serveOptions{
+	code := serveRefused(t, &errOut, serveOptions{
 		addr: "0.0.0.0:0", upstream: mustURL(t, "http://127.0.0.1:1"), portal: mustURL(t, "http://127.0.0.1:2"),
 		authPath: auth, stateDir: filepath.Join(dir, "state"),
-		out: io.Discard, errOut: &errOut,
 	})
 	if code != 4 {
 		t.Fatalf("exit = %d, want 4:\n%s", code, errOut.String())
@@ -726,10 +740,9 @@ func TestServeRefusesAPortAlreadyInUse(t *testing.T) {
 	writeAuthority(t, auth, "tok-a", "rt-a", time.Now().Add(time.Hour))
 
 	var errOut bytes.Buffer
-	code := serve(context.Background(), serveOptions{
+	code := serveRefused(t, &errOut, serveOptions{
 		addr: occupied.Addr().String(), upstream: mustURL(t, "http://127.0.0.1:1"), portal: mustURL(t, "http://127.0.0.1:2"),
 		authPath: auth, stateDir: filepath.Join(dir, "state"),
-		out: io.Discard, errOut: &errOut,
 	})
 	if code != 3 {
 		t.Fatalf("exit = %d, want 3:\n%s", code, errOut.String())
@@ -739,11 +752,10 @@ func TestServeRefusesAPortAlreadyInUse(t *testing.T) {
 func TestServeWithoutACredentialIsExit2(t *testing.T) {
 	dir := t.TempDir()
 	var errOut bytes.Buffer
-	code := serve(context.Background(), serveOptions{
+	code := serveRefused(t, &errOut, serveOptions{
 		addr: "127.0.0.1:0", upstream: mustURL(t, "http://127.0.0.1:1"), portal: mustURL(t, "http://127.0.0.1:2"),
 		authPath: filepath.Join(dir, ".hermes", "auth.json"),
 		stateDir: filepath.Join(dir, "state"),
-		out:      io.Discard, errOut: &errOut,
 	})
 	if code != 2 {
 		t.Fatalf("exit = %d, want 2:\n%s", code, errOut.String())
@@ -823,8 +835,7 @@ func TestServeRefusesACorruptJournal(t *testing.T) {
 	var errOut bytes.Buffer
 	code := serve(ctx, serveOptions{
 		addr: "127.0.0.1:0", upstream: mustURL(t, "http://127.0.0.1:1"), portal: mustURL(t, "http://127.0.0.1:2"),
-		authPath: auth, stateDir: state,
-		out: io.Discard, errOut: &errOut,
+		authPath: auth, stateDir: state, out: io.Discard, errOut: &errOut,
 	})
 	if code != 2 {
 		t.Fatalf("exit = %d, want 2:\n%s", code, errOut.String())
@@ -862,10 +873,9 @@ func TestServeRefusesACorruptAuthority(t *testing.T) {
 	}
 
 	var errOut bytes.Buffer
-	code := serve(context.Background(), serveOptions{
+	code := serveRefused(t, &errOut, serveOptions{
 		addr: "127.0.0.1:0", upstream: mustURL(t, "http://127.0.0.1:1"), portal: mustURL(t, "http://127.0.0.1:2"),
 		authPath: auth, stateDir: filepath.Join(dir, "state"),
-		out: io.Discard, errOut: &errOut,
 	})
 	if code != 2 {
 		t.Fatalf("exit = %d, want 2:\n%s", code, errOut.String())
@@ -910,10 +920,9 @@ func TestServeStopsWhenAPeerHoldsTheAuthLock(t *testing.T) {
 	// someone" from "boots anyway and learns the same thing later".
 	start := time.Now()
 	var errOut bytes.Buffer
-	code := serve(context.Background(), serveOptions{
+	code := serveRefused(t, &errOut, serveOptions{
 		addr: "127.0.0.1:0", upstream: mustURL(t, "http://127.0.0.1:1"), portal: mustURL(t, "http://127.0.0.1:2"),
 		authPath: auth, stateDir: filepath.Join(dir, "state"),
-		out: io.Discard, errOut: &errOut,
 	})
 	elapsed := time.Since(start)
 	if code != 5 {
@@ -946,10 +955,9 @@ func TestServeStopsOnATerminalJournal(t *testing.T) {
 	})
 
 	var errOut bytes.Buffer
-	code := serve(context.Background(), serveOptions{
+	code := serveRefused(t, &errOut, serveOptions{
 		addr: "127.0.0.1:0", upstream: mustURL(t, "http://127.0.0.1:1"), portal: mustURL(t, "http://127.0.0.1:2"),
 		authPath: auth, stateDir: state,
-		out: io.Discard, errOut: &errOut,
 	})
 	if code != 2 {
 		t.Fatalf("exit = %d, want 2:\n%s", code, errOut.String())
@@ -1083,10 +1091,9 @@ func TestServeRefusesAnAddrWithoutAPort(t *testing.T) {
 	writeAuthority(t, auth, "tok-a", "rt-a", time.Now().Add(time.Hour))
 
 	var errOut bytes.Buffer
-	code := serve(context.Background(), serveOptions{
+	code := serveRefused(t, &errOut, serveOptions{
 		addr: "127.0.0.1", upstream: mustURL(t, "http://127.0.0.1:1"), portal: mustURL(t, "http://127.0.0.1:2"),
 		authPath: auth, stateDir: filepath.Join(dir, "state"),
-		out: io.Discard, errOut: &errOut,
 	})
 	if code != 4 {
 		t.Fatalf("exit = %d, want 4:\n%s", code, errOut.String())
@@ -1102,10 +1109,9 @@ func TestServeRefusesAnUnusablePort(t *testing.T) {
 	writeAuthority(t, auth, "tok-a", "rt-a", time.Now().Add(time.Hour))
 
 	var errOut bytes.Buffer
-	code := serve(context.Background(), serveOptions{
+	code := serveRefused(t, &errOut, serveOptions{
 		addr: "127.0.0.1:99999", upstream: mustURL(t, "http://127.0.0.1:1"), portal: mustURL(t, "http://127.0.0.1:2"),
 		authPath: auth, stateDir: filepath.Join(dir, "state"),
-		out: io.Discard, errOut: &errOut,
 	})
 	if code != 4 {
 		t.Fatalf("exit = %d, want 4:\n%s", code, errOut.String())
@@ -1200,6 +1206,28 @@ func TestRefreshesDrainWaitsForTheLastLeaver(t *testing.T) {
 	}
 }
 
+// TestRefreshesCloseRefusesNewWorkWhileWaitRuns: close and wait are separate so
+// shutdown can shut the gate when the stop is requested, before the connection
+// drain finishes. A refresh already counted is still waited for; a new one is
+// refused.
+func TestRefreshesCloseRefusesNewWorkWhileWaitRuns(t *testing.T) {
+	var b refreshes
+	if !b.enter() {
+		t.Fatal("enter refused before close")
+	}
+	b.close()
+	if b.enter() {
+		t.Fatal("enter succeeded after close")
+	}
+	if b.wait(20 * time.Millisecond) {
+		t.Fatal("wait reported idle while a refresh was running")
+	}
+	b.leave()
+	if !b.wait(time.Second) {
+		t.Fatal("wait did not report idle after the refresh left")
+	}
+}
+
 // TestRefreshesDrainReportsATimeout: the stop is bounded. A POST that outlives
 // the limit makes drain report false so the caller can log it; the gate stays
 // closed either way.
@@ -1229,10 +1257,9 @@ func TestServeRefusesToStartWithoutAPortal(t *testing.T) {
 	writeAuthority(t, auth, "tok-a", "rt-a", time.Now().Add(time.Hour))
 
 	var errOut bytes.Buffer
-	code := serve(context.Background(), serveOptions{
+	code := serveRefused(t, &errOut, serveOptions{
 		addr: "127.0.0.1:0", upstream: mustURL(t, "http://127.0.0.1:1"),
 		authPath: auth, stateDir: filepath.Join(dir, "state"),
-		out: io.Discard, errOut: &errOut,
 	})
 	if code != 4 {
 		t.Fatalf("exit = %d, want 4:\n%s", code, errOut.String())
@@ -1343,11 +1370,30 @@ func TestServeWaitsForAnInFlightRefreshOnStop(t *testing.T) {
 		// still unanswered, so the refresh wait is the thing under test.
 		stopGrace: 50 * time.Millisecond,
 	})
+	// A failed assertion must not leave serve holding the listener and owner
+	// lock while the servers it depends on are closed. Cleanups run LIFO, so
+	// this joins serve before newTokenEndpoint's Close runs.
+	joined := false
+	t.Cleanup(func() {
+		s.cancel()
+		if joined {
+			return
+		}
+		select {
+		case <-s.done:
+		case <-time.After(10 * time.Second):
+			t.Errorf("serve did not stop during cleanup:\n%s", s.errOut.String())
+		}
+	})
 
 	// The client is expected to be cut by the drain; its outcome is not the point.
 	client := &http.Client{Timeout: 5 * time.Second}
 	go func() {
-		if resp, err := client.Get("http://" + s.addr + "/v1/models"); err == nil {
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://"+s.addr+"/v1/models", nil)
+		if err != nil {
+			return
+		}
+		if resp, err := client.Do(req); err == nil {
 			resp.Body.Close()
 		}
 	}()
@@ -1362,6 +1408,7 @@ func TestServeWaitsForAnInFlightRefreshOnStop(t *testing.T) {
 	// return; without the refresh wait it exits here and fails this assertion.
 	select {
 	case code := <-s.done:
+		joined = true
 		t.Fatalf("serve exited %d while a refresh was still in flight:\n%s", code, s.errOut.String())
 	case <-time.After(250 * time.Millisecond):
 	}
@@ -1369,6 +1416,7 @@ func TestServeWaitsForAnInFlightRefreshOnStop(t *testing.T) {
 	unblock()
 	select {
 	case code := <-s.done:
+		joined = true
 		if code != 0 {
 			t.Fatalf("serve exit = %d, want 0:\n%s", code, s.errOut.String())
 		}

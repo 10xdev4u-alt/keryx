@@ -93,11 +93,12 @@ latched at boot: a peer rotation discards the journal while the process runs, an
 
 `journalForbidsRefresh` mirrors the epoch rule in `resolveJournalLocked` (`internal/cred/refresh.go`):
 a `sent` journal for the same refresh-token fingerprint at an older epoch than the authority's
-`credential_epoch` is discarded, because the same refresh token surviving a rotation proves the POST
-was never accepted. The expired token is then served. At the same epoch, when the authority carries no
-epoch, or when the journal is ahead of the authority (the resolver's restore refusal, reported as
-`cred.ErrEpochRegressed`), the `503` refusal stands. A journal for a different fingerprint describes a
-chain that has ended and does not block the new credential.
+`credential_epoch` is discarded, because a newer answer was applied at the later epoch without
+rotating the refresh token, so the older sent journal is obsolete (a failed answered-journal write
+after a successful POST leaves exactly this state). The expired token is then served. At the same
+epoch, when the authority carries no epoch, or when the journal is ahead of the authority (the
+resolver's restore refusal, reported as `cred.ErrEpochRegressed`), the `503` refusal stands. A journal
+for a different fingerprint describes a chain that has ended and does not block the new credential.
 
 ## Shutdown
 
@@ -106,14 +107,19 @@ completion still running after ten seconds has had its time; a daemon restart is
 the port. The drain is ten seconds in production and is overridable via `serveOptions.stopGrace` in
 tests.
 
-After the drain, serve closes the refresh gate — a handler still unwinding from the drain cannot
-start a new POST the process has stopped waiting for — and waits up to `refreshGrace`
-(`cred.DefaultPostTimeout`, 75 s) for in-flight detached refresh POSTs to finish recording their
-answer before returning 0. If one is still running after that it logs and still exits 0; the `sent`
-journal keeps the successor from re-posting. The same gate and wait run when the listener fails on
-its own (exit 5). The ten-second drain plus this wait stays inside systemd's 90 s stop timeout; a
-refresh that is also waiting out the 30 s authority lock can exceed it, and systemd's stop timeout
-ends the process with the journal still protecting the successor.
+As soon as a stop is requested, serve closes the refresh gate — a handler still winding down in the
+connection drain cannot start a new POST the process has stopped waiting for. It then drains
+connections and waits up to `refreshGrace` (`cred.DefaultPostTimeout`, 75 s) for in-flight detached
+refresh POSTs to finish recording their answer before returning 0. If one is still running after that
+it logs and still exits 0; the `sent` journal keeps the successor from re-posting until a human
+re-authenticates. The same gate and wait run when the listener fails on its own (exit 5).
+
+A refresh that was already counted can be waiting out the 30 s authority lock when the stop begins,
+and the POST after it gets its own 75 s budget. The ten-second drain plus the 75 s wait stays inside
+systemd's 90 s stop timeout for the common case, but lock wait plus POST can exceed it; if systemd's
+stop timeout ends the process first, the journal still keeps the successor from re-posting. The bound
+is a deliberate tradeoff: the daemon never exits between an accepted POST and its journal by its own
+choice, but it cannot make a portal answer arrive before the stop budget ends.
 
 There is no read or write deadline on the server: a completion may think for minutes, and a deadline
 here would turn a slow model into a failure. `ReadHeaderTimeout` is ten seconds, which bounds only a

@@ -273,9 +273,9 @@ func (r *Refresher) resolveJournalLocked(disk Credential, atBoot bool) (Credenti
 				"%w: the authority carries epoch %d but the POST was made at epoch %d; a backup or snapshot was restored",
 				ErrEpochRegressed, disk.Epoch, j.Epoch)
 		}
-		// The same refresh token at a later epoch: an answer that did not rotate
-		// was applied after the POST was sent, which proves the POST was never
-		// accepted. Discard rather than latch.
+		// The same refresh token at a later epoch: a newer answer was applied after
+		// this sent journal was written and did not rotate the refresh token, so
+		// the journal is obsolete. Discard rather than latch.
 		if disk.EpochSet && disk.Epoch > j.Epoch {
 			return Credential{}, "", false, RemoveJournal(path)
 		}

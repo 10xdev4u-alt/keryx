@@ -266,6 +266,11 @@ func serve(ctx context.Context, opt serveOptions) int {
 
 	select {
 	case <-ctx.Done():
+		// Stop admitting refresh POSTs as soon as the stop is requested, not
+		// only after the connection drain: a handler still winding down from the
+		// drain that gets a 401 must not start a POST the process has already
+		// stopped waiting for.
+		source.refreshes.close()
 		logger.Printf("shutting down")
 		grace := opt.stopGrace
 		if grace <= 0 {
@@ -285,11 +290,10 @@ func serve(ctx context.Context, opt serveOptions) int {
 		// detached from the client that asked for it, so it can outlive both the
 		// client and the drain; exiting here would leave a `sent` journal the
 		// successor refuses to resolve, and once the old access token lapses
-		// there is nothing left to serve. Closing the gate first refuses any
-		// refresh a still-unwinding handler has not started yet, then the wait
-		// lets the running ones record their answer, bounded so a stop still
-		// ends inside systemd's ninety seconds.
-		if !source.refreshes.drain(refreshGrace) {
+		// there is nothing left to serve. The gate is already closed (above);
+		// wait lets the running refreshes record their answer, bounded so a stop
+		// still ends inside systemd's ninety seconds.
+		if !source.refreshes.wait(refreshGrace) {
 			logger.Printf("shutdown: a refresh was still in flight after %s; its journal keeps the successor from re-posting", refreshGrace)
 		}
 		return 0
@@ -432,7 +436,7 @@ func (d *diskCredential) Refresh(ctx context.Context, failed string) (string, er
 // A mutex and a channel rather than sync.WaitGroup: an Add that races a Wait is
 // a documented misuse of WaitGroup, and a handler can reach enter between the
 // drain and the wait. The gate removes the late arrival, and the re-checking
-// loop in drain handles a leaver closing the idle channel before the waiter
+// loop in wait handles a leaver closing the idle channel before the waiter
 // wakes. A refresh that is already counted is left to finish.
 type refreshes struct {
 	mu      sync.Mutex
@@ -441,8 +445,8 @@ type refreshes struct {
 	idle    chan struct{} // created at the first enter and closed when n returns to zero
 }
 
-// enter reports whether a refresh may start. Once drain has been called it
-// returns false for good.
+// enter reports whether a refresh may start. Once close or drain has been
+// called it returns false for good.
 func (b *refreshes) enter() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -466,13 +470,20 @@ func (b *refreshes) leave() {
 	}
 }
 
-// drain closes the gate to new refreshes and waits until the counted ones have
-// left, or the limit elapses. It reports whether it saw the count reach zero,
-// so the caller can say which case the stop ended in.
-func (b *refreshes) drain(limit time.Duration) bool {
-	deadline := time.Now().Add(limit)
+// close shuts the gate to new refreshes. It does not wait; shutdown calls it
+// when the stop is requested, before the connection drain begins.
+func (b *refreshes) close() {
 	b.mu.Lock()
 	b.closing = true
+	b.mu.Unlock()
+}
+
+// wait blocks until the counted refreshes have left, or the limit elapses. It
+// reports whether it saw the count reach zero, so the caller can say which case
+// the stop ended in.
+func (b *refreshes) wait(limit time.Duration) bool {
+	deadline := time.Now().Add(limit)
+	b.mu.Lock()
 	for {
 		if b.n == 0 {
 			b.mu.Unlock()
@@ -496,6 +507,13 @@ func (b *refreshes) drain(limit time.Duration) bool {
 	}
 }
 
+// drain closes the gate and waits; it is the whole stop promise for callers
+// that have not already closed the gate (the listener-failure exit).
+func (b *refreshes) drain(limit time.Duration) bool {
+	b.close()
+	return b.wait(limit)
+}
+
 // journalForbidsRefresh returns the refusal an expired token earns, or nil when
 // the journal does not block a refresh. It reports the one journal state that
 // blocks a POST for this credential: a sent phase for the same refresh-token
@@ -509,10 +527,11 @@ func (d *diskCredential) journalForbidsRefresh(c cred.Credential) error {
 	if j.Phase != cred.PhaseSent || j.RefreshFingerprint != cred.Fingerprint(c.RefreshToken) {
 		return nil
 	}
-	// Mirror resolveJournalLocked's discard branch: the same refresh token on
-	// disk at a later epoch than the POST proves the POST was never accepted, so
-	// there is nothing to protect and the token is good to serve. Latching here
-	// would turn a healthy credential into a permanent 503.
+	// Mirror resolveJournalLocked's discard branch: the authority is at a later
+	// epoch than this sent journal with the same refresh token, so a newer
+	// answer has already been applied and the older journal is obsolete; there
+	// is nothing to protect and the token is good to serve. Latching here would
+	// turn a healthy credential into a permanent 503.
 	if c.EpochSet && c.Epoch > j.Epoch {
 		return nil
 	}
