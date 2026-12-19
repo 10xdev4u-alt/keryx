@@ -975,8 +975,8 @@ func TestRestoreWithAJournalIsRefusedBeforeTheAnswer(t *testing.T) {
 }
 
 // TestSentJournalWithALaterEpochIsDiscarded: the same refresh token at a later
-// epoch proves the POST was never accepted (an accepted refresh rotates), so the
-// record must not latch.
+// epoch means a newer answer has already been applied without rotating the
+// token, so the older sent record is obsolete and must not latch.
 func TestSentJournalWithALaterEpochIsDiscarded(t *testing.T) {
 	dir := t.TempDir()
 	state := filepath.Join(dir, "state")
@@ -1343,9 +1343,10 @@ func TestFirstGenerationBakKeepsTheWitness(t *testing.T) {
 
 func authPathIn(dir string) string { return filepath.Join(dir, "auth.json") }
 
-// TestWitnessErrorsAreUnknown: the witness is a fallback safety net, so a
-// witness that cannot be read must stop the POST, not be ignored.
-func TestWitnessErrorsAreUnknown(t *testing.T) {
+// TestWitnessErrorsRefuseThePost: an unreadable witness is not a missing one.
+// The POST has to stop, and boot must be able to tell why (ErrWitnessUnreadable)
+// so it refuses to open the port instead of treating the failure as unknown.
+func TestWitnessErrorsRefuseThePost(t *testing.T) {
 	for name, corrupt := range map[string]func(path string){
 		"directory": func(path string) { _ = os.Mkdir(path, 0o700) },
 		"not json":  func(path string) { _ = os.WriteFile(path, []byte("not json\n"), 0o600) },
@@ -1362,13 +1363,58 @@ func TestWitnessErrorsAreUnknown(t *testing.T) {
 				t.Error("POSTed without a trustworthy witness")
 			})
 			r := testRefresher(auth, state, portal.srv.URL)
-			if _, _, err := r.Refresh(context.Background(), WhyForce, ""); !errors.Is(err, ErrUnknownOutcome) {
-				t.Fatalf("err = %v, want ErrUnknownOutcome", err)
+			if _, _, err := r.Refresh(context.Background(), WhyForce, ""); !errors.Is(err, ErrWitnessUnreadable) {
+				t.Fatalf("err = %v, want ErrWitnessUnreadable", err)
 			}
 			if portal.posts.Load() != 0 {
 				t.Fatalf("POSTs = %d, want 0", portal.posts.Load())
 			}
 		})
+	}
+}
+
+// TestTerminalRefusalDoesNotEchoThePortalBody: the portal's error_description is
+// untrusted text and this error is logged by the daemon. The classification may
+// name a known code (invalid_grant) and nothing else from the body.
+func TestTerminalRefusalDoesNotEchoThePortalBody(t *testing.T) {
+	body := []byte(`{"error":"invalid_grant","error_description":"CANARY-DO-NOT-LOG refresh token already used; see https://portal.invalid/reset?token=CANARY2"}`)
+	err := terminalOrRetryable(http.StatusUnauthorized, "", body)
+	if !errors.Is(err, ErrTerminal) {
+		t.Fatalf("err = %v, want ErrTerminal", err)
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "invalid_grant") {
+		t.Fatalf("message %q lost the classification", msg)
+	}
+	for _, canary := range []string{"CANARY-DO-NOT-LOG", "CANARY2", "portal.invalid", "refresh token already used"} {
+		if strings.Contains(msg, canary) {
+			t.Fatalf("message %q echoes portal text %q", msg, canary)
+		}
+	}
+
+	// An unrecognised code must not be echoed either, and a reuse hint in the
+	// description still classifies without leaking the description.
+	weird := []byte(`{"error":"CANARY-CODE","error_description":"CANARY-DESC refresh token reuse detected"}`)
+	err = terminalOrRetryable(http.StatusBadRequest, "", weird)
+	if !errors.Is(err, ErrTerminal) {
+		t.Fatalf("masked error = %v, want ErrTerminal", err)
+	}
+	if strings.Contains(err.Error(), "CANARY") {
+		t.Fatalf("message %q echoes portal text", err.Error())
+	}
+	other := []byte(`{"error":"CANARY-CODE","error_description":"something else"}`)
+	if msg := terminalOrRetryable(http.StatusBadRequest, "", other).Error(); strings.Contains(msg, "CANARY") {
+		t.Fatalf("message %q echoes an unrecognised code", msg)
+	}
+
+	// The edge-challenge header is read and journaled for classification; its
+	// value must not be logged either.
+	edge := terminalOrRetryable(http.StatusForbidden, "CANARY-MITIGATED", nil)
+	if !errors.Is(edge, ErrRetryable) {
+		t.Fatalf("edge refusal = %v, want ErrRetryable", edge)
+	}
+	if strings.Contains(edge.Error(), "CANARY") {
+		t.Fatalf("edge refusal %q echoes the mitigation header", edge.Error())
 	}
 }
 

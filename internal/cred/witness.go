@@ -23,6 +23,12 @@ func (r *Refresher) highWaterPath() string {
 	return filepath.Join(r.StateDir, "credential-epoch")
 }
 
+// ErrWitnessUnreadable means a witness file exists but cannot be read or parsed.
+// It is deliberately not ErrUnknownOutcome: no POST is in question here, and the
+// question the witness answers — whether the authority on disk is a restore — has
+// no safe default. A refresh refuses, and a daemon must not open its port.
+var ErrWitnessUnreadable = errors.New("credential witness is unreadable")
+
 // highWater is the last epoch this program applied for one refresh-token chain,
 // kept outside reach of a restore of the authority: auth.json.bak holds a
 // previous, spent refresh token, and restoring it would otherwise look like an
@@ -62,19 +68,19 @@ func (r *Refresher) recordHighWater(c Credential) error {
 }
 
 // readWitness returns the witness and whether there is one. A witness that
-// cannot be read is ErrUnknownOutcome: the caller must not guess what an epoch it
-// could not parse would have said.
+// cannot be read is ErrWitnessUnreadable: the caller must not guess what an epoch
+// it could not parse would have said.
 func (r *Refresher) readWitness() (highWater, bool, error) {
 	data, err := os.ReadFile(r.highWaterPath())
 	if errors.Is(err, os.ErrNotExist) {
 		return highWater{}, false, nil
 	}
 	if err != nil {
-		return highWater{}, false, fmt.Errorf("%w: read the witness %s: %v", ErrUnknownOutcome, r.highWaterPath(), err)
+		return highWater{}, false, fmt.Errorf("%w: read %s: %v", ErrWitnessUnreadable, r.highWaterPath(), err)
 	}
 	var hw highWater
 	if err := json.Unmarshal(data, &hw); err != nil {
-		return highWater{}, false, fmt.Errorf("%w: the witness %s is not JSON: %v", ErrUnknownOutcome, r.highWaterPath(), err)
+		return highWater{}, false, fmt.Errorf("%w: %s is not JSON: %v", ErrWitnessUnreadable, r.highWaterPath(), err)
 	}
 	return hw, true, nil
 }
@@ -89,15 +95,6 @@ func (r *Refresher) replaceWitness(c Credential) error {
 		return err
 	}
 	return writeFileAtomic(r.highWaterPath(), append(data, '\n'))
-}
-
-// checkWitnessReadable fails when a witness exists but cannot be parsed. A login
-// refuses before writing rather than after: the repair it promises is the
-// witness replacement, and an authority stored without one would be refused by
-// the daemon on bytes the login could not read.
-func (r *Refresher) checkWitnessReadable() error {
-	_, _, err := r.readWitness()
-	return err
 }
 
 // refuseRestore stops when the authority carries a lower epoch than one already
@@ -117,11 +114,11 @@ func (r *Refresher) refuseRestore(c Credential) error {
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("%w: read the witness %s: %v", ErrUnknownOutcome, r.highWaterPath(), err)
+		return fmt.Errorf("%w: read %s: %v", ErrWitnessUnreadable, r.highWaterPath(), err)
 	}
 	var hw highWater
 	if err := json.Unmarshal(data, &hw); err != nil {
-		return fmt.Errorf("%w: the witness %s is not JSON: %v", ErrUnknownOutcome, r.highWaterPath(), err)
+		return fmt.Errorf("%w: %s is not JSON: %v", ErrWitnessUnreadable, r.highWaterPath(), err)
 	}
 	if !c.EpochSet {
 		if hw.Fingerprint != Fingerprint(c.RefreshToken) {

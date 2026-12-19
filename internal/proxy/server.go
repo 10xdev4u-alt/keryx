@@ -147,6 +147,14 @@ func New(cfg Config) (*Server, error) {
 	}, nil
 }
 
+// IsLoopbackHost reports whether host is one of the spellings the bind and the
+// Host gate accept. The command checks it before binding, so a non-loopback
+// address is refused before a socket exists; New checks the final address again
+// because a bind on port 0 has no port until the kernel picks one.
+func IsLoopbackHost(host string) bool {
+	return isLoopbackName(host)
+}
+
 // isLoopbackName accepts exactly the spellings the docs advertise, for the bind
 // and for the Host header alike. A wildcard bind serves the credential to the
 // local network, and 127.0.0.0/8 is larger than the one address the Host gate
@@ -243,7 +251,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		s.logf("%s %s -> 503 credential: %v", r.Method, r.URL.Path, err)
 		s.refuse(w, r, http.StatusServiceUnavailable, "credential_unavailable",
-			"keryx cannot read an access token; see `keryx login`")
+			"keryx has no usable access token; the daemon log names the state, and docs/runbook/login.md says what to do")
 		return
 	}
 	s.forward(w, r, body, token)

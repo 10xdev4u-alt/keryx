@@ -41,7 +41,7 @@ func TestUnknownCommandIsMisuse(t *testing.T) {
 }
 
 func TestUnimplementedCommandsSayWhichMilestone(t *testing.T) {
-	for _, cmd := range []string{"serve", "status", "watch"} {
+	for _, cmd := range []string{"status", "watch"} {
 		var out bytes.Buffer
 		if code := run([]string{cmd}, strings.NewReader(""), &out, &bytes.Buffer{}); code != 4 {
 			t.Errorf("%s: exit = %d, want 4", cmd, code)

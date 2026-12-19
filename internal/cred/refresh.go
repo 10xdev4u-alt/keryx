@@ -81,10 +81,13 @@ var (
 // exit 5 during a normal Hermes refresh instead of adopting its result.
 const (
 	defaultLockWait = 30 * time.Second
-	defaultTimeout  = 75 * time.Second
-	dialTimeout     = 10 * time.Second
-	journalBodyCap  = 16 << 10
-	maxResponseSize = 1 << 20
+	// DefaultPostTimeout is the deadline a refresh POST gets when Refresher.Timeout
+	// is zero. It is exported so a caller that waits for detached refreshes at
+	// shutdown (keryx serve) uses the same bound instead of duplicating it.
+	DefaultPostTimeout = 75 * time.Second
+	dialTimeout        = 10 * time.Second
+	journalBodyCap     = 16 << 10
+	maxResponseSize    = 1 << 20
 
 	// refreshMargin is the plan's 10 minute ticker window. The plan also asks
 	// for jitter, which exists to break a herd; a herd needs two redeemers of
@@ -270,9 +273,9 @@ func (r *Refresher) resolveJournalLocked(disk Credential, atBoot bool) (Credenti
 				"%w: the authority carries epoch %d but the POST was made at epoch %d; a backup or snapshot was restored",
 				ErrEpochRegressed, disk.Epoch, j.Epoch)
 		}
-		// The same refresh token at a later epoch: an answer that did not rotate
-		// was applied after the POST was sent, which proves the POST was never
-		// accepted. Discard rather than latch.
+		// The same refresh token at a later epoch: a newer answer was applied after
+		// this sent journal was written and did not rotate the refresh token, so
+		// the journal is obsolete. Discard rather than latch.
 		if disk.EpochSet && disk.Epoch > j.Epoch {
 			return Credential{}, "", false, RemoveJournal(path)
 		}
@@ -407,7 +410,8 @@ func (r *Refresher) redeem(ctx context.Context, c Credential) (Credential, error
 			journalErr = err
 		}
 		// Classification outranks the journal's fate: the caller needs to know
-		// whether to sign in again. The body survives in this error.
+		// whether to sign in again. Only the classification leaves here; the
+		// portal's body and headers are never echoed.
 		return Credential{}, terminalOrRetryable(status, answer.Mitigated, body)
 	}
 
@@ -523,7 +527,7 @@ func (r *Refresher) timeout() time.Duration {
 	if r.Timeout > 0 {
 		return r.Timeout
 	}
-	return defaultTimeout
+	return DefaultPostTimeout
 }
 
 func (r *Refresher) lockWait() time.Duration {
@@ -619,7 +623,7 @@ func terminalOrRetryable(status int, mitigated string, body []byte) error {
 	// is the edge, not the grant, so credentials are kept. A replay has no
 	// header to read, so the value is journaled with the answer.
 	if mitigated != "" && (status == 403 || status == 429) {
-		return fmt.Errorf("%w: edge challenged the refresh (status %d, %s)", ErrRetryable, status, mitigated)
+		return fmt.Errorf("%w: the edge challenged the refresh (status %d)", ErrRetryable, status)
 	}
 
 	var payload struct {
@@ -632,17 +636,31 @@ func terminalOrRetryable(status int, mitigated string, body []byte) error {
 		// The token endpoint rejected the refresh token without naming a code.
 		code = "invalid_grant"
 	}
-	desc := payload.Description
-	if len(desc) > 200 {
-		desc = desc[:200]
-	}
+	// Nothing from the body reaches an error string verbatim: these strings are
+	// logged by the caller, and the plan forbids logging a response body. The
+	// code is echoed only from a closed set, and the description is read for the
+	// reuse hint and then dropped.
 	switch {
 	case code == "invalid_grant", code == "invalid_token", code == "refresh_token_reused":
-		return fmt.Errorf("%w: %s %s", ErrTerminal, code, desc)
-	case strings.Contains(strings.ToLower(desc), "reuse"):
-		return fmt.Errorf("%w: %s", ErrTerminal, desc)
+		return fmt.Errorf("%w: the portal rejected the grant (%s)", ErrTerminal, portalCode(code))
+	case strings.Contains(strings.ToLower(payload.Description), "reuse"):
+		return fmt.Errorf("%w: the portal named the rejection as token reuse", ErrTerminal)
 	default:
-		return fmt.Errorf("%w: status %d %s", ErrRetryable, status, code)
+		return fmt.Errorf("%w: status %d, %s", ErrRetryable, status, portalCode(code))
+	}
+}
+
+// portalCode maps the portal's error field onto a closed set. It exists because
+// that field is untrusted text and its only safe use is a classification.
+func portalCode(code string) string {
+	switch code {
+	case "invalid_grant", "invalid_token", "refresh_token_reused", "invalid_request",
+		"invalid_client", "server_error", "temporarily_unavailable":
+		return code
+	case "":
+		return "no error code"
+	default:
+		return "an unrecognised error code"
 	}
 }
 

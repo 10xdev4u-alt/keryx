@@ -79,8 +79,8 @@ func TestStoreLoginRefusesACorruptWitness(t *testing.T) {
 	before, _ := os.ReadFile(auth)
 
 	c := Credential{AccessToken: "fresh-access", RefreshToken: "fresh-refresh", ExpiresAt: now.Add(time.Hour)}
-	if _, err := StoreLogin(auth, state, c, 0, now); !errors.Is(err, ErrUnknownOutcome) {
-		t.Fatalf("err = %v, want ErrUnknownOutcome", err)
+	if _, err := StoreLogin(auth, state, c, 0, now); !errors.Is(err, ErrWitnessUnreadable) {
+		t.Fatalf("err = %v, want ErrWitnessUnreadable", err)
 	}
 	if after, _ := os.ReadFile(auth); string(after) != string(before) {
 		t.Fatal("the authority changed under a witness it could not read")

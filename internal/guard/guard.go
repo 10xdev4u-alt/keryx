@@ -83,6 +83,25 @@ var allowedEndpoint = []string{
 	filepath.Join("internal", "guard") + string(filepath.Separator),
 }
 
+// endpointAllowed reports whether rel may name the token endpoint.
+//
+// A _test.go anywhere may, because a test that stands up a fake portal has to
+// recognize the path it answers, and the shipping binary is what the rule is
+// about. The distinction is the file name, not the directory: allowlisting
+// cmd/keryx would let the daemon's own production code POST a refresh next to
+// the one already in internal/cred, which is the rule's whole subject.
+func endpointAllowed(rel string) bool {
+	if strings.HasSuffix(rel, "_test.go") {
+		return true
+	}
+	for _, prefix := range allowedEndpoint {
+		if strings.HasPrefix(rel, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 // Scan walks root and returns every violation, ordered by file and line.
 func Scan(root string) ([]Violation, error) {
 	var out []Violation
@@ -392,15 +411,6 @@ const drillPath = "github.com/10xdev4u-alt/keryx/internal/drill"
 func drillAllowed(rel string) bool {
 	return strings.HasPrefix(rel, filepath.Join("internal", "drill")+string(filepath.Separator)) ||
 		strings.HasSuffix(rel, "_test.go")
-}
-
-func endpointAllowed(rel string) bool {
-	for _, prefix := range allowedEndpoint {
-		if strings.HasPrefix(rel, prefix) {
-			return true
-		}
-	}
-	return false
 }
 
 func isReadOnlySurface(rel string) bool {
