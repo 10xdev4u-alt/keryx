@@ -12,8 +12,10 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -31,16 +33,21 @@ type hit struct {
 }
 
 type fakePortal struct {
-	mu      sync.Mutex
-	hits    []hit
-	status  int
-	refresh string
+	mu        sync.Mutex
+	hits      []hit
+	status    int
+	refresh   string
+	mitigated string // x-vercel-mitigated header value, when a test sets one
 	// entered, when non-nil, is closed when a request arrives; hold, when
 	// non-nil, blocks the answer until it is closed. Together they let a test
 	// cancel serve while a request is certainly unanswered, instead of racing a
 	// fixed sleep.
 	entered chan struct{}
 	hold    chan struct{}
+	// onToken, when non-nil, runs inside a token POST before its captured answer
+	// is written. A test uses it to change the authority while the refused POST
+	// is still the grant under judgment.
+	onToken func()
 }
 
 func (p *fakePortal) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -56,8 +63,8 @@ func (p *fakePortal) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		refresh: r.Header.Get("x-nous-refresh-token"),
 		body:    string(body),
 	})
-	status, answer := p.status, p.refresh
-	entered, hold := p.entered, p.hold
+	status, answer, mitigated := p.status, p.refresh, p.mitigated
+	entered, hold, onToken := p.entered, p.hold, p.onToken
 	p.entered = nil // close once, on the first held request
 	p.mu.Unlock()
 
@@ -68,7 +75,13 @@ func (p *fakePortal) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		<-hold
 	}
 	if r.URL.Path == "/api/oauth/token" {
+		if onToken != nil {
+			onToken()
+		}
 		w.Header().Set("Content-Type", "application/json")
+		if mitigated != "" {
+			w.Header().Set("x-vercel-mitigated", mitigated)
+		}
 		if status != 0 && status != http.StatusOK {
 			// A portal can refuse the refresh itself; the test that forwards that
 			// refusal sets the status here.
@@ -127,6 +140,13 @@ func (p *fakePortal) refreshPosts() int {
 func (p *fakePortal) setStatus(status int, refresh string) {
 	p.mu.Lock()
 	p.status, p.refresh = status, refresh
+	p.mu.Unlock()
+}
+
+// setMitigated sets or clears x-vercel-mitigated for later token answers.
+func (p *fakePortal) setMitigated(value string) {
+	p.mu.Lock()
+	p.mitigated = value
 	p.mu.Unlock()
 }
 
@@ -1179,42 +1199,6 @@ func TestServeRefreshesAtThePortalAndRetries(t *testing.T) {
 	}
 }
 
-// TestRefreshesDrainWaitsForTheLastLeaver pins the counter the shutdown wait is
-// built on and the gate it closes: a drain begun while work is running must not
-// return until the last leaver, and an enter after drain is refused so a handler
-// unwinding from the connection drain cannot start a refresh nobody waits for.
-func TestRefreshesDrainWaitsForTheLastLeaver(t *testing.T) {
-	var b refreshes
-	if !b.enter() {
-		t.Fatal("enter refused before drain")
-	}
-	drained := make(chan bool, 1)
-	go func() { drained <- b.drain(2 * time.Second) }()
-	waitFor(t, "the drain to close the gate", func() bool {
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		return b.closing
-	})
-
-	select {
-	case <-drained:
-		t.Fatal("drain returned while a refresh was still running")
-	case <-time.After(50 * time.Millisecond):
-	}
-	if b.enter() {
-		t.Fatal("enter succeeded after drain closed the gate")
-	}
-	b.leave()
-	select {
-	case ok := <-drained:
-		if !ok {
-			t.Fatal("drain reported a timeout after the refresh left")
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("drain did not return after the refresh left")
-	}
-}
-
 // TestRefreshesCloseRefusesNewWorkWhileWaitRuns: close and wait are separate so
 // shutdown can shut the gate when the stop is requested, before the connection
 // drain finishes. A refresh already counted is still waited for; a new one is
@@ -1234,26 +1218,6 @@ func TestRefreshesCloseRefusesNewWorkWhileWaitRuns(t *testing.T) {
 	b.leave()
 	if !b.wait(time.Second) {
 		t.Fatal("wait did not report idle after the refresh left")
-	}
-}
-
-// TestRefreshesDrainReportsATimeout: the stop is bounded. A POST that outlives
-// the limit makes drain report false so the caller can log it; the gate stays
-// closed either way.
-func TestRefreshesDrainReportsATimeout(t *testing.T) {
-	var b refreshes
-	if !b.enter() {
-		t.Fatal("enter refused before drain")
-	}
-	if b.drain(20 * time.Millisecond) {
-		t.Fatal("drain reported idle while a refresh was running")
-	}
-	if b.enter() {
-		t.Fatal("enter succeeded after a timed-out drain")
-	}
-	b.leave()
-	if !b.drain(time.Second) {
-		t.Fatal("drain did not report idle after the refresh left")
 	}
 }
 
@@ -1560,6 +1524,10 @@ func TestTickerRefreshesTenMinutesBeforeExpiry(t *testing.T) {
 		c, err := cred.Read(auth)
 		return err == nil && c.AccessToken == "tok-refreshed"
 	})
+	waitFor(t, "the ticker's journal to be unlinked", func() bool {
+		_, ok, err := cred.ReadJournal(cred.JournalPath(state))
+		return err == nil && !ok
+	})
 	// The new token has an hour left; many more ticks must not POST again.
 	time.Sleep(50 * time.Millisecond)
 	if n := token.refreshPosts(); n != 1 {
@@ -1593,6 +1561,7 @@ func TestTickerLeavesAFreshCredentialAlone(t *testing.T) {
 	})
 	defer s.stop(t)
 
+	waitFor(t, "the ticker goroutine to run", tickerOnStack)
 	time.Sleep(100 * time.Millisecond) // many ticks
 	if n := token.refreshPosts(); n != 0 {
 		t.Fatalf("token endpoint saw %d POSTs with 30 minutes left, want 0", n)
@@ -1667,16 +1636,18 @@ func TestTickerKeepsServingWhenTheLockIsContended(t *testing.T) {
 	}
 
 	// Release the lock, move the credential into the refresh window, and make
-	// the portal answer 503: the retryable failure is logged once and retried.
+	// the portal answer an edge challenge: an edge 429 is retryable before the
+	// grant is touched, so it is logged once and retried.
 	close(release)
 	if err := <-peerDone; err != nil {
 		t.Fatalf("peer lock: %v", err)
 	}
-	token.setStatus(http.StatusServiceUnavailable, "")
+	token.setMitigated("challenge")
+	token.setStatus(http.StatusTooManyRequests, "")
 	rewriteAuthority(t, auth, "tok-a", "rt-a", time.Now().Add(9*time.Minute))
 
 	waitFor(t, "the ticker's retryable refusal to be logged", func() bool {
-		return strings.Contains(s.errOut.String(), "ticker: refresh refused temporarily: portal answered 503")
+		return strings.Contains(s.errOut.String(), "ticker: refresh refused temporarily: the edge challenged the refresh (status 429)")
 	})
 	time.Sleep(80 * time.Millisecond)
 	if got := strings.Count(s.errOut.String(), "ticker: "); got != 2 {
@@ -1688,6 +1659,7 @@ func TestTickerKeepsServingWhenTheLockIsContended(t *testing.T) {
 	}
 
 	// The portal recovers; the next tick succeeds and the rotated token lands.
+	token.setMitigated("")
 	token.setStatus(0, "")
 	waitFor(t, "the ticker to store the recovered portal answer", func() bool {
 		c, err := cred.Read(auth)
@@ -1695,6 +1667,121 @@ func TestTickerKeepsServingWhenTheLockIsContended(t *testing.T) {
 	})
 	if got := strings.Count(s.errOut.String(), "ticker: "); got != 2 {
 		t.Fatalf("ticker log lines grew after recovery: %d:\n%s", got, s.errOut.String())
+	}
+
+	// A later failure after a success is a new streak and logs again.
+	lockedAgain := make(chan struct{})
+	releaseAgain := make(chan struct{})
+	peerAgain := make(chan error, 1)
+	go func() {
+		peerAgain <- cred.WithAuthLock(auth, 2*time.Second, func() error {
+			close(lockedAgain)
+			<-releaseAgain
+			return nil
+		})
+	}()
+	select {
+	case <-lockedAgain:
+	case <-time.After(5 * time.Second):
+		t.Fatal("could not hold the authority lock again")
+	}
+	waitFor(t, "a renewed failure streak to be logged", func() bool {
+		return strings.Count(s.errOut.String(), "ticker: ") == 3
+	})
+	close(releaseAgain)
+	if err := <-peerAgain; err != nil {
+		t.Fatalf("second peer lock: %v", err)
+	}
+}
+
+// TestTickerLogsEachDistinctFailureOncePerStreak: alternating edge 403 and 429
+// challenges are one failure streak with two distinct errors, so each is logged
+// once instead of a line per tick.
+func TestTickerLogsEachDistinctFailureOncePerStreak(t *testing.T) {
+	upstream := &fakePortal{}
+	upstreamSrv := httptest.NewServer(upstream)
+	defer upstreamSrv.Close()
+
+	var hits atomic.Int32
+	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("x-vercel-mitigated", "challenge")
+		if hits.Add(1)%2 == 1 {
+			w.WriteHeader(http.StatusForbidden)
+		} else {
+			w.WriteHeader(http.StatusTooManyRequests)
+		}
+		io.WriteString(w, `{"error":"server_error"}`)
+	}))
+	t.Cleanup(tokenSrv.Close)
+
+	dir := t.TempDir()
+	auth := filepath.Join(dir, ".hermes", "auth.json")
+	state := filepath.Join(dir, "state")
+	writeAuthority(t, auth, "tok-a", "rt-a", time.Now().Add(9*time.Minute))
+
+	s := startServe(t, serveOptions{
+		addr: "127.0.0.1:0", upstream: mustURL(t, upstreamSrv.URL), portal: mustURL(t, tokenSrv.URL),
+		authPath: auth, stateDir: state,
+		refreshEvery: 5 * time.Millisecond,
+	})
+	defer s.stop(t)
+
+	waitFor(t, "both distinct failure texts to be logged", func() bool {
+		out := s.errOut.String()
+		return strings.Contains(out, "ticker: refresh refused temporarily: the edge challenged the refresh (status 403)") &&
+			strings.Contains(out, "ticker: refresh refused temporarily: the edge challenged the refresh (status 429)")
+	})
+	time.Sleep(60 * time.Millisecond) // many more alternating ticks
+	if got := strings.Count(s.errOut.String(), "ticker: "); got != 2 {
+		t.Fatalf("ticker log lines = %d, want 2 (one per distinct error):\n%s", got, s.errOut.String())
+	}
+}
+
+// TestTickerDoesNotRepostAfterAPossiblySpentAnswer: a 5xx after the POST may
+// have consumed the single-use token. The ticker logs once and does not submit
+// the same grant again; a changed authority (a login or peer rotation) clears
+// the skip.
+func TestTickerDoesNotRepostAfterAPossiblySpentAnswer(t *testing.T) {
+	upstream := &fakePortal{}
+	upstreamSrv := httptest.NewServer(upstream)
+	defer upstreamSrv.Close()
+	token, tokenURL := newTokenEndpoint(t)
+	token.setStatus(http.StatusServiceUnavailable, "")
+
+	dir := t.TempDir()
+	auth := filepath.Join(dir, ".hermes", "auth.json")
+	state := filepath.Join(dir, "state")
+	writeAuthority(t, auth, "tok-a", "rt-a", time.Now().Add(9*time.Minute))
+
+	s := startServe(t, serveOptions{
+		addr: "127.0.0.1:0", upstream: mustURL(t, upstreamSrv.URL), portal: tokenURL,
+		authPath: auth, stateDir: state,
+		refreshEvery: 5 * time.Millisecond,
+	})
+	defer s.stop(t)
+
+	waitFor(t, "the ticker's 5xx refusal to be logged", func() bool {
+		return strings.Contains(s.errOut.String(), "ticker: refresh refused temporarily: portal answered 503")
+	})
+	time.Sleep(80 * time.Millisecond) // many ticks on the same fingerprint
+	if n := token.refreshPosts(); n != 1 {
+		t.Fatalf("token endpoint saw %d POSTs after a possibly spent answer, want 1", n)
+	}
+	if got := strings.Count(s.errOut.String(), "ticker: "); got != 1 {
+		t.Fatalf("ticker log lines = %d, want 1:\n%s", got, s.errOut.String())
+	}
+
+	// A new login replaces the grant; the ticker may try the new one.
+	token.setStatus(0, "")
+	rewriteAuthority(t, auth, "tok-new", "rt-new", time.Now().Add(9*time.Minute))
+	waitFor(t, "the ticker to refresh the replacement grant", func() bool {
+		c, err := cred.Read(auth)
+		return err == nil && c.AccessToken == "tok-refreshed"
+	})
+	posts := token.seen()
+	if len(posts) != 2 || posts[0].refresh != "rt-a" || posts[1].refresh != "rt-new" {
+		t.Fatalf("token endpoint saw %+v, want one POST for rt-a and one for rt-new", posts)
 	}
 }
 
@@ -1731,16 +1818,106 @@ func TestTickerDoesNotRepostATerminalRefusal(t *testing.T) {
 		t.Fatalf("ticker log lines = %d, want 1:\n%s", got, s.errOut.String())
 	}
 
-	// A new login replaces the authority; the ticker may try the new grant.
-	token.setStatus(0, "")
+	// An authority that cannot be read is not a new grant: the suppression
+	// stays until a successful read shows a different refresh token.
+	away := auth + ".away"
+	if err := os.Rename(auth, away); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(40 * time.Millisecond) // ticks with an unreadable authority
+	if err := os.Rename(away, auth); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(40 * time.Millisecond)
+	if n := token.refreshPosts(); n != 1 {
+		t.Fatalf("token endpoint saw %d POSTs after the authority was unreadable and came back, want 1", n)
+	}
+	if got := strings.Count(s.errOut.String(), "ticker: "); got != 1 {
+		t.Fatalf("ticker log lines = %d after read errors, want 1:\n%s", got, s.errOut.String())
+	}
+
+	// A new login replaces the authority with a grant the portal also refuses:
+	// the new refusal is a new streak and must be logged, not swallowed by the
+	// old grant's dedup key.
 	rewriteAuthority(t, auth, "tok-new", "rt-new", time.Now().Add(9*time.Minute))
+	waitFor(t, "the new grant's terminal refusal to be logged", func() bool {
+		return strings.Count(s.errOut.String(), "ticker: ") == 2
+	})
+	if n := token.refreshPosts(); n != 2 {
+		t.Fatalf("token endpoint saw %d POSTs for two refused grants, want 2", n)
+	}
+
+	// A healthy portal plus another login lets the ticker refresh the new grant.
+	token.setStatus(0, "")
+	rewriteAuthority(t, auth, "tok-third", "rt-third", time.Now().Add(9*time.Minute))
 	waitFor(t, "the ticker to refresh the replacement grant", func() bool {
 		c, err := cred.Read(auth)
 		return err == nil && c.AccessToken == "tok-refreshed"
 	})
 	posts := token.seen()
-	if len(posts) != 2 || posts[0].refresh != "rt-a" || posts[1].refresh != "rt-new" {
-		t.Fatalf("token endpoint saw %+v, want one POST for rt-a and one for rt-new", posts)
+	if len(posts) != 3 || posts[0].refresh != "rt-a" || posts[1].refresh != "rt-new" || posts[2].refresh != "rt-third" {
+		t.Fatalf("token endpoint saw %+v, want POSTs for rt-a, rt-new, rt-third", posts)
+	}
+}
+
+// TestTickerBindsARefusalToTheGrantThePortalJudged: a login can replace the
+// authority while the refused POST is still returning. The suppression must be
+// keyed to the grant cred judged under auth.lock (rt-a), not to the replacement
+// rt-b that happened to be on disk after the lock was released.
+func TestTickerBindsARefusalToTheGrantThePortalJudged(t *testing.T) {
+	upstream := &fakePortal{}
+	upstreamSrv := httptest.NewServer(upstream)
+	defer upstreamSrv.Close()
+	token, tokenURL := newTokenEndpoint(t)
+	token.setStatus(http.StatusBadRequest, `{"error":"invalid_grant"}`)
+
+	dir := t.TempDir()
+	auth := filepath.Join(dir, ".hermes", "auth.json")
+	state := filepath.Join(dir, "state")
+	writeAuthority(t, auth, "tok-a", "rt-a", time.Now().Add(9*time.Minute))
+
+	var swapOnce sync.Once
+	var swapErr error
+	var swapErrMu sync.Mutex
+	token.onToken = func() {
+		swapOnce.Do(func() {
+			doc := fmt.Sprintf(
+				`{"providers":{"nous":{"access_token":%q,"refresh_token":%q,"token_type":"Bearer","scope":"inference:invoke","expires_at":%q}}}`,
+				"tok-b", "rt-b", time.Now().Add(9*time.Minute).UTC().Format(time.RFC3339))
+			tmp := auth + ".swap"
+			err := os.WriteFile(tmp, []byte(doc), 0o600)
+			if err == nil {
+				err = os.Rename(tmp, auth)
+			}
+			swapErrMu.Lock()
+			swapErr = err
+			swapErrMu.Unlock()
+			token.setStatus(0, "")
+		})
+	}
+
+	s := startServe(t, serveOptions{
+		addr: "127.0.0.1:0", upstream: mustURL(t, upstreamSrv.URL), portal: tokenURL,
+		authPath: auth, stateDir: state,
+		refreshEvery: 5 * time.Millisecond,
+	})
+	defer s.stop(t)
+
+	// The first tick tries rt-a and is refused; the replacement rt-b was never
+	// refused, so the next tick must refresh it.
+	waitFor(t, "the ticker to refresh the replacement grant", func() bool {
+		c, err := cred.Read(auth)
+		return err == nil && c.AccessToken == "tok-refreshed"
+	})
+	swapErrMu.Lock()
+	err := swapErr
+	swapErrMu.Unlock()
+	if err != nil {
+		t.Fatalf("swap authority in hook: %v", err)
+	}
+	posts := token.seen()
+	if len(posts) != 2 || posts[0].refresh != "rt-a" || posts[1].refresh != "rt-b" {
+		t.Fatalf("token endpoint saw %+v, want one refused POST for rt-a and one refresh for rt-b", posts)
 	}
 }
 
@@ -1765,7 +1942,7 @@ func TestTickerStopsWithTheServer(t *testing.T) {
 		refreshEvery: time.Hour,
 		stopGrace:    50 * time.Millisecond,
 	})
-	time.Sleep(20 * time.Millisecond) // let the ticker goroutine enter its select
+	waitFor(t, "the ticker goroutine to start", tickerOnStack)
 	start := time.Now()
 	s.cancel()
 	select {
@@ -1779,9 +1956,45 @@ func TestTickerStopsWithTheServer(t *testing.T) {
 	if elapsed := time.Since(start); elapsed > time.Second {
 		t.Fatalf("shutdown took %s, want prompt cancellation of the ticker", elapsed)
 	}
+	// serve does not join the ticker goroutine; it must have exited on its own
+	// context. A ticker that ignored cancellation would still sit in its select.
+	waitFor(t, "the ticker goroutine to exit", func() bool { return !tickerOnStack() })
 	if token.refreshPosts() != 0 || len(upstream.seen()) != 0 {
 		t.Fatalf("shutdown made requests: token POSTs=%d upstream=%d", token.refreshPosts(), len(upstream.seen()))
 	}
+}
+
+// TestTickerRefreshRefusesAnAlreadyCanceledContext: a tick that wakes after
+// stop was requested must not enter the refresh gate or start a POST.
+func TestTickerRefreshRefusesAnAlreadyCanceledContext(t *testing.T) {
+	dir := t.TempDir()
+	auth := filepath.Join(dir, ".hermes", "auth.json")
+	state := filepath.Join(dir, "state")
+	writeAuthority(t, auth, "tok-a", "rt-a", time.Now().Add(9*time.Minute))
+	source := &diskCredential{
+		authPath: auth, stateDir: state, now: time.Now,
+		refresher: &cred.Refresher{AuthPath: auth, StateDir: state, PortalURL: "http://127.0.0.1:1"},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := source.tickerRefresh(ctx); !errors.Is(err, errTickerClosed) {
+		t.Fatalf("tickerRefresh = %v, want errTickerClosed for a canceled context", err)
+	}
+	source.refreshes.mu.Lock()
+	n := source.refreshes.n
+	source.refreshes.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("the canceled tick was counted as a refresh: n = %d", n)
+	}
+}
+
+// tickerOnStack reports whether a ticker goroutine is currently on the stack.
+// It is how the shutdown test observes the goroutine that serve itself does not
+// join.
+func tickerOnStack() bool {
+	buf := make([]byte, 1<<20)
+	n := runtime.Stack(buf, true)
+	return bytes.Contains(buf[:n], []byte("(*diskCredential).ticker"))
 }
 
 // TestTickerRefreshIsWaitedForOnStop: a ticker POST is detached from the stop
