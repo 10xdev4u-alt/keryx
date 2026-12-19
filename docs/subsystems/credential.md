@@ -27,6 +27,31 @@ is the derivation.
 
 The journal sits outside `~/.hermes` because Hermes repair paths may rewrite that tree.
 
+## Atomic writes and the stale-temp sweep
+
+Every write of the authority, its `.bak`, the journal and the witness goes through
+`writeFileAtomic`: a temp in the target's directory, fsync, rename, directory fsync. The temp is
+named `.keryx-<target-tag>-<pid>-<boot>-<start>-<random>`. The target tag is the first eight bytes of
+the SHA-256 of the target's base name, so a sweep for `auth.json` never touches a temp for
+`auth.json.bak`, the journal or the witness in the same directory.
+
+Before creating its temp, `writeFileAtomic` sweeps `.keryx-*` temps for the same target whose writer
+is provably dead. All writers hold the target's writer lock across create→rename (`auth.json` and its
+`.bak` under `WithAuthLock`, and the journal and witness callers already hold it). The name carries a
+second guarantee that does not depend on the lock: on Linux the writer identity is the boot id
+(`/proc/sys/kernel/random/boot_id`) plus the process start time (`/proc/<pid>/stat` field 22). A temp
+is removed only when its writer is missing, is a zombie, belongs to a different boot, or names a pid
+whose current process has a different start time (pid reuse). A liveness read that fails is unknown
+and keeps the file. Other Unix platforms fall back to process existence (`kill(pid, 0)`); Windows
+uses the process creation time; platforms with no liveness primitive keep every temp. An unrecognised
+`.keryx-*` name — including an older identity-less `.keryx-<random>` temp — has an unknown writer and
+is kept.
+
+A kill at `mid-authority-write` still leaves the complete temp at the pause; the sweep is not
+recovery and never reads it. The next successful write for that target removes it before creating a
+new temp, so a killed refresh followed by a successful boot leaves no `.keryx-*` in the authority's
+directory. A temp whose writer is alive — another process mid-write — is never removed.
+
 ## State machine (the short form)
 
 ```
@@ -99,7 +124,7 @@ hook for that:
 | `before-sent-journal` | `redeem()`, before the `sent` journal write | nothing |
 | `after-sent-journal` | `redeem()`, after `sent`, before the POST | journal `sent` |
 | `after-answered-journal` | `redeem()`, after a 200's `answered` journal, before the authority write | journal `answered` |
-| `mid-authority-write` | `writeFileAtomic()`, after the temp file's fsync, before the rename; `auth.json` only | `.bak`, the complete temp |
+| `mid-authority-write` | `writeFileAtomic()`, after the temp file's fsync, before the rename; `auth.json` only | `.bak`, the complete temp (swept by the next write for `auth.json` once the killed writer is dead) |
 
 The hook prints one stderr line and blocks until it is killed. It cannot skip a write, reorder one, or
 return early, and it is inert unless two things hold: a drill armed it with `EnableDrillSeam(root)`
@@ -275,6 +300,8 @@ loopback portal, and it is held to the same sandbox rule as the drill commands; 
   and an unreadable quarantine both refuse to POST; a new login clears it.
 - A ticker-refused 5xx (`ErrPossiblySpent`) is not re-posted automatically while the refresh token
   is unchanged; a grant change clears the local skip.
+- A dead writer's authority temp is swept before the next temp; a live or unprovable writer's temp
+  is never swept.
 
 ## Failure vocabulary
 

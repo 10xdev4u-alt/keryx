@@ -223,6 +223,7 @@ check "4 after boot: posts" 1 "$(posts)"
 check "4 after boot: fp is the stub's" "$(sfield refresh_fp)" "$(fp)"
 check "4 after boot: access_fp is the stub's" "$(sfield access_fp)" "$(access_fp)"
 check "4 after boot: .bak still reads absent" absent "$(jq -r '.providers.nous.credential_epoch // "absent"' "$AUTH.bak" 2>/dev/null || echo missing)"
+check "4 after boot: no temp left" 0 "$(temps)"
 
 # ---- R ------------------------------------------------------------------------
 echo "== R: a 500 before the grant is a restart, not a page"

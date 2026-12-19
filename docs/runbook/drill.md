@@ -136,7 +136,7 @@ only thing it does, so a drill with the hook is a drill without it, at a chosen 
 | `before-sent-journal` | `redeem()`, before the `sent` journal write (`refresh.go`) | nothing but the pre-drill copy |
 | `after-sent-journal` | `redeem()`, after `sent` is durable and before `post()` | journal `{phase: sent}` |
 | `after-answered-journal` | `redeem()`, after the `answered` journal is durable and before the authority write | journal `{phase: answered, status: 200, body}` |
-| `mid-authority-write` | `writeFileAtomic()`, after the temp file's `fsync` and before the `rename`, for `auth.json` only | journal `answered`, `.bak`, a complete temp file |
+| `mid-authority-write` | `writeFileAtomic()`, after the temp file's `fsync` and before the `rename`, for `auth.json` only | journal `answered`, `.bak`, a complete temp file (swept by the next write for `auth.json`) |
 
 These are the four points of [PLAN.md §9](../plan/PLAN.md), named so that the name says which file is
 already durable. The third and fourth fire only for a 200: a non-200 journal is unlinked immediately
@@ -184,7 +184,7 @@ Run one case at a time from a pristine copy.
 | 2a | `KERYX_DRILL_PAUSE=after-sent-journal`, stub `rotate`; kill when the pause line appears | Journal `{phase: sent, epoch: 0, refresh_fingerprint: F0}`. `auth.json` untouched at `absent`/`F0`. No `.bak`. The stub has not rotated, so `F0` is unspent and `sfield refresh_fp` is still `F0` | Refuse to POST and report `unknown`. Keep the journal, serve the unexpired access token | `posts()=0`, `phase()=sent`, `epoch()=absent`, `fp()=F0`, `sfield revoked=false` | A POST while the file says `sent`. Here the token was unspent and the harm is invisible, which is why 2b is the row that matters |
 | 2b | Stub `hang`, no pause; kill once `sfield refresh_fp` is no longer `F0`, before the answer can arrive | Journal `{phase: sent}`, epoch `0`, `F0`. `auth.json` untouched. The stub has rotated and holds `F1`, which no file on disk has | Identical to 2a: refuse, `unknown`, no POST, serve the unexpired access token | `posts()=1`, `phase()=sent`, `epoch()=absent`, `fp()=F0`, `sfield refresh_fp` is `F1`, `sfield revoked=false` | A second POST of `F0`: the stub answers `refresh_token_reused`, sets `revoked`, and both tokens die, the spent one and the one no file kept. This is the failure the journal exists for |
 | 3 | `KERYX_DRILL_PAUSE=after-answered-journal`, stub `rotate` | Journal `{phase: answered, status: 200, body: <the token answer>}`, epoch `0`, `F0`. `auth.json` untouched at `absent`/`F0`. No `.bak` | Replay the journaled answer: write epoch `1` with `F1`, unlink the journal. No POST | `posts()=1`, `phase()=none`, `epoch()=1`, `fp()=F1` and equals `sfield refresh_fp`, `access_fp()` equals `sfield access_fp` | Either a POST that ignores the answer, which redeems `F0` twice, or the answer applied twice, which lands at `2` with a token already spent |
-| 4 | `KERYX_DRILL_PAUSE=mid-authority-write`, stub `rotate` | Journal `answered`. `.bak` holds the pre-drill file (`absent`, `F0`). `auth.json` still `absent`/`F0`. A `.keryx-*` temp beside `auth.json` holds the complete `1`/`F1` document | Same as 3: replay the journal, write, unlink | `posts()=1`, `phase()=none`, `epoch()=1`, `fp()=F1`, `.bak` reads `absent`, `access_fp()` equals `sfield access_fp` | The authority durable before its journal: a kill here loses the rotated token with no record, the next start sees `absent` and POSTs a spent token |
+| 4 | `KERYX_DRILL_PAUSE=mid-authority-write`, stub `rotate` | Journal `answered`. `.bak` holds the pre-drill file (`absent`, `F0`). `auth.json` still `absent`/`F0`. A `.keryx-*` temp beside `auth.json` holds the complete `1`/`F1` document | Same as 3: replay the journal, write, unlink; the write sweeps the killed writer's temp for `auth.json` before creating its own | `posts()=1`, `phase()=none`, `epoch()=1`, `fp()=F1`, `.bak` reads `absent`, `access_fp()` equals `sfield access_fp`, no `.keryx-*` in the authority directory | The authority durable before its journal: a kill here loses the rotated token with no record, the next start sees `absent` and POSTs a spent token. A surviving temp is a second complete authority beside the first |
 | C | Nothing is killed. Stub `rotate`, one refresh, then a second refresh | After the first: `epoch()=1`, `F1`, no journal, `posts()=1` | The second refresh redeems `F1`, the token the first one wrote | `posts()=2`, `epoch()=2`, `fp()` equals `sfield refresh_fp`, `sfield revoked=false` | Two POSTs for one refresh, or a second refresh that presents `F0`, which the first one already spent. A red control means every green row above is meaningless |
 | R | Nothing is killed. Stub `500`, one refresh | No journal. `auth.json` untouched at `absent`/`F0`. The stub has rotated nothing | Nothing: the refusal spent nothing, so the next tick may POST again | `posts()=1`, `epoch()=absent`, `fp()=F0`, `phase()=none`, `sfield revoked=false`, exit `5` | The refusal kept its journal, moved the authority, or exited `2`: a page for a token that was never spent, and a restart that is safe |
 
@@ -342,16 +342,19 @@ The checksum check is the one step that proves the drill stayed in its sandbox.
 A killed process cannot run `writeFileAtomic`'s deferred cleanup, so case 4 leaves a `.keryx-*` file in
 the directory it was writing to, which here is `$DRILL_HOME/.hermes` and goes away with the directory.
 The file is complete and fsynced and holds the same document the replay writes; only the rename never
-happened.
+happened. The next write for the same target sweeps it: the temp name carries the writer's pid, boot
+and process start identity, and a temp whose writer is provably dead is removed before the new temp is
+created. Case 4's successful boot therefore leaves no `.keryx-*` in the authority directory, and the
+same sweep runs for `auth.json` on the next login or refresh.
 
 ```sh
 ls ~/.hermes/.keryx-* 2>/dev/null
 ```
 
-Anything that prints is a temp file from a run that escaped the sandbox: check the checksum above, then
+Anything that prints is a temp from a run that escaped the sandbox, or an older identity-less
+`.keryx-*` file the sweep cannot prove dead and therefore leaves alone: check the checksum above, then
 delete the file once no `keryx` process is running. A `.keryx-*` file is never referenced by name, and
-the journal replays the same answer, so removing it loses nothing; #38 tracks a sweep, because today
-nothing else removes one.
+the journal replays the same answer, so removing it loses nothing.
 
 ## If a drill touches the real credential
 
