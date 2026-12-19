@@ -44,7 +44,9 @@ refresh(why):                          # why = ticker | 401 | force
   journal{sent} durable     -> POST, 10 s connect / 75 s total
   200                       -> journal{answered,200,body,mitigated} durable -> apply -> epoch+=1
   timeout                   -> stay "sent": unknown; serve if unexpired; never re-POST
-  non-2xx                   -> classify, unlink; terminal -> sign-in, else retryable
+  non-2xx                   -> classify, unlink; terminal -> sign-in;
+                               endpoint 5xx/unrecognised -> retryable + possibly-spent (ticker skips);
+                               edge challenge -> retryable
 ```
 
 Boot replays `answered` and discards it if the authority already carries its epoch — replay is

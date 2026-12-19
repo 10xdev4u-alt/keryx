@@ -564,8 +564,8 @@ type refreshes struct {
 	idle    chan struct{} // created at the first enter and closed when n returns to zero
 }
 
-// enter reports whether a refresh may start. Once close or drain has been
-// called it returns false for good.
+// enter reports whether a refresh may start. Once close has been called it
+// returns false for good.
 func (b *refreshes) enter() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()

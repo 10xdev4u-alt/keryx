@@ -304,7 +304,7 @@ which is how one stubd can rotate once and then refuse.
 |---|---|---|
 | `rotate` | yes | cases 1, 3, 4 and the control |
 | `hang` | yes | case 2b: the rotation happened and the answer never arrives |
-| `500` | no | refused, token still good: `ErrRetryable`, exit `5` (row R), the next tick may POST |
+| `500` | no | refused, token still good: `ErrRetryable` + `ErrPossiblySpent`, exit `5` (row R); the serve ticker suppresses this grant, a demand-driven 401 retry may still POST |
 | `500after` | **yes** | the 5xx that arrives after the grant was spent. See the warning below |
 | `edge403` | no | the edge refused: `x-vercel-mitigated`, retryable, keep the credential |
 | `deny403` | no | the grant refused: terminal, sign in, never retry |
@@ -312,10 +312,11 @@ which is how one stubd can rotate once and then refuse.
 
 The journal must be gone after a refusal, and that is correct only because the four refusing modes do
 not rotate. `500after` rotates and then answers 500, and Keryx unlinks the journal for any non-200
-(`internal/cred/refresh.go`), then returns `ErrRetryable`. So **a drill on `500after` is expected to
-fail today**: the next refresh re-posts the spent token, the stub sets `revoked`, and the chain is
-dead. That is the defect the mode exists to show, filed as #36. Do not write a #10 case that assumes
-the journal already covers a non-200 answer, and do not treat a red `500after` run as a drill bug.
+(`internal/cred/refresh.go`), then returns `ErrRetryable` wrapped with `ErrPossiblySpent`. `serve`'s
+ticker now suppresses the grant after that answer, but the demand-driven 401 path and any direct
+refresh still re-post the spent token, the stub sets `revoked`, and the chain is dead. That is the
+defect the mode exists to show, filed as #36. Do not write a #10 case that assumes the journal
+already covers a non-200 answer, and do not treat a red `500after` run as a drill bug.
 
 ## What a red row means
 
