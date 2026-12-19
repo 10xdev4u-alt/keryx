@@ -1343,9 +1343,10 @@ func TestFirstGenerationBakKeepsTheWitness(t *testing.T) {
 
 func authPathIn(dir string) string { return filepath.Join(dir, "auth.json") }
 
-// TestWitnessErrorsAreUnknown: the witness is a fallback safety net, so a
-// witness that cannot be read must stop the POST, not be ignored.
-func TestWitnessErrorsAreUnknown(t *testing.T) {
+// TestWitnessErrorsRefuseThePost: an unreadable witness is not a missing one.
+// The POST has to stop, and boot must be able to tell why (ErrWitnessUnreadable)
+// so it refuses to open the port instead of treating the failure as unknown.
+func TestWitnessErrorsRefuseThePost(t *testing.T) {
 	for name, corrupt := range map[string]func(path string){
 		"directory": func(path string) { _ = os.Mkdir(path, 0o700) },
 		"not json":  func(path string) { _ = os.WriteFile(path, []byte("not json\n"), 0o600) },
@@ -1362,8 +1363,8 @@ func TestWitnessErrorsAreUnknown(t *testing.T) {
 				t.Error("POSTed without a trustworthy witness")
 			})
 			r := testRefresher(auth, state, portal.srv.URL)
-			if _, _, err := r.Refresh(context.Background(), WhyForce, ""); !errors.Is(err, ErrUnknownOutcome) {
-				t.Fatalf("err = %v, want ErrUnknownOutcome", err)
+			if _, _, err := r.Refresh(context.Background(), WhyForce, ""); !errors.Is(err, ErrWitnessUnreadable) {
+				t.Fatalf("err = %v, want ErrWitnessUnreadable", err)
 			}
 			if portal.posts.Load() != 0 {
 				t.Fatalf("POSTs = %d, want 0", portal.posts.Load())

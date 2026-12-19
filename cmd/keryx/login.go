@@ -192,7 +192,8 @@ func loginFailure(err error, timeout time.Duration, errOut io.Writer) int {
 		errors.Is(err, cred.ErrUnknown),
 		errors.Is(err, cred.ErrEpochRegressed),
 		errors.Is(err, cred.ErrEpochExhausted),
-		errors.Is(err, cred.ErrUnknownOutcome):
+		errors.Is(err, cred.ErrUnknownOutcome),
+		errors.Is(err, cred.ErrWitnessUnreadable):
 		fmt.Fprintf(errOut, "keryx login: %v\nkeryx login: the authority was not changed\n", err)
 		// A refusal that names a code is worth one sentence of what to do.
 		if errors.Is(err, cred.ErrDeviceDenied) {
@@ -207,7 +208,7 @@ func loginFailure(err error, timeout time.Duration, errOut io.Writer) int {
 		if errors.Is(err, cred.ErrEpochExhausted) {
 			fmt.Fprintln(errOut, "keryx login: the epoch counter cannot advance; move the state file that holds it aside deliberately — the witness for a counter at its last value, or the authority when the authority is the one at the top — see docs/runbook/login.md, and log in again")
 		}
-		if errors.Is(err, cred.ErrUnknownOutcome) {
+		if errors.Is(err, cred.ErrUnknownOutcome) || errors.Is(err, cred.ErrWitnessUnreadable) {
 			fmt.Fprintln(errOut, "keryx login: the witness is unreadable, so the store refused rather than guess; see docs/runbook/login.md for the deliberate remedy")
 		}
 		return 2
