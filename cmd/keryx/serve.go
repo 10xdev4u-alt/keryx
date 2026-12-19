@@ -46,13 +46,13 @@ import (
 const defaultInferenceURL = "https://inference-api.nousresearch.com"
 
 // refreshGrace bounds the wait for an in-flight refresh after the HTTP drain. It
-// matches the refresher's own 75 s POST timeout, so a POST that was already
-// running when the stop began gets the full time the refresher would have given
-// it. With the ten-second drain this stays inside systemd's ninety-second stop
-// timeout. A refresh that is also waiting out the 30 s authority lock can still
-// exceed the budget; systemd ends it there, and the journal keeps the successor
-// from re-posting.
-const refreshGrace = 75 * time.Second
+// is the refresher's own POST timeout (cred.DefaultPostTimeout), so a POST that
+// was already running when the stop began gets the full time the refresher would
+// have given it. With the ten-second drain this stays inside systemd's
+// ninety-second stop timeout. A refresh that is also waiting out the 30 s
+// authority lock can still exceed the budget; if systemd's stop timeout ends the
+// process first, the journal keeps the successor from re-posting.
+const refreshGrace = cred.DefaultPostTimeout
 
 const serveUsage = `usage:
   keryx serve [--addr 127.0.0.1:8686]
@@ -86,27 +86,39 @@ func runServe(args []string, out, errOut io.Writer) int {
 		fmt.Fprintf(errOut, "keryx serve: %v\n", err)
 		return 4
 	}
-	upstream, err := url.Parse(defaultInferenceURL)
+	opt, err := serveWiring(home, *addr)
 	if err != nil {
 		fmt.Fprintf(errOut, "keryx serve: %v\n", err)
 		return 4
+	}
+	opt.out = out
+	opt.errOut = errOut
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return serve(ctx, opt)
+}
+
+// serveWiring is the production wiring a real invocation hands to serve. Every
+// other test injects serveOptions, so this is the one place a test can assert
+// the hosts and paths a user actually gets. Swapping the portal for the
+// inference host here would send the refresh token to the wrong origin while
+// every injected test stayed green.
+func serveWiring(home, addr string) (serveOptions, error) {
+	upstream, err := url.Parse(defaultInferenceURL)
+	if err != nil {
+		return serveOptions{}, err
 	}
 	portal, err := url.Parse(defaultPortalURL)
 	if err != nil {
-		fmt.Fprintf(errOut, "keryx serve: %v\n", err)
-		return 4
+		return serveOptions{}, err
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	return serve(ctx, serveOptions{
-		addr:     *addr,
+	return serveOptions{
+		addr:     addr,
 		upstream: upstream,
 		portal:   portal,
 		authPath: filepath.Join(home, ".hermes", "auth.json"),
 		stateDir: cred.StateDir(home),
-		out:      out,
-		errOut:   errOut,
-	})
+	}, nil
 }
 
 // serveOptions is the testable half of the command. Every path is explicit: the
@@ -285,6 +297,11 @@ func serve(ctx context.Context, opt serveOptions) int {
 		if errors.Is(err, http.ErrServerClosed) {
 			return 0
 		}
+		// The listener failed on its own. In-flight handlers may still hold a
+		// refresh POST; the gate and wait apply on this exit too.
+		if !source.refreshes.drain(refreshGrace) {
+			logger.Printf("serve: a refresh was still in flight after %s; its journal keeps the successor from re-posting", refreshGrace)
+		}
 		logger.Printf("serve: %v", err)
 		return 5
 	}
@@ -382,8 +399,10 @@ func (d *diskCredential) AccessToken(context.Context) (string, error) {
 	// to serve nothing rather than invite a second redemption. Check that here,
 	// not at boot: a peer rotation discards the journal while this process is
 	// running, and a latched flag would keep answering 503 afterwards.
-	if !c.ExpiresAt.After(d.now()) && d.journalForbidsRefresh(c) {
-		return "", fmt.Errorf("%w: the access token expired with a refresh journal unresolved; a re-post could redeem it twice", cred.ErrUnknownOutcome)
+	if !c.ExpiresAt.After(d.now()) {
+		if err := d.journalForbidsRefresh(c); err != nil {
+			return "", err
+		}
 	}
 	return c.AccessToken, nil
 }
@@ -477,20 +496,30 @@ func (b *refreshes) drain(limit time.Duration) bool {
 	}
 }
 
-// journalForbidsRefresh reports the one journal state that blocks a POST for
-// this credential: a sent phase for the same refresh-token chain. A journal for
-// another chain describes a session that has ended, and Refresh discards it.
-func (d *diskCredential) journalForbidsRefresh(c cred.Credential) bool {
+// journalForbidsRefresh returns the refusal an expired token earns, or nil when
+// the journal does not block a refresh. It reports the one journal state that
+// blocks a POST for this credential: a sent phase for the same refresh-token
+// chain. A journal for another chain describes a session that has ended, and
+// Refresh discards it.
+func (d *diskCredential) journalForbidsRefresh(c cred.Credential) error {
 	j, ok, err := cred.ReadJournal(cred.JournalPath(d.stateDir))
 	if err != nil || !ok {
-		return false
+		return nil
 	}
 	if j.Phase != cred.PhaseSent || j.RefreshFingerprint != cred.Fingerprint(c.RefreshToken) {
-		return false
+		return nil
 	}
-	// Mirror resolveJournalLocked: the same refresh token on disk at a later
-	// epoch than the POST proves the POST was never accepted, so there is nothing
-	// to protect and the token is good to serve. Latching here would turn a
-	// healthy credential into a permanent 503.
-	return !(c.EpochSet && c.Epoch > j.Epoch)
+	// Mirror resolveJournalLocked's discard branch: the same refresh token on
+	// disk at a later epoch than the POST proves the POST was never accepted, so
+	// there is nothing to protect and the token is good to serve. Latching here
+	// would turn a healthy credential into a permanent 503.
+	if c.EpochSet && c.Epoch > j.Epoch {
+		return nil
+	}
+	// A journal ahead of the authority is the resolver's restore refusal; name
+	// it as such rather than as an unanswered POST.
+	if c.EpochSet && c.Epoch < j.Epoch {
+		return fmt.Errorf("%w: the authority carries epoch %d but the refresh journal was sent at epoch %d; a backup or snapshot may have been restored", cred.ErrEpochRegressed, c.Epoch, j.Epoch)
+	}
+	return fmt.Errorf("%w: the access token expired with a refresh journal unresolved; a re-post could redeem it twice", cred.ErrUnknownOutcome)
 }

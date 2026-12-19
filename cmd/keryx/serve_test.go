@@ -562,6 +562,52 @@ func TestAnExpiredTokenWithASentJournalAtItsEpochIsRefused(t *testing.T) {
 	}
 }
 
+// TestAnExpiredTokenWithASentJournalForAnotherChainIsServed: the journal only
+// blocks the chain whose single-use token it may have spent. A re-login leaves a
+// journal for the old chain, and the new credential must still be served.
+func TestAnExpiredTokenWithASentJournalForAnotherChainIsServed(t *testing.T) {
+	dir := t.TempDir()
+	auth := filepath.Join(dir, ".hermes", "auth.json")
+	state := filepath.Join(dir, "state")
+	writeAuthorityAtEpoch(t, auth, "tok-a", "rt-a", time.Now().Add(-time.Minute), 2)
+	writeJournal(t, state, cred.Journal{
+		Phase:              cred.PhaseSent,
+		Epoch:              2,
+		SentAt:             time.Now().Add(-time.Minute),
+		RefreshFingerprint: cred.Fingerprint("rt-other"),
+	})
+
+	source := &diskCredential{authPath: auth, stateDir: state, now: time.Now}
+	token, err := source.AccessToken(context.Background())
+	if err != nil {
+		t.Fatalf("a journal for another chain forbade the new credential: %v", err)
+	}
+	if token != "tok-a" {
+		t.Fatalf("token = %q, want the disk token", token)
+	}
+}
+
+// TestAnExpiredTokenWithAJournalAheadOfTheAuthorityIsARestoreRefusal: a journal
+// sent at a later epoch than the authority is the resolver's restore state, not
+// an unanswered POST on this authority. It still refuses, and says which one.
+func TestAnExpiredTokenWithAJournalAheadOfTheAuthorityIsARestoreRefusal(t *testing.T) {
+	dir := t.TempDir()
+	auth := filepath.Join(dir, ".hermes", "auth.json")
+	state := filepath.Join(dir, "state")
+	writeAuthorityAtEpoch(t, auth, "tok-a", "rt-a", time.Now().Add(-time.Minute), 1)
+	writeJournal(t, state, cred.Journal{
+		Phase:              cred.PhaseSent,
+		Epoch:              2,
+		SentAt:             time.Now().Add(-time.Minute),
+		RefreshFingerprint: cred.Fingerprint("rt-a"),
+	})
+
+	source := &diskCredential{authPath: auth, stateDir: state, now: time.Now}
+	if _, err := source.AccessToken(context.Background()); !errors.Is(err, cred.ErrEpochRegressed) {
+		t.Fatalf("err = %v, want ErrEpochRegressed", err)
+	}
+}
+
 func TestServeUnknownJournalAndExpiredTokenIs503(t *testing.T) {
 	portal := &fakePortal{}
 	upstream := httptest.NewServer(portal)
@@ -770,8 +816,12 @@ func TestServeRefusesACorruptJournal(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// A deadline keeps a regression that opens the port from hanging the package
+	// until go test's own timeout; it exits 0 when the deadline fires instead.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
 	var errOut bytes.Buffer
-	code := serve(context.Background(), serveOptions{
+	code := serve(ctx, serveOptions{
 		addr: "127.0.0.1:0", upstream: mustURL(t, "http://127.0.0.1:1"), portal: mustURL(t, "http://127.0.0.1:2"),
 		authPath: auth, stateDir: state,
 		out: io.Discard, errOut: &errOut,
@@ -1114,8 +1164,6 @@ func TestServeRefreshesAtThePortalAndRetries(t *testing.T) {
 	}
 }
 
-// TestBusyWaitsForTheLastLeaver pins the counter the shutdown wait is built on: a
-// wait that returns while work is running would restore the bug it exists for.
 // TestRefreshesDrainWaitsForTheLastLeaver pins the counter the shutdown wait is
 // built on and the gate it closes: a drain begun while work is running must not
 // return until the last leaver, and an enter after drain is refused so a handler
@@ -1194,6 +1242,31 @@ func TestServeRefusesToStartWithoutAPortal(t *testing.T) {
 	}
 }
 
+// TestProductionWiringPinsTheTwoHosts: every other test injects serveOptions, so
+// swapping the portal for the inference host in the one wiring line production
+// uses would leave the suite green. Assert that boundary directly.
+func TestProductionWiringPinsTheTwoHosts(t *testing.T) {
+	opt, err := serveWiring("/home/example", "127.0.0.1:8686")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := opt.upstream.String(); got != defaultInferenceURL {
+		t.Fatalf("upstream = %q, want the inference host %q", got, defaultInferenceURL)
+	}
+	if got := opt.portal.String(); got != defaultPortalURL {
+		t.Fatalf("portal = %q, want the credential portal %q", got, defaultPortalURL)
+	}
+	if opt.upstream.String() == opt.portal.String() {
+		t.Fatalf("upstream and portal are both %q; a refresh token would reach the inference host", opt.portal)
+	}
+	if want := filepath.Join("/home/example", ".hermes", "auth.json"); opt.authPath != want {
+		t.Fatalf("authPath = %q, want %q", opt.authPath, want)
+	}
+	if want := cred.StateDir("/home/example"); opt.stateDir != want {
+		t.Fatalf("stateDir = %q, want %q", opt.stateDir, want)
+	}
+}
+
 // TestServeRefusesAnUnreadableWitness: the witness is how boot tells an ordinary
 // authority from a restored backup whose refresh token is spent. An unresolved
 // POST may still be served, because the disk token may work and the journal stops
@@ -1211,14 +1284,23 @@ func TestServeRefusesAnUnreadableWitness(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// A deadline keeps a regression that opens the port from hanging the package
+	// until go test's own timeout; it exits 0 when the deadline fires instead.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
 	var errOut bytes.Buffer
-	code := serve(context.Background(), serveOptions{
+	listened := false
+	code := serve(ctx, serveOptions{
 		addr: "127.0.0.1:0", upstream: mustURL(t, "http://127.0.0.1:1"), portal: mustURL(t, "http://127.0.0.1:2"),
 		authPath: auth, stateDir: state,
 		out: io.Discard, errOut: &errOut,
+		ready: func(string) { listened = true },
 	})
 	if code != 2 {
 		t.Fatalf("exit = %d, want 2:\n%s", code, errOut.String())
+	}
+	if listened {
+		t.Fatal("a listener opened for a witness the daemon cannot read")
 	}
 	if !bytes.Contains(errOut.Bytes(), []byte("witness cannot be read")) {
 		t.Fatalf("output = %q, want the witness named", errOut.String())
@@ -1242,7 +1324,12 @@ func TestServeWaitsForAnInFlightRefreshOnStop(t *testing.T) {
 	// finish before the stop begins and let a missing wait pass.
 	entered := make(chan struct{})
 	token.entered = entered
-	token.hold = make(chan struct{})
+	hold := make(chan struct{})
+	var release sync.Once
+	unblock := func() { release.Do(func() { close(hold) }) }
+	// A t.Fatal below must not leave the fake server blocked in Cleanup's Close.
+	defer unblock()
+	token.hold = hold
 
 	dir := t.TempDir()
 	auth := filepath.Join(dir, ".hermes", "auth.json")
@@ -1279,7 +1366,7 @@ func TestServeWaitsForAnInFlightRefreshOnStop(t *testing.T) {
 	case <-time.After(250 * time.Millisecond):
 	}
 
-	close(token.hold)
+	unblock()
 	select {
 	case code := <-s.done:
 		if code != 0 {

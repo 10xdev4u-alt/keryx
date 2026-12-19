@@ -97,15 +97,6 @@ func (r *Refresher) replaceWitness(c Credential) error {
 	return writeFileAtomic(r.highWaterPath(), append(data, '\n'))
 }
 
-// checkWitnessReadable fails when a witness exists but cannot be parsed. A login
-// refuses before writing rather than after: the repair it promises is the
-// witness replacement, and an authority stored without one would be refused by
-// the daemon on bytes the login could not read.
-func (r *Refresher) checkWitnessReadable() error {
-	_, _, err := r.readWitness()
-	return err
-}
-
 // refuseRestore stops when the authority carries a lower epoch than one already
 // applied for its chain. An unset epoch is not automatically a restore: a fresh
 // Hermes login rebuilds providers.nous from a whitelist and drops the key. The

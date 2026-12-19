@@ -81,10 +81,13 @@ var (
 // exit 5 during a normal Hermes refresh instead of adopting its result.
 const (
 	defaultLockWait = 30 * time.Second
-	defaultTimeout  = 75 * time.Second
-	dialTimeout     = 10 * time.Second
-	journalBodyCap  = 16 << 10
-	maxResponseSize = 1 << 20
+	// DefaultPostTimeout is the deadline a refresh POST gets when Refresher.Timeout
+	// is zero. It is exported so a caller that waits for detached refreshes at
+	// shutdown (keryx serve) uses the same bound instead of duplicating it.
+	DefaultPostTimeout = 75 * time.Second
+	dialTimeout        = 10 * time.Second
+	journalBodyCap     = 16 << 10
+	maxResponseSize    = 1 << 20
 
 	// refreshMargin is the plan's 10 minute ticker window. The plan also asks
 	// for jitter, which exists to break a herd; a herd needs two redeemers of
@@ -524,7 +527,7 @@ func (r *Refresher) timeout() time.Duration {
 	if r.Timeout > 0 {
 		return r.Timeout
 	}
-	return defaultTimeout
+	return DefaultPostTimeout
 }
 
 func (r *Refresher) lockWait() time.Duration {
