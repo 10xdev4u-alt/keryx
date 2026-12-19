@@ -66,7 +66,7 @@ The process holds <state-dir>/owner.lock for its whole life. A second serve in
 the same state directory exits 3, because two daemons would race the journal and
 the witness and neither would be the one to stop.
 
-The inference endpoint is fixed. A stub portal needs the drill work in #53; an
+The inference endpoint is fixed. A stub portal needs the drill work in #54; an
 operator-chosen upstream is how a bearer token reaches a host nobody vetted.`
 
 func runServe(args []string, out, errOut io.Writer) int {

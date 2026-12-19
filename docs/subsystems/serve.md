@@ -134,7 +134,7 @@ not burn the restart budget, which is why `RestartPreventExitStatus=2` exists in
 - The proactive refresh ticker (#52). Without it the first request after expiry pays the refresh;
   the 401 path still makes that invisible to the client.
 - `/health` and the status surfaces (M4).
-- A stub-portal drill (`--drill`, #53). The tests drive `serve` directly with a temp authority and an
+- A stub-portal drill (`--drill`, #54). The tests drive `serve` directly with a temp authority and an
   `httptest` upstream, so no flag exists that could point a bearer token at a host nobody vetted.
 
 ## Tests that define the subsystem
