@@ -1373,6 +1373,51 @@ func TestWitnessErrorsRefuseThePost(t *testing.T) {
 	}
 }
 
+// TestTerminalRefusalDoesNotEchoThePortalBody: the portal's error_description is
+// untrusted text and this error is logged by the daemon. The classification may
+// name a known code (invalid_grant) and nothing else from the body.
+func TestTerminalRefusalDoesNotEchoThePortalBody(t *testing.T) {
+	body := []byte(`{"error":"invalid_grant","error_description":"CANARY-DO-NOT-LOG refresh token already used; see https://portal.invalid/reset?token=CANARY2"}`)
+	err := terminalOrRetryable(http.StatusUnauthorized, "", body)
+	if !errors.Is(err, ErrTerminal) {
+		t.Fatalf("err = %v, want ErrTerminal", err)
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "invalid_grant") {
+		t.Fatalf("message %q lost the classification", msg)
+	}
+	for _, canary := range []string{"CANARY-DO-NOT-LOG", "CANARY2", "portal.invalid", "refresh token already used"} {
+		if strings.Contains(msg, canary) {
+			t.Fatalf("message %q echoes portal text %q", msg, canary)
+		}
+	}
+
+	// An unrecognised code must not be echoed either, and a reuse hint in the
+	// description still classifies without leaking the description.
+	weird := []byte(`{"error":"CANARY-CODE","error_description":"CANARY-DESC refresh token reuse detected"}`)
+	err = terminalOrRetryable(http.StatusBadRequest, "", weird)
+	if !errors.Is(err, ErrTerminal) {
+		t.Fatalf("masked error = %v, want ErrTerminal", err)
+	}
+	if strings.Contains(err.Error(), "CANARY") {
+		t.Fatalf("message %q echoes portal text", err.Error())
+	}
+	other := []byte(`{"error":"CANARY-CODE","error_description":"something else"}`)
+	if msg := terminalOrRetryable(http.StatusBadRequest, "", other).Error(); strings.Contains(msg, "CANARY") {
+		t.Fatalf("message %q echoes an unrecognised code", msg)
+	}
+
+	// The edge-challenge header is read and journaled for classification; its
+	// value must not be logged either.
+	edge := terminalOrRetryable(http.StatusForbidden, "CANARY-MITIGATED", nil)
+	if !errors.Is(edge, ErrRetryable) {
+		t.Fatalf("edge refusal = %v, want ErrRetryable", edge)
+	}
+	if strings.Contains(edge.Error(), "CANARY") {
+		t.Fatalf("edge refusal %q echoes the mitigation header", edge.Error())
+	}
+}
+
 type failingBody struct{}
 
 func (failingBody) Read([]byte) (int, error) { return 0, errors.New("connection reset by peer") }
