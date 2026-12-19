@@ -485,7 +485,7 @@ func (d *diskCredential) ticker(ctx context.Context, every time.Duration, logger
 	}
 	t := time.NewTicker(every)
 	defer t.Stop()
-	var skipFP string
+	var skipFP, observedFP string
 	logged := make(map[string]bool)
 	for {
 		select {
@@ -495,19 +495,25 @@ func (d *diskCredential) ticker(ctx context.Context, every time.Duration, logger
 			if ctx.Err() != nil {
 				return
 			}
+			// Track the observed grant independently of suppression: a new
+			// login or peer rotation starts a new failure streak even when the
+			// previous tick's failure was a plain edge challenge.
+			if c, readErr := cred.Read(d.authPath); readErr == nil {
+				fp := cred.Fingerprint(c.RefreshToken)
+				if observedFP != "" && fp != observedFP {
+					logged = make(map[string]bool)
+				}
+				observedFP = fp
+				if skipFP != "" && fp != skipFP {
+					skipFP = ""
+				}
+			} else if skipFP != "" {
+				// An unreadable authority is not a changed grant. Keep the
+				// suppression: retrying the refused token would be worse.
+				continue
+			}
 			if skipFP != "" {
-				c, err := cred.Read(d.authPath)
-				if err != nil {
-					// An unreadable authority is not a changed grant. Keep the
-					// suppression: retrying the refused token would be worse.
-					continue
-				}
-				if cred.Fingerprint(c.RefreshToken) == skipFP {
-					continue
-				}
-				skipFP = ""
-				// A new grant's refusal is a new streak and must be logged.
-				logged = make(map[string]bool)
+				continue
 			}
 			err := d.tickerRefresh(ctx)
 			if err == nil {

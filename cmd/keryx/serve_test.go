@@ -1659,8 +1659,10 @@ func TestTickerKeepsServingWhenTheLockIsContended(t *testing.T) {
 	}
 
 	// The portal recovers; the next tick succeeds and the rotated token lands.
-	token.setMitigated("")
+	// Store the success before clearing mitigation so a tick cannot capture 429
+	// without its header and misclassify the answer as possibly spent.
 	token.setStatus(0, "")
+	token.setMitigated("")
 	waitFor(t, "the ticker to store the recovered portal answer", func() bool {
 		c, err := cred.Read(auth)
 		return err == nil && c.AccessToken == "tok-refreshed"
@@ -1736,6 +1738,43 @@ func TestTickerLogsEachDistinctFailureOncePerStreak(t *testing.T) {
 	if got := strings.Count(s.errOut.String(), "ticker: "); got != 2 {
 		t.Fatalf("ticker log lines = %d, want 2 (one per distinct error):\n%s", got, s.errOut.String())
 	}
+}
+
+// TestTickerResetsEdgeFailureLoggingWhenTheGrantChanges: a plain edge failure
+// does not set the suppression skip, but a new grant is still a new failure
+// streak and its identical edge refusal must be logged.
+func TestTickerResetsEdgeFailureLoggingWhenTheGrantChanges(t *testing.T) {
+	upstream := &fakePortal{}
+	upstreamSrv := httptest.NewServer(upstream)
+	defer upstreamSrv.Close()
+	token, tokenURL := newTokenEndpoint(t)
+	token.setMitigated("challenge")
+	token.setStatus(http.StatusTooManyRequests, "")
+
+	dir := t.TempDir()
+	auth := filepath.Join(dir, ".hermes", "auth.json")
+	state := filepath.Join(dir, "state")
+	writeAuthority(t, auth, "tok-a", "rt-a", time.Now().Add(9*time.Minute))
+
+	s := startServe(t, serveOptions{
+		addr: "127.0.0.1:0", upstream: mustURL(t, upstreamSrv.URL), portal: tokenURL,
+		authPath: auth, stateDir: state,
+		refreshEvery: 5 * time.Millisecond,
+	})
+	defer s.stop(t)
+
+	waitFor(t, "the first grant's edge refusal to be logged", func() bool {
+		return strings.Count(s.errOut.String(), "ticker: ") == 1
+	})
+	time.Sleep(40 * time.Millisecond) // repeated ticks stay at one line
+	if got := strings.Count(s.errOut.String(), "ticker: "); got != 1 {
+		t.Fatalf("ticker log lines = %d, want 1:\n%s", got, s.errOut.String())
+	}
+
+	rewriteAuthority(t, auth, "tok-b", "rt-b", time.Now().Add(9*time.Minute))
+	waitFor(t, "the new grant's identical edge refusal to be logged", func() bool {
+		return strings.Count(s.errOut.String(), "ticker: ") == 2
+	})
 }
 
 // TestTickerDoesNotRepostAfterAPossiblySpentAnswer: a 5xx after the POST may
