@@ -80,6 +80,26 @@ endpoints and assert the upstream sees zero refresh POSTs.
 have spent the token. The refresher's own bounds (30 s lock wait, 75 s POST) are the only deadline;
 detaching does not create an unbounded goroutine.
 
+## Proactive refresh
+
+A ticker starts with the listener and asks the refresher for a scheduled refresh every `tickerEvery`
+(one minute). Due-ness is not reimplemented in `serve`: `cred.Refresher` returns without a POST while
+the token has more than its ten-minute window left, so the refresh lands between nine and ten minutes
+before expiry and the first request after that never pays refresh latency. `serveOptions.refreshEvery`
+is the test override for the period.
+
+A ticker tick uses the same single-flight refresher and the same shutdown gate as a 401. A failed
+tick never stops the server or the loop: the same failure streak is logged once (`ticker: ...`) and
+retried on the next tick, while requests keep being answered from the token on disk. A lock held by
+a peer (`ErrLocked`) and a retryable portal answer (`ErrRetryable`) are both retried this way. A
+terminal refusal is logged once and not re-POSTed for the same refresh-token fingerprint; the skip
+clears when a new login or peer rotation changes the authority. Until #56 lands the quarantine in
+`cred`, this local guard keeps the ticker from retrying a dead grant every minute.
+
+Shutdown cancels the ticker with the same context that stops the server; an idle ticker does not
+delay a stop. A tick whose refresh is already in flight is counted by `refreshes` and waited for like
+a 401 refresh.
+
 ## An unknown journal
 
 A `sent` journal for this credential's refresh chain means a POST may have been received and not
@@ -141,8 +161,6 @@ not burn the restart budget, which is why `RestartPreventExitStatus=2` exists in
 
 ## What is not here
 
-- The proactive refresh ticker (#52). Without it the first request after expiry pays the refresh;
-  the 401 path still makes that invisible to the client.
 - `/health` and the status surfaces (M4).
 - A stub-portal drill (`--drill`, #54). The tests drive `serve` directly with a temp authority and an
   `httptest` upstream, so no flag exists that could point a bearer token at a host nobody vetted.
@@ -169,4 +187,10 @@ not burn the restart budget, which is why `RestartPreventExitStatus=2` exists in
 - Stop waits for an in-flight refresh and leaves `auth.json` refreshed with no journal left behind.
 - Portal error text is not echoed in logged refusal messages; only a closed-set classification
   reaches the error.
+- A credential inside the ten-minute window is refreshed by the ticker before any request; a fresh
+  credential is left alone.
+- A lock-contended or retryable ticker failure logs once per streak and retries while requests keep
+  being answered; a terminal refusal is not re-posted until the authority changes.
+- Shutdown cancels an hour-long ticker promptly, and a ticker refresh already in flight is waited
+  for like a 401 refresh.
 - `-race` clean while a server is starting, serving, and shutting down.

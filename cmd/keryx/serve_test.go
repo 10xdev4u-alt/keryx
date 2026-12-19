@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -119,6 +120,14 @@ func (p *fakePortal) refreshPosts() int {
 		}
 	}
 	return n
+}
+
+// setStatus changes the answer for later requests under the mutex, so a ticker
+// test can move the portal from failing to healthy without a race.
+func (p *fakePortal) setStatus(status int, refresh string) {
+	p.mu.Lock()
+	p.status, p.refresh = status, refresh
+	p.mu.Unlock()
 }
 
 // syncBuffer is a log sink the serving goroutine may write while the test reads
@@ -1521,6 +1530,333 @@ func TestServeClosesTheRefreshGateWhenStopBegins(t *testing.T) {
 	}
 	if n := token.refreshPosts(); n != 0 {
 		t.Fatalf("the token endpoint saw %d POSTs after stop was requested; a handler in the drain started a refresh with the gate open", n)
+	}
+}
+
+// TestTickerRefreshesTenMinutesBeforeExpiry: a credential already inside the
+// refresher's ten-minute window is renewed by the ticker before any client
+// request, so the first request pays no refresh latency and never lands on an
+// expired token.
+func TestTickerRefreshesTenMinutesBeforeExpiry(t *testing.T) {
+	upstream := &fakePortal{}
+	upstreamSrv := httptest.NewServer(upstream)
+	defer upstreamSrv.Close()
+	token, tokenURL := newTokenEndpoint(t)
+
+	dir := t.TempDir()
+	auth := filepath.Join(dir, ".hermes", "auth.json")
+	state := filepath.Join(dir, "state")
+	writeAuthority(t, auth, "tok-a", "rt-a", time.Now().Add(9*time.Minute))
+
+	s := startServe(t, serveOptions{
+		addr: "127.0.0.1:0", upstream: mustURL(t, upstreamSrv.URL), portal: tokenURL,
+		authPath: auth, stateDir: state,
+		refreshEvery: 5 * time.Millisecond,
+	})
+	defer s.stop(t)
+
+	waitFor(t, "the ticker to refresh the expiring credential", func() bool { return token.refreshPosts() >= 1 })
+	waitFor(t, "the refreshed authority on disk", func() bool {
+		c, err := cred.Read(auth)
+		return err == nil && c.AccessToken == "tok-refreshed"
+	})
+	// The new token has an hour left; many more ticks must not POST again.
+	time.Sleep(50 * time.Millisecond)
+	if n := token.refreshPosts(); n != 1 {
+		t.Fatalf("token endpoint saw %d POSTs, want exactly 1", n)
+	}
+	if seen := upstream.seen(); len(seen) != 0 {
+		t.Fatalf("the inference host saw %d requests before any client asked: %+v", len(seen), seen)
+	}
+	if _, ok, err := cred.ReadJournal(cred.JournalPath(state)); err != nil || ok {
+		t.Fatalf("journal ok=%v err=%v, want none after the ticker refresh", ok, err)
+	}
+}
+
+// TestTickerLeavesAFreshCredentialAlone: outside the ten-minute window the
+// ticker may look, but it must not POST.
+func TestTickerLeavesAFreshCredentialAlone(t *testing.T) {
+	upstream := &fakePortal{}
+	upstreamSrv := httptest.NewServer(upstream)
+	defer upstreamSrv.Close()
+	token, tokenURL := newTokenEndpoint(t)
+
+	dir := t.TempDir()
+	auth := filepath.Join(dir, ".hermes", "auth.json")
+	state := filepath.Join(dir, "state")
+	writeAuthority(t, auth, "tok-a", "rt-a", time.Now().Add(30*time.Minute))
+
+	s := startServe(t, serveOptions{
+		addr: "127.0.0.1:0", upstream: mustURL(t, upstreamSrv.URL), portal: tokenURL,
+		authPath: auth, stateDir: state,
+		refreshEvery: 5 * time.Millisecond,
+	})
+	defer s.stop(t)
+
+	time.Sleep(100 * time.Millisecond) // many ticks
+	if n := token.refreshPosts(); n != 0 {
+		t.Fatalf("token endpoint saw %d POSTs with 30 minutes left, want 0", n)
+	}
+	if seen := upstream.seen(); len(seen) != 0 {
+		t.Fatalf("the inference host saw %d requests, want 0", len(seen))
+	}
+	c, err := cred.Read(auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.AccessToken != "tok-a" {
+		t.Fatalf("access token = %q, want the fresh disk token unchanged", c.AccessToken)
+	}
+}
+
+// TestTickerKeepsServingWhenTheLockIsContended: a peer holding auth.lock makes
+// the ticker's refresh fail with ErrLocked, and a 503 portal answer makes it
+// fail with ErrRetryable. Each failure streak logs one line, the ticker retries
+// on later ticks, and requests are answered from the disk token throughout.
+func TestTickerKeepsServingWhenTheLockIsContended(t *testing.T) {
+	upstream := &fakePortal{}
+	upstreamSrv := httptest.NewServer(upstream)
+	defer upstreamSrv.Close()
+	token, tokenURL := newTokenEndpoint(t)
+
+	dir := t.TempDir()
+	auth := filepath.Join(dir, ".hermes", "auth.json")
+	state := filepath.Join(dir, "state")
+	writeAuthority(t, auth, "tok-a", "rt-a", time.Now().Add(30*time.Minute))
+
+	s := startServe(t, serveOptions{
+		addr: "127.0.0.1:0", upstream: mustURL(t, upstreamSrv.URL), portal: tokenURL,
+		authPath: auth, stateDir: state,
+		refreshEvery: 20 * time.Millisecond,
+		lockWait:     10 * time.Millisecond,
+	})
+	defer s.stop(t)
+
+	// Hold the authority lock the way a peer refresh would.
+	locked := make(chan struct{})
+	release := make(chan struct{})
+	peerDone := make(chan error, 1)
+	go func() {
+		peerDone <- cred.WithAuthLock(auth, 2*time.Second, func() error {
+			close(locked)
+			<-release
+			return nil
+		})
+	}()
+	select {
+	case <-locked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("could not hold the authority lock")
+	}
+
+	waitFor(t, "the ticker's lock refusal to be logged", func() bool {
+		return strings.Contains(s.errOut.String(), "ticker: credential lock is held by another process")
+	})
+	time.Sleep(80 * time.Millisecond) // several ticks with the same refusal
+	if got := strings.Count(s.errOut.String(), "ticker: "); got != 1 {
+		t.Fatalf("ticker log lines = %d, want 1 while the lock failure repeats:\n%s", got, s.errOut.String())
+	}
+
+	// Requests keep being served from the on-disk token while the lock is held.
+	resp := do(t, s.addr, "GET", "/v1/models", "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d while a peer held the lock: %s", resp.StatusCode, readAll(t, resp.Body))
+	}
+	if seen := upstream.seen(); len(seen) != 1 || seen[0].auth != "Bearer tok-a" {
+		t.Fatalf("upstream saw %+v, want the current disk token", seen)
+	}
+
+	// Release the lock, move the credential into the refresh window, and make
+	// the portal answer 503: the retryable failure is logged once and retried.
+	close(release)
+	if err := <-peerDone; err != nil {
+		t.Fatalf("peer lock: %v", err)
+	}
+	token.setStatus(http.StatusServiceUnavailable, "")
+	rewriteAuthority(t, auth, "tok-a", "rt-a", time.Now().Add(9*time.Minute))
+
+	waitFor(t, "the ticker's retryable refusal to be logged", func() bool {
+		return strings.Contains(s.errOut.String(), "ticker: refresh refused temporarily: portal answered 503")
+	})
+	time.Sleep(80 * time.Millisecond)
+	if got := strings.Count(s.errOut.String(), "ticker: "); got != 2 {
+		t.Fatalf("ticker log lines = %d, want 2 (lock once, retryable once):\n%s", got, s.errOut.String())
+	}
+	resp = do(t, s.addr, "GET", "/v1/models", "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d while the portal refused a retryable refresh: %s", resp.StatusCode, readAll(t, resp.Body))
+	}
+
+	// The portal recovers; the next tick succeeds and the rotated token lands.
+	token.setStatus(0, "")
+	waitFor(t, "the ticker to store the recovered portal answer", func() bool {
+		c, err := cred.Read(auth)
+		return err == nil && c.AccessToken == "tok-refreshed"
+	})
+	if got := strings.Count(s.errOut.String(), "ticker: "); got != 2 {
+		t.Fatalf("ticker log lines grew after recovery: %d:\n%s", got, s.errOut.String())
+	}
+}
+
+// TestTickerDoesNotRepostATerminalRefusal: a terminal refusal will not heal by
+// retrying. The ticker logs once, stops POSTing that refresh-token fingerprint,
+// and resumes when a new login replaces the authority.
+func TestTickerDoesNotRepostATerminalRefusal(t *testing.T) {
+	upstream := &fakePortal{}
+	upstreamSrv := httptest.NewServer(upstream)
+	defer upstreamSrv.Close()
+	token, tokenURL := newTokenEndpoint(t)
+	token.setStatus(http.StatusBadRequest, `{"error":"invalid_grant"}`)
+
+	dir := t.TempDir()
+	auth := filepath.Join(dir, ".hermes", "auth.json")
+	state := filepath.Join(dir, "state")
+	writeAuthority(t, auth, "tok-a", "rt-a", time.Now().Add(9*time.Minute))
+
+	s := startServe(t, serveOptions{
+		addr: "127.0.0.1:0", upstream: mustURL(t, upstreamSrv.URL), portal: tokenURL,
+		authPath: auth, stateDir: state,
+		refreshEvery: 5 * time.Millisecond,
+	})
+	defer s.stop(t)
+
+	waitFor(t, "the ticker's terminal refusal to be logged", func() bool {
+		return strings.Contains(s.errOut.String(), "ticker: refresh rejected: sign-in required")
+	})
+	time.Sleep(80 * time.Millisecond) // many ticks on the same fingerprint
+	if n := token.refreshPosts(); n != 1 {
+		t.Fatalf("token endpoint saw %d POSTs for a terminally refused grant, want 1", n)
+	}
+	if got := strings.Count(s.errOut.String(), "ticker: "); got != 1 {
+		t.Fatalf("ticker log lines = %d, want 1:\n%s", got, s.errOut.String())
+	}
+
+	// A new login replaces the authority; the ticker may try the new grant.
+	token.setStatus(0, "")
+	rewriteAuthority(t, auth, "tok-new", "rt-new", time.Now().Add(9*time.Minute))
+	waitFor(t, "the ticker to refresh the replacement grant", func() bool {
+		c, err := cred.Read(auth)
+		return err == nil && c.AccessToken == "tok-refreshed"
+	})
+	posts := token.seen()
+	if len(posts) != 2 || posts[0].refresh != "rt-a" || posts[1].refresh != "rt-new" {
+		t.Fatalf("token endpoint saw %+v, want one POST for rt-a and one for rt-new", posts)
+	}
+}
+
+// TestTickerStopsWithTheServer: an idle ticker with a long period must not make
+// shutdown wait for the timer; the stop context ends the loop promptly.
+func TestTickerStopsWithTheServer(t *testing.T) {
+	upstream := &fakePortal{}
+	upstreamSrv := httptest.NewServer(upstream)
+	defer upstreamSrv.Close()
+	token, tokenURL := newTokenEndpoint(t)
+
+	dir := t.TempDir()
+	auth := filepath.Join(dir, ".hermes", "auth.json")
+	state := filepath.Join(dir, "state")
+	writeAuthority(t, auth, "tok-a", "rt-a", time.Now().Add(30*time.Minute))
+
+	s := startServe(t, serveOptions{
+		addr: "127.0.0.1:0", upstream: mustURL(t, upstreamSrv.URL), portal: tokenURL,
+		authPath: auth, stateDir: state,
+		// An hour between ticks: shutdown must select on the stop context, not
+		// wait for the timer to fire.
+		refreshEvery: time.Hour,
+		stopGrace:    50 * time.Millisecond,
+	})
+	time.Sleep(20 * time.Millisecond) // let the ticker goroutine enter its select
+	start := time.Now()
+	s.cancel()
+	select {
+	case code := <-s.done:
+		if code != 0 {
+			t.Fatalf("serve exit = %d, want 0:\n%s", code, s.errOut.String())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("serve did not stop promptly with an hour-long ticker period")
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("shutdown took %s, want prompt cancellation of the ticker", elapsed)
+	}
+	if token.refreshPosts() != 0 || len(upstream.seen()) != 0 {
+		t.Fatalf("shutdown made requests: token POSTs=%d upstream=%d", token.refreshPosts(), len(upstream.seen()))
+	}
+}
+
+// TestTickerRefreshIsWaitedForOnStop: a ticker POST is detached from the stop
+// context for the same reason a 401's is. Stop must wait for its answer to be
+// recorded instead of exiting between the POST and the journal, whether the
+// refresh came from a client 401 or from the timer.
+func TestTickerRefreshIsWaitedForOnStop(t *testing.T) {
+	upstream := &fakePortal{}
+	upstreamSrv := httptest.NewServer(upstream)
+	defer upstreamSrv.Close()
+	token, tokenURL := newTokenEndpoint(t)
+	entered := make(chan struct{})
+	hold := make(chan struct{})
+	token.entered = entered
+	token.hold = hold
+	var release sync.Once
+	unblock := func() { release.Do(func() { close(hold) }) }
+	defer unblock()
+
+	dir := t.TempDir()
+	auth := filepath.Join(dir, ".hermes", "auth.json")
+	state := filepath.Join(dir, "state")
+	writeAuthority(t, auth, "tok-a", "rt-a", time.Now().Add(9*time.Minute))
+
+	s := startServe(t, serveOptions{
+		addr: "127.0.0.1:0", upstream: mustURL(t, upstreamSrv.URL), portal: tokenURL,
+		authPath: auth, stateDir: state,
+		refreshEvery: 5 * time.Millisecond,
+		stopGrace:    50 * time.Millisecond,
+	})
+	joined := false
+	t.Cleanup(func() {
+		s.cancel()
+		if joined {
+			return
+		}
+		select {
+		case <-s.done:
+		case <-time.After(10 * time.Second):
+			t.Errorf("serve did not stop during cleanup:\n%s", s.errOut.String())
+		}
+	})
+
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the ticker's refresh POST never reached the token endpoint")
+	}
+	s.cancel()
+	select {
+	case code := <-s.done:
+		joined = true
+		t.Fatalf("serve exited %d while the ticker's refresh was still in flight:\n%s", code, s.errOut.String())
+	case <-time.After(250 * time.Millisecond):
+	}
+
+	unblock()
+	select {
+	case code := <-s.done:
+		joined = true
+		if code != 0 {
+			t.Fatalf("serve exit = %d, want 0:\n%s", code, s.errOut.String())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("serve did not stop after the ticker's refresh was answered")
+	}
+	stored, err := cred.Read(auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.AccessToken != "tok-refreshed" {
+		t.Fatalf("the authority carries %q; the ticker's answer was not recorded before exit", stored.AccessToken)
+	}
+	if _, ok, err := cred.ReadJournal(cred.JournalPath(state)); err != nil || ok {
+		t.Fatalf("journal ok=%v err=%v, want the answer applied and unlinked", ok, err)
 	}
 }
 
