@@ -376,13 +376,12 @@ func TestSignInLongCodesWrapAndShortHyphensStayWhole(t *testing.T) {
 	}
 
 	// The nowrap cap is 20 runes: 20 stays whole, 21 is left to wrap; leading
-	// or trailing hyphens are not words to keep whole.
+	// or trailing hyphens are each on their own not words to keep whole.
 	atCap := "abcdefghij-abcd-efgh"
 	overCap := "abcdefghijk-abcd-efgh"
-	edgeHyphen := "-edge-"
 	got = RenderSignIn(SignInView{
 		State:          SignInFailure,
-		FailureMessage: atCap + " " + overCap + " " + edgeHyphen,
+		FailureMessage: atCap + " " + overCap + " -lead trail-",
 	})
 	if !strings.Contains(got, `<span class="nb">`+atCap+`</span>`) {
 		t.Errorf("20-rune hyphenated word was not kept whole:\n%s", got)
@@ -390,8 +389,21 @@ func TestSignInLongCodesWrapAndShortHyphensStayWhole(t *testing.T) {
 	if strings.Contains(got, `<span class="nb">`+overCap+`</span>`) {
 		t.Errorf("21-rune hyphenated word was marked nowrap:\n%s", got)
 	}
-	if strings.Contains(got, `<span class="nb">`+edgeHyphen+`</span>`) {
-		t.Errorf("edge-hyphen token was marked nowrap:\n%s", got)
+	for _, edge := range []string{"-lead", "trail-"} {
+		if strings.Contains(got, `<span class="nb">`+edge+`</span>`) {
+			t.Errorf("edge-hyphen token %q was marked nowrap:\n%s", edge, got)
+		}
+	}
+
+	// The code is collapsed to one line too, not only prose and expiry.
+	view = waitingView()
+	view.Code = "AB\n\tCD   -EFGH"
+	got = RenderSignIn(view)
+	if !strings.Contains(got, `>AB CD -EFGH</div>`) {
+		t.Errorf("code was not collapsed to one line:\n%s", got)
+	}
+	if strings.Contains(got, "AB\n") || strings.Contains(got, "CD   -EFGH") {
+		t.Errorf("raw whitespace survived in code:\n%s", got)
 	}
 }
 
