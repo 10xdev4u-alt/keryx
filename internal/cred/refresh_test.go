@@ -1658,3 +1658,52 @@ func TestTheDrillClientIgnoresAnEnvironmentProxy(t *testing.T) {
 		t.Fatalf("the drill client used the environment proxy %d time(s)", got)
 	}
 }
+
+// TestReplayRepairsTheWitnessForAnAlreadyAppliedAnswer: a write of the authority
+// that failed to record its high-water epoch (for example after the authority
+// rename) leaves the answered journal behind. Replay must repair the witness
+// before it retires that journal, or a restored older credential would pass
+// the rollback check while the service looks healed.
+func TestReplayRepairsTheWitnessForAnAlreadyAppliedAnswer(t *testing.T) {
+	dir := t.TempDir()
+	state := filepath.Join(dir, "state")
+	auth := writeAuth(t, dir, "old-access", "old-refresh", testNow().Add(time.Hour), 3)
+	if err := os.MkdirAll(state, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := Write(auth, Credential{
+		AccessToken:  "applied-access",
+		RefreshToken: "old-refresh",
+		TokenType:    "Bearer",
+		Scope:        "inference:invoke",
+		ExpiresAt:    testNow().Add(time.Hour),
+		Epoch:        4,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	seedWitness(t, state, highWater{Epoch: 3, Fingerprint: Fingerprint("old-refresh")})
+	path := JournalPath(state)
+	if err := WriteJournal(path, Journal{
+		Phase:              PhaseAnswered,
+		Epoch:              3,
+		SentAt:             testNow().Add(-time.Minute),
+		AnsweredAt:         testNow().Add(-time.Minute),
+		RefreshFingerprint: Fingerprint("old-refresh"),
+		Status:             http.StatusOK,
+		Body:               `{"access_token":"applied-access","expires_in":3600}`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r := testRefresher(auth, state, "http://127.0.0.1:1")
+	outcome, err := r.Replay()
+	if err != nil || outcome != OutcomeAlreadyApplied {
+		t.Fatalf("Replay = %q, %v; want already_applied", outcome, err)
+	}
+	if _, ok, err := ReadJournal(path); ok || err != nil {
+		t.Fatalf("journal ok=%v err=%v, want it retired after the witness repair", ok, err)
+	}
+	hw := readWitness(t, state)
+	if hw.Epoch != 4 || hw.Fingerprint != Fingerprint("old-refresh") {
+		t.Fatalf("witness = %+v, want the already-applied epoch 4 repaired", hw)
+	}
+}
