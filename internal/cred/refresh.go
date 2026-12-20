@@ -341,7 +341,9 @@ func (r *Refresher) resolveJournalLocked(disk Credential, atBoot bool) (Credenti
 		classification := terminalOrRetryable(j.Status, j.Mitigated, []byte(j.Body))
 		if errors.Is(classification, ErrTerminal) {
 			if qerr := r.recordQuarantine(disk); qerr != nil {
-				classification = errors.Join(classification, qerr)
+				// Keep the answered journal: it is the only durable record of
+				// the terminal answer until the quarantine can be written.
+				return Credential{}, "", false, errors.Join(classification, qerr)
 			}
 		}
 		if err := RemoveJournal(path); err != nil {
@@ -433,13 +435,19 @@ func (r *Refresher) redeem(ctx context.Context, c Credential) (Credential, error
 
 	if status != http.StatusOK {
 		classification := terminalOrRetryable(status, answer.Mitigated, body)
+		removeJournal := true
 		if errors.Is(classification, ErrTerminal) {
 			if qerr := r.recordQuarantine(c); qerr != nil {
+				// Keep the answered journal: it is the only durable record of
+				// the terminal answer until the quarantine can be written.
+				removeJournal = false
 				classification = errors.Join(classification, qerr)
 			}
 		}
-		if err := RemoveJournal(r.journalPath()); err != nil && journalErr == nil {
-			journalErr = err
+		if removeJournal {
+			if err := RemoveJournal(r.journalPath()); err != nil && journalErr == nil {
+				journalErr = err
+			}
 		}
 		// Classification outranks the journal's fate: the caller needs to know
 		// whether to sign in again. Only the classification leaves here; the

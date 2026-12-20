@@ -43,6 +43,13 @@ var ErrLoginRefused = errors.New("login grant refused")
 // happen.
 var ErrStoredUnwitnessed = errors.New("credential stored, but the witness could not be written")
 
+// ErrStoredQuarantined means the authority and witness were replaced but the
+// old quarantine could not be removed. The new grant is stored; a leftover
+// record that cannot be read (or that names the new fingerprint) would still
+// block it, so the caller reports both instead of "the authority was not
+// changed".
+var ErrStoredQuarantined = errors.New("credential stored, but the old quarantine could not be removed")
+
 // ParseLoginGrant accepts the JSON a login produces and returns the credential
 // to store.
 //
@@ -445,13 +452,16 @@ func StoreLogin(authPath, stateDir string, c Credential, wait time.Duration, now
 			return fmt.Errorf("%w: %v", ErrStoredUnwitnessed, err)
 		}
 		// A login is a deliberate replacement of the grant: the old grant's
-		// quarantine must not describe the new chain. Best effort — a stale
-		// record names the old fingerprint and is ignored by CheckQuarantine.
-		_ = RemoveQuarantine(stateDir)
+		// quarantine must not describe the new chain. A failure is reported
+		// separately because an unreadable record would otherwise keep blocking
+		// the new grant while login claimed success.
+		if err := RemoveQuarantine(stateDir); err != nil {
+			return fmt.Errorf("%w: %v", ErrStoredQuarantined, err)
+		}
 		return nil
 	})
-	if errors.Is(err, ErrStoredUnwitnessed) {
-		// The authority is real; the repair is not. Report both.
+	if errors.Is(err, ErrStoredUnwitnessed) || errors.Is(err, ErrStoredQuarantined) {
+		// The authority is real; the remaining repair is not. Report both.
 		return stored, err
 	}
 	if err != nil {

@@ -69,8 +69,11 @@ A read failure is the proxy's `503 credential_unavailable`; the daemon log carri
 client body points at the runbook. An expired token is **not** refused here: the portal will answer
 `401`, and the 401 path refreshes. The exceptions are the unknown journal below and a grant
 quarantined after a terminal refusal: `AccessToken` checks `cred.CheckQuarantine` on every request, so
-a quarantined grant returns `503 credential_unavailable` without touching the upstream or POSTing
-again, including after a restart. A login replaces the grant and clears the quarantine.
+while the daemon is running a quarantined grant returns `503 credential_unavailable` without touching
+the upstream or POSTing again. A restart refuses at boot with exit 2 (below) instead of binding.
+The quarantine check is unconditional: it stops serving a quarantined grant immediately even if its
+access token is still unexpired, because an unexpired bearer would otherwise let requests reach the
+401 path and re-POST the rejected grant. A login replaces the grant and clears the quarantine.
 
 Refresh POSTs go to the credential portal, not the inference upstream. `serve` sets
 `Refresher.PortalURL` from `defaultPortalURL` in `cmd/keryx/login.go`
@@ -105,7 +108,9 @@ is logged even before the token is due because cred takes the lock before its du
 A ticker refusal that names a grant is not re-POSTed automatically for that refresh-token
 fingerprint. Terminal refusals are durable: cred records `credential-quarantine.json`, and
 `Refresher.Refresh`, `Replay` and serve's `AccessToken` refuse that grant across restarts and on the
-401 path until a login replaces it (see `docs/subsystems/credential.md`). `ErrPossiblySpent` (a 5xx
+401 path until a login replaces it (see `docs/subsystems/credential.md`). The quarantine has no
+automatic time bound, so a terminal refusal misclassified from an ambiguous answer costs a login
+before proactive refresh or serving resumes for that chain. `ErrPossiblySpent` (a 5xx
 or unrecognised non-2xx after the POST, which also wraps `ErrRetryable` and may have consumed the
 single-use token) is suppressed by the ticker in memory, bound to the fingerprint cred reports from
 under `auth.lock`, until a successful read shows a different refresh token; it stays suppressed while

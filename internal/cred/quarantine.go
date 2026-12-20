@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -57,10 +58,26 @@ func ReadQuarantine(stateDir string) (Quarantine, bool, error) {
 	if err := json.Unmarshal(data, &q); err != nil {
 		return Quarantine{}, false, fmt.Errorf("%w: %s is not JSON: %v", ErrQuarantineUnreadable, path, err)
 	}
-	if q.RefreshFingerprint == "" {
-		return Quarantine{}, false, fmt.Errorf("%w: %s names no refresh-token fingerprint", ErrQuarantineUnreadable, path)
+	if !validRefreshFingerprint(q.RefreshFingerprint) {
+		return Quarantine{}, false, fmt.Errorf("%w: %s does not carry a valid refresh-token fingerprint", ErrQuarantineUnreadable, path)
 	}
 	return q, true, nil
+}
+
+// validRefreshFingerprint accepts the exact shape Fingerprint writes:
+// sha256: followed by 16 lowercase hex digits. A malformed but valid-JSON
+// record must not be mistaken for a stale chain and ignored.
+func validRefreshFingerprint(s string) bool {
+	const prefix = "sha256:"
+	if len(s) != len(prefix)+16 || !strings.HasPrefix(s, prefix) {
+		return false
+	}
+	for _, c := range s[len(prefix):] {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // CheckQuarantine returns the terminal refusal an already-quarantined credential

@@ -46,7 +46,7 @@ refresh(why):                          # why = ticker | 401 | force
   journal{sent} durable     -> POST, 10 s connect / 75 s total
   200                       -> journal{answered,200,body,mitigated} durable -> apply -> epoch+=1
   timeout                   -> stay "sent": unknown; serve if unexpired; never re-POST
-  non-2xx                   -> classify, unlink; terminal -> record quarantine (fingerprint+epoch), sign-in;
+  non-2xx                   -> classify; terminal -> record quarantine (fingerprint+epoch), unlink, sign-in;
                                endpoint 5xx/unrecognised -> retryable + possibly-spent (ticker skips);
                                edge challenge -> retryable
 ```
@@ -70,10 +70,24 @@ A terminal refusal is recorded in `credential-quarantine.json` with the refused 
 fingerprint, epoch, a closed-set reason and a timestamp. `Refresher.Refresh`, `Replay` and
 `CheckQuarantine` (used by `serve`'s `AccessToken`) refuse a matching grant with `ErrTerminal`
 without POSTing, across restarts; a record for another fingerprint is stale and ignored, and a
-restored older authority of the same chain still carries the matching fingerprint. A successful
-`StoreLogin` removes the file. An unreadable quarantine is `ErrQuarantineUnreadable` and refuses
-refresh, replay and serving rather than guessing; a 5xx-after-spend `ErrPossiblySpent` is not a
-terminal refusal and stays the ticker's local guard, with its ambiguity tracked in #36.
+restored older authority of the same chain still carries the matching fingerprint. The quarantine
+check is unconditional, not gated on access-token expiry: a quarantined grant stops being served
+immediately even while its bearer is still valid, because an unexpired token would otherwise let
+requests drive the 401 path back to the quarantined grant. `Refresh` and `Replay` check the
+quarantine before resolving a journal, so a quarantine for the chain wins over a 200-answered
+journal (the two cannot both be true for one grant).
+
+The quarantine does not age out and has no automatic time bound: only a successful login replacing
+the chain (or a peer rotation that changes the refresh-token fingerprint) clears it. A terminal
+refusal misclassified from an ambiguous answer therefore costs an operator sign-in, the deliberate
+trade for never re-POSTing a rejected single-use token; the old grant stays in `auth.json.bak` for
+forensics. A failed quarantine write does not unlink the answered journal: the journal remains the
+durable record and replay reclassifies and records it later. A successful `StoreLogin` removes the
+file; if removal itself fails, `StoreLogin` returns `ErrStoredQuarantined` together with the stored
+credential rather than reporting a clean login. An unreadable quarantine is
+`ErrQuarantineUnreadable` and refuses refresh, replay and serving rather than guessing; a
+5xx-after-spend `ErrPossiblySpent` is not a terminal refusal and stays the ticker's local guard, with
+its ambiguity tracked in #36.
 
 ## The drill seam, and the two commands that drive it
 

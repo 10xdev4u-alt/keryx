@@ -182,6 +182,10 @@ func deviceLogin(portal string, noBrowser bool, timeout time.Duration, out io.Wr
 // half-consumed.
 func loginFailure(err error, timeout time.Duration, errOut io.Writer) int {
 	switch {
+	case errors.Is(err, cred.ErrStoredQuarantined):
+		fmt.Fprintf(errOut, "keryx login: %v\n", err)
+		fmt.Fprintln(errOut, "keryx login: the new credential is stored and usable, but the old quarantine was not removed; clear it per docs/runbook/login.md before serving")
+		return 2
 	case errors.Is(err, cred.ErrStoredUnwitnessed):
 		fmt.Fprintf(errOut, "keryx login: %v\n", err)
 		fmt.Fprintln(errOut, "keryx login: the credential is stored and usable; the witness was not written, so a restored .bak is not refused until the directory is writable and a login runs again")

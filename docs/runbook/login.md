@@ -109,8 +109,17 @@ a restored file would store an epoch below the witness and every later refresh w
 A login also clears any quarantine left by a terminal refusal: `$state/credential-quarantine.json`
 names the rejected refresh token, and until a login replaces the chain `serve` exits 2 at boot (or
 returns `503 credential_unavailable` while running) without POSTing that token again. The old grant
-stays in `auth.json.bak` for forensics. A login removes the quarantine even when its bytes were
-unreadable; there is no need to delete it by hand first.
+stays in `auth.json.bak` for forensics. A successful login removes the quarantine even when its bytes
+were unreadable; if it reports that the quarantine could not be removed, the new credential is
+stored but the old marker must be moved aside deliberately before serving:
+
+```sh
+state=${KERYX_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/keryx}
+mv "$state/credential-quarantine.json" "$state/credential-quarantine.json.stale-$(date +%s)"
+```
+
+The quarantine has no timer: a terminal refusal that was a misclassification is cleared only by a
+new login (or a peer rotation to a different refresh token), not by waiting.
 
 The login must write the witness the daemon reads, so both resolve the state directory the same way:
 `KERYX_STATE_DIR`, else `$XDG_STATE_HOME/keryx`, else `~/.local/state/keryx`. If the witness cannot
