@@ -189,16 +189,18 @@ func drillPaths(errOut io.Writer) (root, stateDir, authPath string, code int) {
 }
 
 // checkJournalChain refuses a journal that is neither this authority's chain nor
-// one the authority has moved past.
+// a legitimate one-rotation-behind state.
 //
 // A journal is one rotation behind the authority in the state Replay exists for:
 // the answer was written and only the unlink was lost, so the journal names the
 // pre-rotation token at the POST's epoch while the authority carries the answer
 // at the next epoch. That is legitimate, and the discriminator is the epoch, not
-// the fingerprint. A mismatch at or ahead of the authority's epoch is a wrong
+// the fingerprint. A mismatch that is not exactly one rotation behind is a wrong
 // pair of HOME and KERYX_STATE_DIR: the resolver would delete the file as stale,
 // and the drill refuses instead, because the file is the only record preventing
-// a re-POST for the chain that wrote it.
+// a re-POST for the chain that wrote it. A usable witness must name either the
+// authority's chain or the journal's pre-rotation chain; without one the old
+// epoch-behind rule remains.
 func checkJournalChain(authPath, stateDir string) error {
 	j, ok, err := cred.ReadJournal(cred.JournalPath(stateDir))
 	if err != nil || !ok {
@@ -213,6 +215,30 @@ func checkJournalChain(authPath, stateDir string) error {
 	}
 	if cred.Fingerprint(c.RefreshToken) == j.RefreshFingerprint {
 		return nil
+	}
+	// A legitimate superseded journal is exactly one rotation behind the
+	// authority: the answer was written, the unlink was lost, and the rotated
+	// token moved the authority one epoch forward. A foreign journal in a
+	// mismatched state directory can be any distance behind. When a usable
+	// witness exists it must name either the authority's chain or the journal's
+	// old chain, and the journal must be exactly one rotation behind; otherwise
+	// this is a wrong pair of HOME and KERYX_STATE_DIR. Without a usable
+	// witness the old epoch rule (behind the authority) is kept as the only
+	// evidence available.
+	witness, hasWitness, werr := cred.ReadWitness(stateDir)
+	if werr == nil && hasWitness && witness.Fingerprint != "" {
+		authFP := cred.Fingerprint(c.RefreshToken)
+		if witness.Fingerprint != authFP && witness.Fingerprint != j.RefreshFingerprint {
+			return fmt.Errorf(
+				"the journal in %s is for refresh chain %s at epoch %s, the authority is %s at epoch %s, and the state witness names a third chain %s at epoch %d; HOME and KERYX_STATE_DIR name different drills",
+				stateDir, j.RefreshFingerprint, epochString(true, j.Epoch), authFP, epochString(c.EpochSet, c.Epoch), witness.Fingerprint, witness.Epoch)
+		}
+		if c.EpochSet && j.Epoch < c.Epoch && c.Epoch-j.Epoch == 1 {
+			return nil
+		}
+		return fmt.Errorf(
+			"the journal in %s is for refresh chain %s at epoch %s, the authority is %s at epoch %s, and the state witness is %s at epoch %d; only a journal one rotation behind this state's chain belongs here, so HOME and KERYX_STATE_DIR name different drills",
+			stateDir, j.RefreshFingerprint, epochString(true, j.Epoch), authFP, epochString(c.EpochSet, c.Epoch), witness.Fingerprint, witness.Epoch)
 	}
 	if c.EpochSet && c.Epoch > j.Epoch {
 		return nil

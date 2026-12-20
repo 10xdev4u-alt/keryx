@@ -170,10 +170,16 @@ every other check stays green.
   why `validateStore` exists apart from `validate`: boot needs a journal to read and nothing to post
   to. It is still held to the path rule, because replay writes the authority.
 
-Both refuse a journal that is neither the authority's chain nor one the authority has moved past: a
-wrong pair of variables, where the resolver would otherwise delete the journal as stale. The
-discriminator is the epoch. A journal one rotation behind the authority — the answer was written and
-only the unlink was lost — is the state replay exists for, and is resolved normally.
+Both refuse a journal that is neither the authority's chain nor a legitimate one-rotation-behind
+state: a wrong pair of variables, where the resolver would otherwise delete the journal as stale.
+The discriminator is the epoch: a journal one rotation behind the authority (`journal epoch + 1 ==
+authority epoch`) is the state replay exists for, and is resolved normally. When a usable witness
+exists it must name either the authority's chain or the journal's pre-rotation chain; a journal
+further behind, ahead, or witnessed to a third chain is refused as a wrong pair. Without a usable
+witness the older epoch-behind rule remains, and an unreadable witness is reported by the replay path
+as `ErrWitnessUnreadable` rather than guessed here. A journal more than one rotation behind is refused
+fail-closed; the single-journal flow cannot normally produce one, because a second rotation replaces
+the file and Replay unlinks it first.
 
 Both print fingerprints and an epoch, never a token, because the output goes into a run log. Exit codes
 follow [PLAN.md §7](../plan/PLAN.md): 0 done, 2 a human decides (`ErrUnknownOutcome`, `ErrAbsent`, a

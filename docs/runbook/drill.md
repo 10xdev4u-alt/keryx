@@ -67,10 +67,12 @@ both commands refuse a state directory that is not inside a directory of its own
 or a `HOME` outside that same parent, with exit 4 ([PLAN.md §7](../plan/PLAN.md)); every refusal is in
 `cmd/keryx/drill.go` and every one is tested.
 
-A journal that is neither the authority's chain nor one the authority has moved past is also exit 4:
-that is a wrong pair of `HOME` and `KERYX_STATE_DIR`, and the message names both fingerprints and
-epochs. A journal one rotation behind the authority — the answer was written, only the unlink was lost
-— is the state replay exists for, and boot resolves it normally.
+A journal whose fingerprint differs from the authority's is exit 4 when it is not exactly one rotation
+behind the authority (`journal epoch + 1 == authority epoch`), or when a usable witness names a third
+chain: that is a wrong pair of `HOME` and `KERYX_STATE_DIR`, and the message names both fingerprints
+and epochs. Without a usable witness the older epoch-behind rule applies. A journal one rotation
+behind the authority — the answer was written, only the unlink was lost — is the state replay exists
+for, and boot resolves it normally.
 
 Prove the two paths are inside the sandbox before you run anything that writes. `keryx` refuses a
 drill whose state directory or `HOME` breaks the rule above with exit 4
@@ -261,8 +263,9 @@ HOME="$DRILL_HOME" ./dist/keryx drill boot --json | jq .
 `drill boot` is the boot path and nothing else: it runs the same `Replay()` that `keryx serve` runs
 before it listens, prints the status snapshot, and exits. It writes the authority when it applies an
 answer, so it is held to the same throwaway rule as `refresh`. One refusal exists here and not in
-`serve`: a journal that is neither this chain's nor superseded is exit 4 instead of being deleted as
-stale, because a drill's files are supposed to belong to the drill that is running. Rows 2a, 2b, 3 and 4 assert that the POST
+`serve`: a journal that is neither this chain's nor one rotation behind it (when a usable witness
+exists; without one the epoch-behind rule applies) is exit 4 instead of being deleted as stale,
+because a drill's files are supposed to belong to the drill that is running. Rows 2a, 2b, 3 and 4 assert that the POST
 count did not move across it. An unresolved `sent` journal prints its snapshot and exits 2:
 `ErrUnknownOutcome` means a human decides, never a restart ([PLAN.md §7](../plan/PLAN.md)). A lock held
 by another process exits 5, which is restartable. The assertion is on the JSON and the counter; the
