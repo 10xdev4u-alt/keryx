@@ -2,6 +2,7 @@ package cred
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -170,7 +171,17 @@ func TestSweepRemovesOnlyTempsForTheSameTarget(t *testing.T) {
 	}
 }
 
-func TestSweepRemovesATempWhoseIdentityNoLongerMatches(t *testing.T) {
+func flipToken(s string) string {
+	if s == "" {
+		return "1"
+	}
+	if s[0] == '0' {
+		return "1" + s[1:]
+	}
+	return "0" + s[1:]
+}
+
+func TestSweepUsesIdentityOnlyWhenProvable(t *testing.T) {
 	boot, start := selfWriterIdentity()
 	if boot == "0" || start == "0" {
 		t.Skip("this platform has no boot/start-time identity to compare")
@@ -179,17 +190,22 @@ func TestSweepRemovesATempWhoseIdentityNoLongerMatches(t *testing.T) {
 	if start == wrongStart {
 		wrongStart = "2"
 	}
-	wrongBoot := "0000000000000000"
+	wrongBoot := "00000000000000000000000000000000"
 	if boot == wrongBoot {
-		wrongBoot = "1111111111111111"
+		wrongBoot = "11111111111111111111111111111111"
 	}
+	foreignNS := boot[:16] + flipToken(boot[16:])
 	cases := []struct {
-		name  string
-		boot  string
-		start string
+		name      string
+		boot      string
+		start     string
+		wantSwept bool
 	}{
-		{"pid reused with a different start time", boot, wrongStart},
-		{"temp left from a different boot", wrongBoot, start},
+		{"pid reused with a different start time", boot, wrongStart, true},
+		{"temp left from a different boot", wrongBoot, start, true},
+		{"temp from another pid namespace", foreignNS, start, false},
+		{"temp without the full boot+namespace token", "0000000000000000", start, false},
+		{"temp with an unknown identity", "0", "0", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -205,17 +221,51 @@ func TestSweepRemovesATempWhoseIdentityNoLongerMatches(t *testing.T) {
 			if err := sweepStaleTemps(auth); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
-				t.Fatalf("a temp with a stale writer identity was not swept: %v", err)
+			_, statErr := os.Stat(filepath.Join(dir, name))
+			if tc.wantSwept {
+				if !os.IsNotExist(statErr) {
+					t.Fatalf("a temp with a stale writer identity was not swept: %v", statErr)
+				}
+			} else if statErr != nil {
+				t.Fatalf("an unproven writer's temp was swept: %v", statErr)
 			}
 		})
 	}
 }
 
+func TestParseTempNameShapes(t *testing.T) {
+	tag := targetTag("/x/auth.json")
+	good := fmt.Sprintf("%s%s-%d-a1b2c3d4e5f60718-12345-abcDEF09", tempPrefix, tag, 42)
+	id, ok := parseTempName(good)
+	if !ok || id.target != tag || id.pid != 42 || id.boot != "a1b2c3d4e5f60718" || id.start != "12345" {
+		t.Fatalf("parseTempName(%q) = %+v, %v", good, id, ok)
+	}
+	bad := []string{
+		"not-a-temp",
+		tempPrefix + "legacy-random",
+		tempPrefix + tag + "-42-a1b2c3d4e5f60718-12345",           // too few parts
+		tempPrefix + tag + "-42-a1b2c3d4e5f60718-12345-abc-extra", // too many parts
+		tempPrefix + tag + "-0-a1b2c3d4e5f60718-12345-abc",        // pid zero
+		tempPrefix + tag + "-042-a1b2c3d4e5f60718-12345-abc",      // non-canonical pid
+		tempPrefix + tag + "-42-XYZ-a1b2c3d4e5f60718-12345-abc",   // non-hex target
+		tempPrefix + tag[:15] + "-42-a1b2c3d4e5f60718-12345-abc",  // short target
+		tempPrefix + tag + "-42-a1b2c3d4e5f60718-12-34-abc",       // non-word start
+	}
+	for _, name := range bad {
+		if _, ok := parseTempName(name); ok {
+			t.Errorf("parseTempName(%q) accepted a malformed name", name)
+		}
+	}
+}
+
 func TestWriteJournalSweepsItsOwnDeadTemp(t *testing.T) {
+	boot, _ := selfWriterIdentity()
+	if boot == "0" {
+		t.Skip("this platform has no boot identity for a dead-temp name")
+	}
 	dir := t.TempDir()
 	path := JournalPath(dir)
-	stale := fmt.Sprintf("%s%s-%d-0-0-12345", tempPrefix, targetTag(path), 1<<30)
+	stale := fmt.Sprintf("%s%s-%d-%s-1-12345", tempPrefix, targetTag(path), 1<<30, boot)
 	if err := os.WriteFile(filepath.Join(dir, stale), []byte("stale"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -224,5 +274,22 @@ func TestWriteJournalSweepsItsOwnDeadTemp(t *testing.T) {
 	}
 	if left := tempFiles(t, dir); len(left) != 0 {
 		t.Fatalf("temps beside the journal after WriteJournal = %v, want none", left)
+	}
+}
+
+func TestSweepFailureDoesNotBlockWrite(t *testing.T) {
+	dir := t.TempDir()
+	auth := filepath.Join(dir, "auth.json")
+	if err := os.WriteFile(auth, []byte(valid), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := sweepBeforeWrite
+	sweepBeforeWrite = func(string) error { return errors.New("directory cannot be listed") }
+	defer func() { sweepBeforeWrite = old }()
+	if err := Write(auth, newCred()); err != nil {
+		t.Fatalf("Write blocked by a sweep failure: %v", err)
+	}
+	if err := WriteJournal(JournalPath(dir), sentFixture()); err != nil {
+		t.Fatalf("WriteJournal blocked by a sweep failure: %v", err)
 	}
 }

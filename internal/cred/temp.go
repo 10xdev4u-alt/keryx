@@ -102,12 +102,13 @@ func isWordToken(s string) bool {
 // rename (WithAuthLock for the authority and its backup; the journal and
 // witness callers already hold it). The writer identity in the name is a
 // second guarantee: even a writer that violated the lock keeps its temp while
-// its process is alive. Only a dead, zombie, rebooted or pid-reused writer is
-// removed; a liveness check that cannot tell keeps the file.
+// its process is alive or its namespace cannot be observed. Only a dead,
+// zombie, rebooted or pid-reused writer is removed; a liveness check that
+// cannot tell keeps the file.
 //
-// A failure to list or remove is returned: the caller is about to write the
-// target, and continuing with a sweep that could not run would quietly leave
-// the debris this exists to remove.
+// Sweeping is hygiene, not a safety decision: writeFileAtomic ignores the
+// returned error, and a failure to list or remove one entry leaves the rest of
+// the directory alone rather than blocking a credential write.
 func sweepStaleTemps(path string) error {
 	dir := filepath.Dir(path)
 	want := targetTag(path)
@@ -115,6 +116,7 @@ func sweepStaleTemps(path string) error {
 	if err != nil {
 		return err
 	}
+	var firstErr error
 	for _, e := range entries {
 		if e.IsDir() {
 			continue
@@ -127,10 +129,12 @@ func sweepStaleTemps(path string) error {
 			continue
 		}
 		if err := os.Remove(filepath.Join(dir, e.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
+			if firstErr == nil {
+				firstErr = err
+			}
 		}
 	}
-	return nil
+	return firstErr
 }
 
 // tempWriterState is the result of checking a writer identity.
