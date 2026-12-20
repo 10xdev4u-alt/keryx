@@ -269,7 +269,7 @@ func TestPossiblySpentActionCopy(t *testing.T) {
 	s.JournalPhase = cred.JournalPhaseAnswered
 	s.JournalStatus = 500
 	got := RenderText(s, Options{Version: "0.4.0"})
-	want := "action      the last refresh may have spent the token; serve the unexpired access token and do not retry; run `keryx login` after it expires or when ready\n"
+	want := "action      the last refresh may have spent the token; do not retry; a valid access token still serves; run `keryx login` after it expires or when ready\n"
 	if !strings.Contains(got, want) {
 		t.Fatalf("UNKNOWN journal_possibly_spent action missing %q:\n%s", want, got)
 	}

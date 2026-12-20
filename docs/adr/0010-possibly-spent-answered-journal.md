@@ -47,7 +47,7 @@ Choose option 1: durable safety over availability.
   refuses through the journal without a POST.
 - Status reports a matching answered possibly-spent journal as `UNKNOWN` with the new closed reason
   `journal_possibly_spent` and exit 2, with action copy that the last refresh may have spent the
-  token, to serve the unexpired access token and not retry, and to run `keryx login` after it
+  token, not to retry, that a valid access token still serves, and to run `keryx login` after it
   expires or when ready. The six-state vocabulary and its goldens are unchanged.
 - Edge-mitigated 403/428/429 stays plain `ErrRetryable` and unlinks; 428/`challenge_required` stays
   `ErrChallenge` and keeps its journal; terminal refusals still quarantine and unlink. The drill
@@ -56,11 +56,17 @@ Choose option 1: durable safety over availability.
 
 ## Consequences
 
-- A 5xx that arrived before the spend cannot be distinguished from one after it, so it now costs
-  availability: proactive and demand-driven refresh park for that grant until the access token
-  expires and a human runs `keryx login`, or a peer rotation changes the refresh token. The
-  unexpired access token keeps serving in the meantime; after expiry requests get 503 with the
-  runbook pointer.
+- A possibly-spent answer that arrived before the spend cannot be distinguished from one after it, so
+  it now costs availability: proactive and demand-driven refresh park for that grant until the
+  access token expires and a human runs `keryx login`, or a peer rotation changes the refresh
+  token. This applies to the whole `ErrPossiblySpent` bucket — endpoint 5xx and unrecognised non-2xx
+  answers (for example a 400 `invalid_request`, a 404 after a portal path change, or a 429 without
+  the edge header). The unexpired access token keeps serving in the meantime; after expiry requests
+  get 503 with the runbook pointer.
+- Mixed-version hazard: a pre-#71 binary sharing this state directory unlinks the answered
+  possibly-spent journal and can re-POST the spent token on the next attempt, revoking the chain.
+  Do not run old and new binaries against one state dir; upgrade the binary before it handles a
+  possibly-spent answer.
 - A spent token is never auto-reposted for the same grant, so the `500after` retry can no longer
   revoke the chain. The old grant stays in `auth.json.bak` and the answered journal stays as
   evidence; a new login mints a new chain and makes the old journal stale.

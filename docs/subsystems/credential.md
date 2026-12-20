@@ -227,11 +227,12 @@ answer is answered uncertainty, never auto-reposted for the same grant.
   lets the expired token through.
 - Status reports a matching answered non-200 journal classified `ErrPossiblySpent` as `UNKNOWN`
   with reason `journal_possibly_spent` (exit 2), with action copy that says the last refresh may
-  have spent the token, to serve the unexpired access token and not retry, and to run `keryx login`
-  after it expires or when ready. The six-state vocabulary and its goldens are unchanged; plain
-  edge-retryable answers and stale/superseded journals do not set state.
-- The availability cost is deliberate: a 5xx that arrived before the spend also parks proactive and
-  demand-driven refresh for that grant until the access token expires and a human runs
+  have spent the token, not to retry, that a valid access token still serves, and to run
+  `keryx login` after it expires or when ready. The six-state vocabulary and its goldens are
+  unchanged; plain edge-retryable answers and stale/superseded journals do not set state.
+- The availability cost is deliberate: a possibly-spent answer that arrived before the spend (5xx
+  or unrecognised non-2xx) also parks proactive and demand-driven refresh for that grant until the
+  access token expires and a human runs
   `keryx login`, or a peer rotates the grant. A new login changes the refresh token and clears the
   stale journal; `keryx login` itself does not touch the journal. [ADR 0010](../adr/0010-possibly-spent-answered-journal.md)
   records the tradeoff and the rejected alternatives.
