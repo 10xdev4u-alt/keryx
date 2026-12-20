@@ -56,7 +56,7 @@ func runStatus(args []string, out, errOut io.Writer) int {
 			fmt.Fprintf(errOut, "keryx status: %v\n", err)
 			return 4
 		}
-		if _, err := out.Write(data); err != nil {
+		if _, err := fmt.Fprint(out, string(data)); err != nil {
 			fmt.Fprintf(errOut, "keryx status: %v\n", err)
 			return 4
 		}

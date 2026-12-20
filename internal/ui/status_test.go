@@ -150,6 +150,41 @@ func TestRenderUsesSnapshotClock(t *testing.T) {
 	}
 }
 
+func TestRenderCredentialAndExpiredBranches(t *testing.T) {
+	now := goldenNow()
+
+	missingScope := baseSnapshot(now)
+	missingScope.ScopeOK = false
+	got := RenderText(missingScope, Options{Version: "0.4.0"})
+	if !strings.Contains(got, "scope lacks inference:invoke") {
+		t.Fatalf("false ScopeOK does not print the missing-scope copy:\n%s", got)
+	}
+
+	noScope := baseSnapshot(now)
+	noScope.ScopePresent = false
+	got = RenderText(noScope, Options{Version: "0.4.0"})
+	if !strings.Contains(got, "scope not recorded") {
+		t.Fatalf("absent scope does not print not-recorded copy:\n%s", got)
+	}
+
+	expiredNow := baseSnapshot(now)
+	expiredNow.AccessExpiresAt = now
+	got = RenderText(expiredNow, Options{Version: "0.4.0"})
+	if !strings.Contains(got, "expired 0s ago (at 12:00:00Z)") {
+		t.Fatalf("zero remaining does not print the expired branch:\n%s", got)
+	}
+
+	expiredSent := baseSnapshot(now)
+	expiredSent.State = cred.StateUnknown
+	expiredSent.Reason = cred.ReasonJournalSent
+	expiredSent.JournalPhase = cred.JournalPhaseSent
+	expiredSent.AccessExpiresAt = now.Add(-time.Minute)
+	got = RenderText(expiredSent, Options{Version: "0.4.0"})
+	if !strings.Contains(got, "the token on disk has expired; run `keryx login`") {
+		t.Fatalf("UNKNOWN with expired token does not print the expired action:\n%s", got)
+	}
+}
+
 func TestEveryUIVisibleStringIsAKey(t *testing.T) {
 	if len(stringTable) == 0 {
 		t.Fatal("stringTable is empty")
@@ -280,6 +315,7 @@ func TestStatusImportsNoRefresh(t *testing.T) {
 		{path: "strings.go"},
 		{path: "status.go"},
 		{path: filepath.Join("..", "cred", "status.go"), readOnly: true},
+		{path: filepath.Join("..", "..", "cmd", "keryx", "status.go"), readOnly: true},
 	}
 	entries, err := os.ReadDir(".")
 	if err != nil {

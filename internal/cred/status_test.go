@@ -358,7 +358,7 @@ func TestJournalPhaseAndStaleOrSupersededJournals(t *testing.T) {
 	})
 }
 
-func TestChallengeFromDurableAnswered428Only(t *testing.T) {
+func TestChallengeFromDurableAnsweredChallengeJournal(t *testing.T) {
 	now := testNow()
 	refreshFP := Fingerprint("refresh-secret")
 	makeSnap := func(t *testing.T, j Journal) StatusSnapshot {
@@ -383,6 +383,23 @@ func TestChallengeFromDurableAnswered428Only(t *testing.T) {
 	snap := makeSnap(t, answered(7, 428, refreshFP))
 	if snap.State != StateChallenge || snap.JournalPhase != JournalPhaseAnswered || snap.JournalStatus != 428 {
 		t.Fatalf("snapshot = %+v, want CHALLENGE with answered 428", snap)
+	}
+	// #65 classifies a challenge_required error code at any non-5xx status as
+	// ErrChallenge and keeps the journal; status must agree with the refresher
+	// or it calls healthy what Refresh and Replay refuse forever.
+	codeChallenge := answered(7, 400, refreshFP)
+	codeChallenge.Body = `{"error":"challenge_required"}`
+	snap = makeSnap(t, codeChallenge)
+	if snap.State != StateChallenge || snap.JournalStatus != 400 {
+		t.Fatalf("snapshot = %+v, want CHALLENGE for challenge_required at status 400", snap)
+	}
+	// An edge-mitigated 428 spent nothing and the refresher treats it as
+	// retryable rather than a durable challenge.
+	edge428 := answered(7, 428, refreshFP)
+	edge428.Mitigated = "challenge"
+	snap = makeSnap(t, edge428)
+	if snap.State != StateOK {
+		t.Fatalf("edge-mitigated 428: State = %q, want OK (retryable, not CHALLENGE)", snap.State)
 	}
 	snap = makeSnap(t, answered(6, 428, refreshFP))
 	if snap.State != StateOK {
@@ -441,6 +458,17 @@ func TestRegressedFromWitnessAndEpochlessRestore(t *testing.T) {
 		}
 	})
 
+	t.Run("authority ahead of witness is healthy", func(t *testing.T) {
+		dir := t.TempDir()
+		auth := writeAuth(t, dir, "access", "refresh", expires, 9)
+		state := filepath.Join(dir, "state")
+		writeStatusWitness(t, state, 8, Fingerprint("refresh"))
+		snap := ReadStatus(auth, state, now)
+		if snap.State != StateOK {
+			t.Fatalf("snapshot = %+v, want OK when authority is ahead of the witness", snap)
+		}
+	})
+
 	t.Run("unreadable witness is unknown, not absent", func(t *testing.T) {
 		dir := t.TempDir()
 		auth := writeAuth(t, dir, "access", "refresh", expires, 7)
@@ -453,6 +481,63 @@ func TestRegressedFromWitnessAndEpochlessRestore(t *testing.T) {
 			t.Fatalf("snapshot = %+v, want UNKNOWN witness_unreadable", snap)
 		}
 	})
+}
+
+func TestTerminalAnsweredJournalWithoutQuarantineIsQuarantined(t *testing.T) {
+	now := testNow()
+	dir := t.TempDir()
+	auth := writeAuth(t, dir, "access", "refresh", now.Add(time.Hour), 7)
+	state := filepath.Join(dir, "state")
+	writeStatusJournal(t, state, Journal{
+		Phase:              PhaseAnswered,
+		Epoch:              7,
+		SentAt:             now,
+		AnsweredAt:         now,
+		RefreshFingerprint: Fingerprint("refresh"),
+		Status:             401,
+		Body:               `{"error":"invalid_grant"}`,
+	})
+	snap := ReadStatus(auth, state, now)
+	if snap.State != StateQuarantined {
+		t.Fatalf("snapshot = %+v, want QUARANTINED for a terminal answered journal without a quarantine record", snap)
+	}
+}
+
+func TestStatusScopeAndTokenFlags(t *testing.T) {
+	now := testNow()
+	dir := t.TempDir()
+	auth := writeAuth(t, dir, "access", "refresh", now.Add(time.Hour), 7)
+	raw, err := os.ReadFile(auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed := strings.Replace(string(raw), `"scope": "inference:invoke"`, `"scope": "other:scope"`, 1)
+	if changed == string(raw) {
+		t.Fatal("writeAuth scope shape changed; test needs updating")
+	}
+	if err := os.WriteFile(auth, []byte(changed), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	snap := ReadStatus(auth, filepath.Join(dir, "state"), now)
+	if !snap.ScopePresent || snap.ScopeOK {
+		t.Fatalf("ScopePresent=%v ScopeOK=%v, want present and not OK for other:scope", snap.ScopePresent, snap.ScopeOK)
+	}
+	if !snap.HasAccessToken || !snap.HasRefreshToken {
+		t.Fatalf("token flags = %v/%v, want both true", snap.HasAccessToken, snap.HasRefreshToken)
+	}
+}
+
+func TestDueUsesStrictTenMinuteBoundary(t *testing.T) {
+	now := testNow()
+	r := &Refresher{Now: testNow}
+	c := Credential{ExpiresAt: now.Add(refreshMargin)}
+	if r.due(c) {
+		t.Fatal("a credential with exactly ten minutes left is not due")
+	}
+	c.ExpiresAt = now.Add(refreshMargin - time.Nanosecond)
+	if !r.due(c) {
+		t.Fatal("a credential inside ten minutes must be due")
+	}
 }
 
 func TestQuarantinedFromMatchingQuarantine(t *testing.T) {

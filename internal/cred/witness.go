@@ -146,16 +146,12 @@ func (r *Refresher) replaceWitness(c Credential) error {
 // the authority; refusing in the refresh is what keeps a restored file from
 // being posted.
 func (r *Refresher) refuseRestore(c Credential) error {
-	data, err := os.ReadFile(r.highWaterPath())
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
+	hw, hasWitness, err := r.readWitness()
 	if err != nil {
-		return fmt.Errorf("%w: read %s: %v", ErrWitnessUnreadable, r.highWaterPath(), err)
+		return err
 	}
-	var hw highWater
-	if err := json.Unmarshal(data, &hw); err != nil {
-		return fmt.Errorf("%w: %s is not JSON: %v", ErrWitnessUnreadable, r.highWaterPath(), err)
+	if !hasWitness {
+		return nil
 	}
 	if !c.EpochSet {
 		if hw.Fingerprint != Fingerprint(c.RefreshToken) {

@@ -101,7 +101,8 @@ type StatusSnapshot struct {
 //	journal corrupt             -> UNKNOWN
 //	journal ahead of authority  -> REGRESSED
 //	matching sent journal       -> UNKNOWN (outranks EXPIRING)
-//	matching answered 428       -> CHALLENGE
+//	matching answered non-200   -> classify: challenge -> CHALLENGE;
+//	                               terminal (quarantine write failed) -> QUARANTINED
 //	exp - now < 10m             -> EXPIRING; else OK
 //
 // A journal for another refresh chain, or one the authority's later epoch has
@@ -210,9 +211,22 @@ func ReadStatus(authPath, stateDir string, now time.Time) StatusSnapshot {
 				return snap
 			}
 		case PhaseAnswered:
-			if !(c.EpochSet && j.Epoch < c.Epoch) && j.Status == 428 {
-				snap.State = StateChallenge
-				return snap
+			// Status must not call healthy what Refresh or Replay refuse: read
+			// the same classification the refresher uses. A challenge
+			// (428 / challenge_required, no edge header) is durable CHALLENGE;
+			// a terminal refusal whose quarantine write failed kept its journal
+			// and is QUARANTINED. 200 is answered success and retryable answers
+			// do not change the state on disk.
+			if !(c.EpochSet && j.Epoch < c.Epoch) && j.Status != 200 {
+				class := terminalOrRetryable(j.Status, j.Mitigated, []byte(j.Body))
+				switch {
+				case errors.Is(class, ErrChallenge):
+					snap.State = StateChallenge
+					return snap
+				case errors.Is(class, ErrTerminal):
+					snap.State = StateQuarantined
+					return snap
+				}
 			}
 		}
 	}

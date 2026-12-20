@@ -35,13 +35,17 @@ would refuse: absent or unreadable authority is `UNKNOWN` (`reason` names which)
 is `UNKNOWN`; an authority epoch below the witness (or an epochless authority carrying the witnessed
 refresh chain) is `REGRESSED`; unreadable quarantine is `UNKNOWN`; a quarantine for the current
 refresh chain is `QUARANTINED`; unreadable journal is `UNKNOWN`; a matching journal ahead of the
-authority is `REGRESSED`; a matching answered journal with status 428 is `CHALLENGE`; a matching
-`sent` journal at or past the authority's epoch is `UNKNOWN` (outranking `EXPIRING`); otherwise
-`exp - now < 10m` is `EXPIRING` and anything else is `OK`. A journal for another chain, or one a
-later authority epoch superseded, is still printed as the journal phase but does not set the state;
-the refresher would discard it rather than refuse. A 428 is durable today only as an answered
-journal; the refresh classification stays as #35 left it, and the snapshot reads what the journal
-carries.
+authority is `REGRESSED`; a matching answered journal is classified with the refresher's
+`terminalOrRetryable`, so a challenge (`428`, or `challenge_required` on a non-5xx answer without
+`x-vercel-mitigated`) is `CHALLENGE` and a terminal refusal that kept its journal because the
+quarantine write failed is `QUARANTINED`; a matching `sent` journal at or past the authority's epoch
+is `UNKNOWN` (outranking `EXPIRING`); otherwise `exp - now < 10m` is `EXPIRING` and anything else is
+`OK`. An edge-mitigated 428 and any other answered non-200 the refresher treats as retryable do not
+set state. A journal for another chain, or one a later authority epoch superseded, is still printed
+as the journal phase but does not set the state; the refresher would discard it rather than refuse.
+The refresher's `due` uses the same strict `< 10m` comparison as status. `ErrChallenge` keeps the
+answered challenge journal as the durable `CHALLENGE` state (#35), which is the record this snapshot
+reads.
 
 `internal/ui/status.go` renders the grep-friendly text (seven lines, never more than twelve) and the
 JSON from that same snapshot; `RenderText` and `RenderJSON` read no clock, no file and no
@@ -60,7 +64,7 @@ the lock-contention codes do not apply.
 
 | Rule | Enforcement |
 |---|---|
-| No surface may refresh | `TestStatusImportsNoRefresh`: it runs the guard and scans `<internal/ui>` plus `internal/cred/status.go` for network, refresh and write imports/calls and for `oauth/token` |
+| No surface may refresh | `TestStatusImportsNoRefresh`: it runs the guard and scans `<internal/ui>`, `internal/cred/status.go` and `cmd/keryx/status.go` for network, refresh and write imports/calls and for `oauth/token` |
 | No body, prompt, token, or header in a UI string | the snapshot struct has no `[]byte` or arbitrary-string field; only counts, durations, enums; `TestStatusSnapshotHasNoRawStringsOrBytes` checks the struct and a fixture with tokens |
 | Every visible string is a key in `ui/strings.go` | `TestEveryUIVisibleStringIsAKey` parses the UI sources and fails on an unknown literal |
 | Color is never the only signal | no ANSI escape in the status text; golden renders run with `NO_COLOR=1` |

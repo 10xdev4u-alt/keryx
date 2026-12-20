@@ -612,9 +612,9 @@ func (r *Refresher) now() time.Time {
 }
 
 // due reports whether a scheduled refresh is worth a rotation. The plan's rule
-// is a 10 minute window before expiry.
+// is a 10 minute window before expiry, matching status's EXPIRING boundary.
 func (r *Refresher) due(c Credential) bool {
-	return c.ExpiresAt.Sub(r.now()) <= refreshMargin
+	return c.ExpiresAt.Sub(r.now()) < refreshMargin
 }
 
 // freshEnough reports whether a credential has more than floor left. A 401
