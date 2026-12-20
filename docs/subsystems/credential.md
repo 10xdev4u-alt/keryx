@@ -56,7 +56,9 @@ pre-marker witness for a different refresh token (a Hermes rotation that did not
 witness). A witness that names the current refresh token without a matching chain id is a legacy
 writer's record: ticker, force and 401 refreshes all refuse without POSTing or healing the witness
 until a login from this build writes both markers. A current login also writes the chain id into
-the witness, so the normal upgrade path stamps both files together.
+the witness, so the normal upgrade path stamps both files together. `Replay` demands the same vouch
+after `refuseRestore` and before resolving any journal, so boot refuses (serve exits 2) instead of
+repairing or applying a legacy binary's journal onto a chainless witness.
 
 ## Atomic writes and the stale-temp sweep
 

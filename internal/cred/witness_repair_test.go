@@ -400,7 +400,7 @@ func TestReplayRepairsTheWitnessForAnAlreadyAppliedAnswer(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	seedWitness(t, state, highWater{Epoch: 3, Fingerprint: Fingerprint("old-refresh")})
+	seedWitness(t, state, highWater{Epoch: 3, Fingerprint: Fingerprint("old-refresh"), ChainID: testChainID("old-refresh")})
 	path := JournalPath(state)
 	if err := WriteJournal(path, Journal{
 		Phase:              PhaseAnswered,
@@ -422,8 +422,8 @@ func TestReplayRepairsTheWitnessForAnAlreadyAppliedAnswer(t *testing.T) {
 		t.Fatalf("journal ok=%v err=%v, want it retired after the witness repair", ok, err)
 	}
 	hw := readWitness(t, state)
-	if hw.Epoch != 4 || hw.Fingerprint != Fingerprint("old-refresh") {
-		t.Fatalf("witness = %+v, want the already-applied epoch 4 repaired", hw)
+	if hw.Epoch != 4 || hw.Fingerprint != Fingerprint("old-refresh") || hw.ChainID != testChainID("old-refresh") {
+		t.Fatalf("witness = %+v, want the already-applied epoch 4 repaired on the same chain", hw)
 	}
 }
 

@@ -95,7 +95,12 @@ func (r *Refresher) recordHighWater(c Credential, healChain bool) error {
 		// Replay repair path passes false so evidence of an epoch cannot
 		// launder a legacy writer's chainless witness into a chain voucher.
 		if hw.Fingerprint == fp && hw.Epoch >= c.Epoch {
-			if c.ChainID == "" || hw.ChainID == c.ChainID || !healChain {
+			if c.ChainID == "" || hw.ChainID == c.ChainID {
+				return nil
+			}
+			// Only a chainless, pre-marker witness is healed; a witness that
+			// already names another chain is never overwritten here.
+			if hw.ChainID != "" || !healChain {
 				return nil
 			}
 			next.Epoch = hw.Epoch

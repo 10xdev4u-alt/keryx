@@ -336,6 +336,13 @@ func (r *Refresher) Replay() (Outcome, error) {
 		if err := r.refuseRestore(disk); err != nil {
 			return err
 		}
+		// The same vouch Refresh demands: a witness that cannot name the
+		// authority's chain must not be repaired or healed into one here.
+		// Boot refuses (exit 2) rather than applying a legacy binary's journal
+		// onto a chainless witness.
+		if err := r.verifyChainWitness(disk); err != nil {
+			return bindGrant(err, disk)
+		}
 		// A quarantine that names this grant means the portal already rejected
 		// it: boot refuses (exit 2) until a login replaces the chain. An
 		// unreadable quarantine refuses for the same reason.
