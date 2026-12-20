@@ -966,6 +966,43 @@ func TestServeStopsWhenAPeerHoldsTheAuthLock(t *testing.T) {
 	}
 }
 
+// TestServeRefusesToStartOnAChallengeJournal: a durable 428 answer is the
+// plan's kill criterion. Boot exits 2 naming the browser challenge instead of
+// serving or re-POSTing it.
+func TestServeRefusesToStartOnAChallengeJournal(t *testing.T) {
+	dir := t.TempDir()
+	auth := filepath.Join(dir, ".hermes", "auth.json")
+	state := filepath.Join(dir, "state")
+	writeAuthority(t, auth, "tok-a", "rt-a", time.Now().Add(time.Hour))
+	writeJournal(t, state, cred.Journal{
+		Phase:              cred.PhaseAnswered,
+		Epoch:              0,
+		SentAt:             time.Now().Add(-time.Minute),
+		AnsweredAt:         time.Now().Add(-time.Minute),
+		RefreshFingerprint: cred.Fingerprint("rt-a"),
+		Status:             http.StatusPreconditionRequired,
+		Body:               `{"error":"challenge_required"}`,
+	})
+
+	var errOut bytes.Buffer
+	code := serveRefused(t, &errOut, serveOptions{
+		addr: "127.0.0.1:0", upstream: mustURL(t, "http://127.0.0.1:1"), portal: mustURL(t, "http://127.0.0.1:2"),
+		authPath: auth, stateDir: state,
+	})
+	if code != 2 {
+		t.Fatalf("exit = %d, want 2:\n%s", code, errOut.String())
+	}
+	if !bytes.Contains(errOut.Bytes(), []byte("browser challenge")) {
+		t.Fatalf("output = %q, want the browser challenge named", errOut.String())
+	}
+	if !bytes.Contains(errOut.Bytes(), []byte("kill criterion")) {
+		t.Fatalf("output = %q, want the kill criterion named", errOut.String())
+	}
+	if _, ok, err := cred.ReadJournal(cred.JournalPath(state)); err != nil || !ok {
+		t.Fatalf("challenge journal ok=%v err=%v, want it kept", ok, err)
+	}
+}
+
 // TestServeStopsOnATerminalJournal: a replayed answer the portal rejected is a
 // sign-in, not a retry. Serving a credential the portal has already refused turns
 // one clear 401 into a wall of them.

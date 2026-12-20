@@ -454,6 +454,10 @@ func boot(r *cred.Refresher, logger *log.Logger, errOut io.Writer) int {
 		fmt.Fprintf(errOut, "keryx serve: %v\n", err)
 		fmt.Fprintln(errOut, "keryx serve: the credential quarantine cannot be read, so a terminally refused grant cannot be ruled out; see docs/runbook/login.md")
 		return 2
+	case errors.Is(err, cred.ErrChallenge):
+		fmt.Fprintf(errOut, "keryx serve: %v\n", err)
+		fmt.Fprintln(errOut, "keryx serve: the portal requires a browser challenge on a path we need; this is a kill criterion in the plan — stop and investigate with docs/runbook/login.md")
+		return 2
 	case errors.Is(err, cred.ErrUnknownOutcome):
 		logger.Printf("boot: %v", err)
 		logger.Printf("boot: serving the on-disk token; a refresh POST may already have happened, so nothing will re-post")

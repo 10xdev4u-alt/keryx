@@ -79,6 +79,13 @@ var (
 	// ambiguity in cred itself is #36.
 	ErrPossiblySpent = errors.New("refresh answer did not rule out a spent token")
 
+	// ErrChallenge means the portal answered 428 (or named challenge_required):
+	// a browser challenge is required on a path we need. That is a kill
+	// criterion in PLAN.md, neither retryable nor a dead grant. The answered
+	// journal is kept as the durable CHALLENGE state so status can report it
+	// and no later 401 or ticker tick POSTs again until a human acts.
+	ErrChallenge = errors.New("refresh stopped: the portal requires a browser challenge")
+
 	// ErrJournalPending means a journal exists for credentials that have not
 	// moved since: a POST may have been received and unanswered. A journal
 	// whose credential has changed is stale, and is discarded instead.
@@ -269,9 +276,10 @@ func (r *Refresher) Replay() (Outcome, error) {
 //
 //   - sent: the POST may have been received. Report unknown and keep the file,
 //     because deleting it is exactly the "re-post and revoke" mistake;
-//   - answered, non-200: classify and remove. The classification is what the
-//     caller needs, and keeping the file would make a rejection outlive the
-//     sign-in that fixed it;
+//   - answered, non-200: classify. A terminal refusal records quarantine and
+//     removes the journal; a challenge (428 / challenge_required) keeps the
+//     answered journal as the durable CHALLENGE state; other rejections remove
+//     the file so they do not outlive the sign-in that fixed them;
 //   - answered, 200: apply at most once. If the authority already carries the
 //     answer's epoch, the write happened before a crash and only the unlink was
 //     lost.
@@ -348,6 +356,11 @@ func (r *Refresher) resolveJournalLocked(disk Credential, atBoot bool) (Credenti
 
 	if j.Status != http.StatusOK {
 		classification := terminalOrRetryable(j.Status, j.Mitigated, []byte(j.Body))
+		if errors.Is(classification, ErrChallenge) {
+			// Keep the answered 428 journal: it is the durable CHALLENGE state
+			// status reports and it blocks further POSTs until a human acts.
+			return Credential{}, "", false, classification
+		}
 		if errors.Is(classification, ErrTerminal) {
 			if qerr := r.recordQuarantine(disk); qerr != nil {
 				// Keep the answered journal: it is the only durable record of
@@ -445,6 +458,11 @@ func (r *Refresher) redeem(ctx context.Context, c Credential) (Credential, error
 	if status != http.StatusOK {
 		classification := terminalOrRetryable(status, answer.Mitigated, body)
 		removeJournal := true
+		if errors.Is(classification, ErrChallenge) {
+			// Keep the answered 428 journal: it is the durable CHALLENGE state
+			// status reports and it blocks another POST until a human acts.
+			removeJournal = false
+		}
 		if errors.Is(classification, ErrTerminal) {
 			if qerr := r.recordQuarantine(c); qerr != nil {
 				// Keep the answered journal: it is the only durable record of
@@ -669,10 +687,14 @@ func terminalOrRetryable(status int, mitigated string, body []byte) error {
 		return fmt.Errorf("%w: portal answered %d: %w", ErrRetryable, status, ErrPossiblySpent)
 	}
 	// The portal sits behind an edge that challenges non-browser clients. That
-	// is the edge, not the grant, so credentials are kept. A replay has no
-	// header to read, so the value is journaled with the answer.
-	if mitigated != "" && (status == 403 || status == 429) {
+	// is the edge, not the grant, so credentials are kept and the answer is
+	// retryable, not a challenge: a 428 carrying this header spent nothing. A
+	// replay has no header to read, so the value is journaled with the answer.
+	if mitigated != "" && (status == http.StatusForbidden || status == http.StatusPreconditionRequired || status == http.StatusTooManyRequests) {
 		return fmt.Errorf("%w: the edge challenged the refresh (status %d)", ErrRetryable, status)
+	}
+	if status == http.StatusPreconditionRequired {
+		return fmt.Errorf("%w: the portal answered 428", ErrChallenge)
 	}
 
 	var payload struct {
@@ -689,6 +711,9 @@ func terminalOrRetryable(status int, mitigated string, body []byte) error {
 	// logged by the caller, and the plan forbids logging a response body. The
 	// code is echoed only from a closed set, and the description is read for the
 	// reuse hint and then dropped.
+	if code == "challenge_required" {
+		return fmt.Errorf("%w: the portal named challenge_required", ErrChallenge)
+	}
 	switch {
 	case code == "invalid_grant", code == "invalid_token", code == "refresh_token_reused":
 		return fmt.Errorf("%w: the portal rejected the grant (%s)", ErrTerminal, portalCode(code))

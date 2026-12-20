@@ -366,6 +366,36 @@ func TestDrillRefreshOnA500IsRestartable(t *testing.T) {
 	}
 }
 
+// TestDrillRefreshOn428IsAChallengeKillCriterion: a 428 is neither retryable
+// nor a dead grant. The drill exits 2, the authority is untouched, and the
+// answered 428 journal remains as the durable CHALLENGE state.
+func TestDrillRefreshOn428IsAChallengeKillCriterion(t *testing.T) {
+	home, state := drillHome(t, "seed-access", "seed-refresh")
+	s := drill.New()
+	defer s.Close()
+	s.Seed("seed-access", "seed-refresh")
+	s.SetMode(drill.Answer428)
+
+	code, out := runDrillArgs(t, "refresh", "--drill", "--portal-url", s.URL(), "--json")
+	if code != 2 {
+		t.Fatalf("exit = %d, want 2 (kill criterion, human decides): %q", code, out)
+	}
+	if posts := s.Posts(); posts != 1 {
+		t.Fatalf("POSTs = %d, want 1", posts)
+	}
+	c, err := cred.Read(authPath(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.RefreshToken != "seed-refresh" || c.EpochSet {
+		t.Fatalf("a 428 changed the authority: refresh=%q epoch_set=%v", c.RefreshToken, c.EpochSet)
+	}
+	j, ok, jerr := cred.ReadJournal(cred.JournalPath(state))
+	if jerr != nil || !ok || j.Phase != cred.PhaseAnswered || j.Status != 428 {
+		t.Fatalf("journal = %+v ok=%v err=%v; want the 428 answer kept", j, ok, jerr)
+	}
+}
+
 // TestDrillBootAppliesTheJournalBeforeIt is round 2's M2: the answer was written
 // and only the unlink was lost, so the authority carries the answer's chain at
 // the next epoch while the journal names the pre-rotation token. That is the

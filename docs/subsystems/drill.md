@@ -57,7 +57,7 @@ endpoint, so a login test asserts on two.
 | `rotate` | 200 with a new pair | yes |
 | `500` | 500, HTML body | no |
 | `500after` | 500, HTML body, *after* spending the token | **yes** |
-| `428` | 428, `challenge_required` | no |
+| `428` | 428, `challenge_required` | no (`ErrChallenge`, kill criterion; answered journal kept as CHALLENGE) |
 | `edge403` | 403 with `x-vercel-mitigated` | no |
 | `deny403` | 403 with `invalid_grant`, no edge header | no |
 | `hang` | nothing, until `Release` or the client gives up | **yes** |

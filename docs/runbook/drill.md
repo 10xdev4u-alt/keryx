@@ -375,11 +375,13 @@ which is how one stubd can rotate once and then refuse.
 | `500after` | **yes** | the 5xx that arrives after the grant was spent. See the warning below |
 | `edge403` | no | the edge refused: `x-vercel-mitigated`, retryable, keep the credential |
 | `deny403` | no | the grant refused: terminal, sign in, never retry |
-| `428` | no | a kill criterion, not a retry. Tracked as #35 |
+| `428` | no | a kill criterion, not a retry: `ErrChallenge`, exit 2, the answered journal is kept as the durable CHALLENGE state |
 
 The journal must be gone after a refusal, and that is correct only because the four refusing modes do
-not rotate. `500after` rotates and then answers 500, and Keryx unlinks the journal for any non-200
-(`internal/cred/refresh.go`), then returns `ErrRetryable` wrapped with `ErrPossiblySpent`. `serve`'s
+not rotate. The exception is a `428` / `challenge_required` answer: `ErrChallenge` keeps its answered
+journal as the durable CHALLENGE state. `500after` rotates and then answers 500, and Keryx unlinks
+the journal for any other non-200 (`internal/cred/refresh.go`), then returns `ErrRetryable` wrapped
+with `ErrPossiblySpent`. `serve`'s
 ticker now suppresses the grant after that answer, but the demand-driven 401 path and any direct
 refresh still re-post the spent token, the stub sets `revoked`, and the chain is dead. That is the
 defect the mode exists to show, filed as #36. Do not write a #10 case that assumes the journal
@@ -490,7 +492,8 @@ Still not verified:
 - `keryx status --json` and `keryx status --drill`. `status` is still a usage stub
   (`cmd/keryx/main.go`), so this page does not run it; the portal pin is `--portal-url` and the two
   path checks.
-- A 428 or a `500after` row. `terminalOrRetryable` calls a 428 retryable (#35) and drops the journal
-  for a non-200 (#36), so neither is a #10 case and both are filed rather than encoded here.
+- A 428 row is not in the #10 script yet; `terminalOrRetryable` now returns `ErrChallenge`, keeps
+  the answered 428 journal (the durable `CHALLENGE` state) and exits 2, and a `500after` row is still
+  filed as #36 rather than encoded here.
 - Row S's stop is a SIGKILL at the answered pause; the graceful stop's wait for an in-flight refresh
   is a Go test (`TestServeWaitsForAnInFlightRefreshOnStop`), not a timed shell row.

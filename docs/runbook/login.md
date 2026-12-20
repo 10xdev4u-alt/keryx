@@ -19,6 +19,7 @@ What this page does **not** tell you to do is restore `auth.json.bak`. A backup 
 |---|---|
 | `absent` — no `providers.nous` | log in; a file with only another provider keeps it, gains the entry, and makes `nous` active |
 | `quarantined` — a terminal code from the portal | log in, and keep the old file for forensics |
+| `challenge` — the portal answered 428 / `challenge_required` | **stop** — a kill criterion in the plan. Do not retry; the answered journal stays as the durable CHALLENGE state. A new login (a different refresh chain) discards it |
 | `unknown` — journal `sent`, no answer | **wait.** Serve the unexpired token. Log in only after `access_expires_at` has passed |
 | `epoch_regressed` — the authority is older than the witness | log in; the restored file is spent |
 | `epoch_exhausted` — the counter cannot advance (hand-edited state) | do not retry; move the file that holds the counter aside deliberately, as below |
