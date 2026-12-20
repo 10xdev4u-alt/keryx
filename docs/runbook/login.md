@@ -93,9 +93,20 @@ expiry, and that is safe to paste into an issue.
 
 ## After it succeeds
 
-`keryx status` is the surface for this, and it lands in M4. Until then, read the file:
+`keryx status --json` is the surface for this: it reads the authority, journal, witness and
+quarantine without refreshing or writing, and `keryx status` prints the same snapshot as text. To
+avoid reading a witness and authority from different generations during a login, it takes a
+non-blocking shared read lock on the existing `auth.lock` when present (it never creates the lock
+file); while a writer holds the lock it reports `UNKNOWN` with reason `state_changing` and does not
+advise another login. Read `state`, `reason`, `epoch`, `journal_phase` and `access_expires_at` from
+the JSON. Status takes the authority from `$HOME` and the state directory from `KERYX_STATE_DIR` /
+`XDG_STATE_HOME` independently and does not print either path, so confirm both point at the target
+you mean before acting: a leftover `KERYX_STATE_DIR` can pair the live authority with sandbox state.
+The raw files say the same thing if you want to check by hand:
 
 ```sh
+printf 'authority: %s\nstate:     %s\n' \
+  "$HOME/.hermes/auth.json" "${KERYX_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/keryx}"
 jq '.providers.nous | {credential_epoch, expires_at, scope,
   agent_key_matches_access_token: (.agent_key == .access_token)}' ~/.hermes/auth.json
 state=${KERYX_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/keryx}

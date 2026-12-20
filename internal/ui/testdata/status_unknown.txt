@@ -1,0 +1,7 @@
+keryx 0.4.0 · nous portal · free tier
+state       UNKNOWN
+access      valid 42m 18s (until 12:42:18Z)
+credential  providers.nous · epoch 7 · scope inference:invoke
+journal     sent
+witness     epoch 7
+action      serving the token on disk until 12:42:18Z. Do not re-login before then.

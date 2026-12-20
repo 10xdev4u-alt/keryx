@@ -612,9 +612,9 @@ func (r *Refresher) now() time.Time {
 }
 
 // due reports whether a scheduled refresh is worth a rotation. The plan's rule
-// is a 10 minute window before expiry.
+// is a 10 minute window before expiry, matching status's EXPIRING boundary.
 func (r *Refresher) due(c Credential) bool {
-	return c.ExpiresAt.Sub(r.now()) <= refreshMargin
+	return c.ExpiresAt.Sub(r.now()) < refreshMargin
 }
 
 // freshEnough reports whether a credential has more than floor left. A 401
@@ -682,6 +682,10 @@ func clipStatus(status int, body string) string {
 // (auth_nous.py:633-690), because the cost of each mistake is asymmetric: a
 // wrong "terminal" makes a human sign in and spend a grant, a wrong "retryable"
 // leaves the daemon serving until the next attempt.
+//
+// It is pure: no I/O, logging, network or clock. ReadStatus calls it from the
+// read-only snapshot surface, and that scan cannot see inside this file, so
+// keep the classifier free of side effects.
 func terminalOrRetryable(status int, mitigated string, body []byte) error {
 	if status >= 500 {
 		return fmt.Errorf("%w: portal answered %d: %w", ErrRetryable, status, ErrPossiblySpent)
@@ -774,6 +778,9 @@ func portalCode(code string) string {
 // A 200 without access_token is unknown, not retryable: the portal rotated
 // something and the answer did not carry it, so the next action is a human, not
 // another POST.
+//
+// It is pure: no I/O, logging, network, clock or writes. ReadStatus validates
+// an unapplied 200 journal with it, so keep it side-effect free.
 func parseTokenResponse(body []byte, current Credential, now time.Time) (Credential, error) {
 	var raw struct {
 		AccessToken  string          `json:"access_token"`
