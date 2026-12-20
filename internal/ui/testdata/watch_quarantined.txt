@@ -1,0 +1,24 @@
+┌─ keryx ──────────────────────────────────────────── nous portal · free tier ─┐
+│                                                                              │
+│ *  QUARANTINED                                                               │
+│                                                                              │
+│ access       valid 42m 18s (until 12:42:18Z)                                 │
+│ credential   providers.nous · epoch 7 · scope inference:invoke               │
+│ journal      none                                                            │
+│ witness      epoch 7                                                         │
+│                                                                              │
+│ action       run `keryx login`; the old grant is kept for forensics          │
+│                                                                              │
+│ read-only snapshot · 1 Hz · no refresh                                       │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
