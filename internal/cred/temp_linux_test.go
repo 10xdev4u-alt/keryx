@@ -6,17 +6,22 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"strings"
 	"testing"
 	"time"
 )
 
 func TestWriterLivenessStates(t *testing.T) {
+	sandboxHome(t)
 	boot, start := selfWriterIdentity()
 	if boot == "0" || start == "0" {
 		t.Skip("no linux writer identity")
 	}
 	wrongStart := flipToken(start)
-	foreignNS := boot[:16] + flipToken(boot[16:])
+	foreignPIDNS := boot[:16] + flipToken(boot[16:32]) + boot[32:]
+	foreignTimeNS := boot[:32] + flipToken(boot[32:])
+	differentBoot := flipToken(boot[:16]) + boot[16:]
+	shortBoot := strings.Repeat("0", 32)
 	cases := []struct {
 		name  string
 		pid   int
@@ -26,10 +31,11 @@ func TestWriterLivenessStates(t *testing.T) {
 	}{
 		{"live self", os.Getpid(), boot, start, writerAlive},
 		{"missing pid", 1 << 30, boot, "1", writerDead},
-		{"different boot", os.Getpid(), flipToken(boot[:16]) + boot[16:], start, writerDead},
-		{"foreign pid namespace", os.Getpid(), foreignNS, start, writerUnknown},
+		{"different boot", os.Getpid(), differentBoot, start, writerDead},
+		{"foreign pid namespace", os.Getpid(), foreignPIDNS, start, writerUnknown},
+		{"foreign time namespace", os.Getpid(), foreignTimeNS, start, writerUnknown},
 		{"zero identity", os.Getpid(), "0", "0", writerUnknown},
-		{"short boot token", os.Getpid(), "0000000000000000", start, writerUnknown},
+		{"short boot token", os.Getpid(), shortBoot, start, writerUnknown},
 		{"pid reuse", os.Getpid(), boot, wrongStart, writerDead},
 		{"zero pid", 0, boot, start, writerUnknown},
 	}
@@ -43,6 +49,7 @@ func TestWriterLivenessStates(t *testing.T) {
 }
 
 func TestLivenessOnStatErrorCorroboratesWithKill(t *testing.T) {
+	sandboxHome(t)
 	if got := linuxLivenessOnStatError(os.Getpid(), os.ErrNotExist); got != writerAlive {
 		t.Fatalf("hidden /proc entry for a live pid = %v, want writerAlive", got)
 	}
@@ -55,6 +62,7 @@ func TestLivenessOnStatErrorCorroboratesWithKill(t *testing.T) {
 }
 
 func TestWriterLivenessZombieIsDead(t *testing.T) {
+	sandboxHome(t)
 	boot, _ := selfWriterIdentity()
 	if boot == "0" {
 		t.Skip("no linux writer identity")

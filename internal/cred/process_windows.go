@@ -20,6 +20,20 @@ func selfWriterIdentity() (boot, start string) {
 	return "0", tok
 }
 
+// validStartToken matches selfWriterIdentity's lowercase hex creation token.
+func validStartToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
 func writerLiveness(pid int, boot, start string) tempWriterState {
 	if pid <= 0 {
 		return writerUnknown

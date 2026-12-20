@@ -8,10 +8,18 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 )
+
+// sandboxHome keeps every credential test's HOME inside a throwaway directory so
+// a helper process cannot see the real one.
+func sandboxHome(t *testing.T) {
+	t.Helper()
+	t.Setenv("HOME", t.TempDir())
+}
 
 // TestTempWriterHelper is the child process of the live-writer test. It runs
 // the real Write path and parks at the drill seam after creating auth.json's
@@ -22,7 +30,12 @@ func TestTempWriterHelper(t *testing.T) {
 		return
 	}
 	auth := os.Getenv("KERYX_TEMP_WRITER_AUTH")
-	EnableDrillSeam(filepath.Dir(auth))
+	root, err := Resolve(filepath.Dir(auth))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "temp writer helper: resolve drill root:", err)
+		os.Exit(1)
+	}
+	EnableDrillSeam(root)
 	if err := Write(auth, newCred()); err != nil {
 		fmt.Fprintln(os.Stderr, "temp writer helper:", err)
 		os.Exit(1)
@@ -46,6 +59,7 @@ func tempFiles(t *testing.T, dir string) []string {
 }
 
 func TestSweepKeepsALiveWritersTempAndRemovesADeadWritersTemp(t *testing.T) {
+	sandboxHome(t)
 	dir := t.TempDir()
 	auth := filepath.Join(dir, "auth.json")
 	if err := os.WriteFile(auth, []byte(valid), 0o600); err != nil {
@@ -137,32 +151,53 @@ func TestSweepKeepsALiveWritersTempAndRemovesADeadWritersTemp(t *testing.T) {
 	if err := Write(auth, newCred()); err != nil {
 		t.Fatalf("Write after killing the writer: %v", err)
 	}
-	if left := tempFiles(t, dir); len(left) != 0 {
+	left := tempFiles(t, dir)
+	boot, _ := selfWriterIdentity()
+	if runtime.GOOS == "linux" && boot == "0" {
+		// /proc is too degraded to prove the killed writer dead; the temp is
+		// kept, as documented for unknown identities.
+		if len(left) != 1 || left[0] != before[0] {
+			t.Fatalf("temps with no writer identity = %v, want %v retained", left, before)
+		}
+		return
+	}
+	if len(left) != 0 {
 		t.Fatalf("temps after the next successful Write = %v, want none: the dead writer's temp was not swept", left)
 	}
 }
 
 func TestSweepRemovesOnlyTempsForTheSameTarget(t *testing.T) {
+	sandboxHome(t)
+	boot, start := selfWriterIdentity()
+	if runtime.GOOS == "linux" && boot == "0" {
+		t.Skip("no linux identity for a provably-dead fixture")
+	}
 	dir := t.TempDir()
 	auth := filepath.Join(dir, "auth.json")
 	if err := os.WriteFile(auth, []byte(valid), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// These three look like temps in auth.json's directory but are not provably
-	// stale temps for a target Write touches: another target, an old
-	// identity-less name, and a malformed name. A sweep for auth.json must leave
-	// all of them alone.
+	// A dead writer's temp for another target, an identity-less legacy name, a
+	// malformed name, and a dead writer's temp for auth.json itself as the
+	// positive control. Only the same-target dead temp may be swept.
 	other := filepath.Join(dir, "unrelated.json")
-	otherTemp := fmt.Sprintf("%s%s-%d-0-0-12345", tempPrefix, targetTag(other), 1<<30)
+	deadTemp := func(target string) string {
+		return fmt.Sprintf("%s%s-%d-%s-%s-12345", tempPrefix, targetTag(target), 1<<30, boot, start)
+	}
+	otherTemp := deadTemp(other)
+	sameTargetDead := deadTemp(auth)
 	legacy := tempPrefix + "legacy-random"
 	malformed := tempPrefix + targetTag(auth) + "-not-a-pid-0-0-12345"
-	for _, name := range []string{otherTemp, legacy, malformed} {
+	for _, name := range []string{otherTemp, sameTargetDead, legacy, malformed} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte("stale"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if err := Write(auth, newCred()); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, sameTargetDead)); !os.IsNotExist(err) {
+		t.Fatalf("same-target dead temp was not swept: %v", err)
 	}
 	for _, name := range []string{otherTemp, legacy, malformed} {
 		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
@@ -182,19 +217,19 @@ func flipToken(s string) string {
 }
 
 func TestSweepUsesIdentityOnlyWhenProvable(t *testing.T) {
+	sandboxHome(t)
 	boot, start := selfWriterIdentity()
 	if boot == "0" || start == "0" {
 		t.Skip("this platform has no boot/start-time identity to compare")
 	}
-	wrongStart := "1"
-	if start == wrongStart {
-		wrongStart = "2"
-	}
-	wrongBoot := "00000000000000000000000000000000"
+	wrongStart := flipToken(start)
+	wrongBoot := strings.Repeat("0", len(boot))
 	if boot == wrongBoot {
-		wrongBoot = "11111111111111111111111111111111"
+		wrongBoot = strings.Repeat("1", len(boot))
 	}
-	foreignNS := boot[:16] + flipToken(boot[16:])
+	foreignPIDNS := boot[:16] + flipToken(boot[16:32]) + boot[32:]
+	foreignTimeNS := boot[:32] + flipToken(boot[32:])
+	shortBoot := "0000000000000000"
 	cases := []struct {
 		name      string
 		boot      string
@@ -203,8 +238,9 @@ func TestSweepUsesIdentityOnlyWhenProvable(t *testing.T) {
 	}{
 		{"pid reused with a different start time", boot, wrongStart, true},
 		{"temp left from a different boot", wrongBoot, start, true},
-		{"temp from another pid namespace", foreignNS, start, false},
-		{"temp without the full boot+namespace token", "0000000000000000", start, false},
+		{"temp from another pid namespace", foreignPIDNS, start, false},
+		{"temp from another time namespace", foreignTimeNS, start, false},
+		{"temp without the full boot+namespace token", shortBoot, start, false},
 		{"temp with an unknown identity", "0", "0", false},
 	}
 	for _, tc := range cases {
@@ -234,6 +270,7 @@ func TestSweepUsesIdentityOnlyWhenProvable(t *testing.T) {
 }
 
 func TestParseTempNameShapes(t *testing.T) {
+	sandboxHome(t)
 	tag := targetTag("/x/auth.json")
 	good := fmt.Sprintf("%s%s-%d-a1b2c3d4e5f60718-12345-abcDEF09", tempPrefix, tag, 42)
 	id, ok := parseTempName(good)
@@ -243,13 +280,22 @@ func TestParseTempNameShapes(t *testing.T) {
 	bad := []string{
 		"not-a-temp",
 		tempPrefix + "legacy-random",
-		tempPrefix + tag + "-42-a1b2c3d4e5f60718-12345",           // too few parts
-		tempPrefix + tag + "-42-a1b2c3d4e5f60718-12345-abc-extra", // too many parts
-		tempPrefix + tag + "-0-a1b2c3d4e5f60718-12345-abc",        // pid zero
-		tempPrefix + tag + "-042-a1b2c3d4e5f60718-12345-abc",      // non-canonical pid
-		tempPrefix + tag + "-42-XYZ-a1b2c3d4e5f60718-12345-abc",   // non-hex target
-		tempPrefix + tag[:15] + "-42-a1b2c3d4e5f60718-12345-abc",  // short target
-		tempPrefix + tag + "-42-a1b2c3d4e5f60718-12-34-abc",       // non-word start
+		tempPrefix + tag + "-42-a1b2c3d4e5f60718-12345",             // too few parts
+		tempPrefix + tag + "-42-a1b2c3d4e5f60718-12345-abc-extra",   // too many parts
+		tempPrefix + tag + "-0-a1b2c3d4e5f60718-12345-abc",          // pid zero
+		tempPrefix + tag + "-042-a1b2c3d4e5f60718-12345-abc",        // non-canonical pid
+		tempPrefix + tag + "-4294967296-a1b2c3d4e5f60718-12345-abc", // pid beyond int32
+		tempPrefix + tag + "-42-XYZ-a1b2c3d4e5f60718-12345-abc",     // non-hex target
+		tempPrefix + tag[:15] + "-42-a1b2c3d4e5f60718-12345-abc",    // short target
+		tempPrefix + tag + "-42-a1b2c3d4e5f60718-12-34-abc",         // non-word start
+	}
+	switch runtime.GOOS {
+	case "linux":
+		bad = append(bad, tempPrefix+tag+"-42-a1b2c3d4e5f60718-abc-12345") // non-digit start
+	case "windows":
+		bad = append(bad, tempPrefix+tag+"-42-a1b2c3d4e5f60718-ABC-12345") // uppercase start
+	default:
+		bad = append(bad, tempPrefix+tag+"-42-a1b2c3d4e5f60718-1-12345") // non-unix start
 	}
 	for _, name := range bad {
 		if _, ok := parseTempName(name); ok {
@@ -259,6 +305,7 @@ func TestParseTempNameShapes(t *testing.T) {
 }
 
 func TestWriteJournalSweepsItsOwnDeadTemp(t *testing.T) {
+	sandboxHome(t)
 	boot, _ := selfWriterIdentity()
 	if boot == "0" {
 		t.Skip("this platform has no boot identity for a dead-temp name")
@@ -278,6 +325,7 @@ func TestWriteJournalSweepsItsOwnDeadTemp(t *testing.T) {
 }
 
 func TestSweepFailureDoesNotBlockWrite(t *testing.T) {
+	sandboxHome(t)
 	dir := t.TempDir()
 	auth := filepath.Join(dir, "auth.json")
 	if err := os.WriteFile(auth, []byte(valid), 0o600); err != nil {

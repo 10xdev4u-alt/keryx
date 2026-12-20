@@ -39,26 +39,29 @@ Before creating its temp, `writeFileAtomic` sweeps `.keryx-*` temps for the same
 is provably dead. All writers hold the target's writer lock across create→rename (`auth.json` and its
 `.bak` under `WithAuthLock`, and the journal and witness callers already hold it). The name carries a
 second guarantee that does not depend on the lock: on Linux the writer identity is the boot id
-(`/proc/sys/kernel/random/boot_id`), the PID-namespace inode (`/proc/self/ns/pid`) and the process
-start time (`/proc/<pid>/stat` field 22). A temp is removed only when its writer belongs to a
-different boot, is a zombie, names a pid whose current process has a different start time (pid
-reuse), or has no `/proc` entry **and** `kill(pid, 0)` answers `ESRCH` (a missing `/proc` entry alone
-can be `hidepid` or a missing procfs). A foreign PID namespace, an unreadable stat, or a name without
-the full boot+namespace token is unknown and keeps the file. Other Unix platforms fall back to
-process existence (`kill(pid, 0)`): a gone pid is dead, while zombies and pid reuse can only delay
-cleanup, never delete a live writer's temp. Windows uses the process creation time and keeps a temp
-it cannot inspect; platforms with no liveness primitive keep every temp. An unrecognised `.keryx-*`
-name — including an older identity-less `.keryx-<random>` temp — has an unknown writer and is kept.
+(`/proc/sys/kernel/random/boot_id`), the PID-namespace inode (`/proc/self/ns/pid`), the time-namespace
+inode (`/proc/self/ns/time`, whose offset shifts field 22) and the process start time
+(`/proc/<pid>/stat` field 22). A temp is removed only when its writer belongs to a different boot, is
+a zombie, names a pid whose current process has a different start time (pid reuse), or has no
+`/proc` entry **and** `kill(pid, 0)` answers `ESRCH` (a missing `/proc` entry alone can be `hidepid`
+or a missing procfs). A foreign PID or time namespace, an unreadable stat, or a name without the full
+boot+namespace token is unknown and keeps the file. Other Unix platforms fall back to process
+existence (`kill(pid, 0)`): a gone pid is dead, while zombies and pid reuse can only delay cleanup,
+never delete a live writer's temp. Windows uses the process creation time and keeps a temp it cannot
+inspect; platforms with no liveness primitive keep every temp. An unrecognised `.keryx-*` name —
+including an older identity-less `.keryx-<random>` temp — has an unknown writer and is kept.
 
 Sweeping is best-effort hygiene: a directory that cannot be listed or a stale temp that cannot be
 removed is left alone and never blocks the credential write the sweep preceded.
 
 A kill at `mid-authority-write` still leaves the complete temp at the pause; the sweep is not
-recovery and never reads it. The next successful write for that target removes a temp whose writer
-the sweep can prove dead (case 4's boot replay writes `auth.json`, so it sweeps the killed writer's
-temp). A temp whose writer is alive or unproven — another process mid-write, a foreign namespace, or
-an older identity-less name — is never removed, so there is no unconditional "no temp left"
-guarantee. If `boot_id` or `/proc/self/ns/pid` cannot be read at write time, the name carries an
+recovery and never reads it. The next successful write for that target attempts to remove a temp
+whose writer the sweep can prove dead (case 4's boot replay writes `auth.json`, so it sweeps the
+killed writer's temp when its own sweep succeeds). A temp whose writer is alive or unproven —
+another process mid-write, a foreign PID or time namespace, or an older identity-less name — is never
+removed, and a sweep that cannot list the directory or remove an entry is best-effort and leaves the
+temp behind. There is therefore no unconditional "no temp left" guarantee. If `boot_id`,
+`/proc/self/ns/pid` or `/proc/self/ns/time` cannot be read at write time, the name carries an
 unusable identity and its temp is likewise never swept. Pre-existing identity-less debris is removed
 by hand once no keryx process is running; `ls ~/.hermes/.keryx-*` lists it (see
 [the drill runbook](../runbook/drill.md)).

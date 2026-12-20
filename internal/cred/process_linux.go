@@ -44,21 +44,26 @@ func writerLiveness(pid int, boot, start string) tempWriterState {
 	if pid <= 0 {
 		return writerUnknown
 	}
-	// A name without a usable boot+namespace token (an older shape, or boot
-	// and namespace unreadable) cannot be proven dead.
-	if len(boot) != 32 {
+	// A name without a usable boot+PID-namespace+time-namespace token (an older
+	// shape, or /proc unreadable) cannot be proven dead.
+	if len(boot) != 48 {
 		return writerUnknown
 	}
 	cur := linuxWriterBootToken()
-	if len(cur) != 32 {
+	if len(cur) != 48 {
 		return writerUnknown
 	}
 	if boot[:16] != cur[:16] {
 		return writerDead
 	}
-	if boot[16:] != cur[16:] {
+	if boot[16:32] != cur[16:32] {
 		// Another PID namespace: its processes are not visible here, so a
 		// missing /proc entry would prove nothing.
+		return writerUnknown
+	}
+	if boot[32:] != cur[32:] {
+		// Another time namespace shifts /proc/<pid>/stat field 22, so a start
+		// time difference would not prove pid reuse.
 		return writerUnknown
 	}
 	state, actual, err := linuxProcStat(pid)
@@ -92,16 +97,17 @@ func linuxLivenessOnStatError(pid int, statErr error) tempWriterState {
 	}
 }
 
-// linuxWriterBootToken combines the boot id hash and the PID-namespace inode
-// hash, 16 hex characters each. "0" means a half could not be read; an
-// identity without both halves is never treated as stale.
+// linuxWriterBootToken combines the boot id hash, the PID-namespace inode
+// hash and the time-namespace inode hash, 16 hex characters each. "0" means a
+// part could not be read; an identity without all parts is never stale.
 func linuxWriterBootToken() string {
 	boot := linuxBootToken()
-	ns := linuxNamespaceToken()
-	if boot == "0" || ns == "0" {
+	pidNS := linuxNamespaceToken("/proc/self/ns/pid")
+	timeNS := linuxNamespaceToken("/proc/self/ns/time")
+	if boot == "0" || pidNS == "0" || timeNS == "0" {
 		return "0"
 	}
-	return boot + ns
+	return boot + pidNS + timeNS
 }
 
 func linuxBootToken() string {
@@ -117,13 +123,28 @@ func linuxBootToken() string {
 	return hex.EncodeToString(sum[:8])
 }
 
-func linuxNamespaceToken() string {
-	target, err := os.Readlink("/proc/self/ns/pid")
+func linuxNamespaceToken(path string) string {
+	target, err := os.Readlink(path)
 	if err != nil || target == "" {
 		return "0"
 	}
 	sum := sha256.Sum256([]byte(target))
 	return hex.EncodeToString(sum[:8])
+}
+
+// validStartToken accepts the start token this platform writes: digits on
+// Linux, the literal "0" on non-Linux Unix, lowercase hex on Windows and the
+// stub. A name with any other token is unrecognised and kept.
+func validStartToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // linuxProcStat reads /proc/<pid>/stat and returns its state and starttime

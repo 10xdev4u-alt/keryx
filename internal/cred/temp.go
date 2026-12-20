@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -60,10 +61,10 @@ func parseTempName(name string) (tempIdentity, bool) {
 		return tempIdentity{}, false
 	}
 	pid, err := strconv.Atoi(parts[1])
-	if err != nil || pid <= 0 || strconv.Itoa(pid) != parts[1] {
+	if err != nil || pid <= 0 || pid > math.MaxInt32 || strconv.Itoa(pid) != parts[1] {
 		return tempIdentity{}, false
 	}
-	if !isWordToken(parts[2]) || !isWordToken(parts[3]) || !isWordToken(parts[4]) {
+	if !isWordToken(parts[2]) || !validStartToken(parts[3]) || !isWordToken(parts[4]) {
 		return tempIdentity{}, false
 	}
 	return tempIdentity{target: parts[0], pid: pid, boot: parts[2], start: parts[3]}, true
