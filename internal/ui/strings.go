@@ -236,7 +236,7 @@ var stringTable = map[string]string{
 	keyWatchRowWitness: "witness      %s",
 	keyWatchRowAction:  "action       %s",
 	keyWatchIndent:     "             ",
-	keyWatchFooter:     "read-only snapshot · 1 Hz · no refresh",
+	keyWatchFooter:     "read-only status snapshot · no refresh",
 
 	keySignInTitleWaiting: "keryx · Approve in browser",
 	keySignInTitleSuccess: "keryx · Approved",

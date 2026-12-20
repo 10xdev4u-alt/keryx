@@ -9,7 +9,7 @@
 │                                                                              │
 │ action       run `keryx login`; the old grant is kept for forensics          │
 │                                                                              │
-│ read-only snapshot · 1 Hz · no refresh                                       │
+│ read-only status snapshot · no refresh                                       │
 │                                                                              │
 │                                                                              │
 │                                                                              │

@@ -9,7 +9,7 @@
 │                                                                              │
 │ action       none                                                            │
 │                                                                              │
-│ read-only snapshot · 1 Hz · no refresh                                       │
+│ read-only status snapshot · no refresh                                       │
 │                                                                              │
 │                                                                              │
 │                                                                              │

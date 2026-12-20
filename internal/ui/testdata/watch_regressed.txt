@@ -10,7 +10,7 @@
 │ action       a backup or snapshot restored an older credential; run `keryx   │
 │              login`                                                          │
 │                                                                              │
-│ read-only snapshot · 1 Hz · no refresh                                       │
+│ read-only status snapshot · no refresh                                       │
 │                                                                              │
 │                                                                              │
 │                                                                              │

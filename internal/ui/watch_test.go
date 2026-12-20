@@ -137,7 +137,67 @@ func TestWatchColorMatchesPlainAndKeepsStateWord(t *testing.T) {
 			if !strings.Contains(stripped, "●  "+stateText(tc.snap.State)) {
 				t.Fatalf("color frame dot/state row missing:\n%s", stripped)
 			}
+			// Each state's exact color and the reset after the state row are
+			// pinned so a lost reset cannot paint the rest of the frame in a
+			// real terminal (stripping ANSI would hide that).
+			wantColor := map[cred.StatusState]string{
+				cred.StateOK:          "\x1b[32m",
+				cred.StateExpiring:    "\x1b[33m",
+				cred.StateUnknown:     "\x1b[36m",
+				cred.StateQuarantined: "\x1b[31m",
+				cred.StateRegressed:   "\x1b[31m",
+				cred.StateChallenge:   "\x1b[31m",
+			}[tc.snap.State]
+			wantColored := wantColor + "●  " + stateText(tc.snap.State) + "\x1b[0m"
+			if !strings.Contains(colored, wantColored) {
+				t.Fatalf("state row lacks %q:\n%q", wantColored, colored)
+			}
+			if tc.snap.State == cred.StateUnknown {
+				if !strings.Contains(colored, watchANSIBold) {
+					t.Fatalf("UNKNOWN color frame does not bold its action:\n%q", colored)
+				}
+			} else if strings.Contains(colored, watchANSIBold) {
+				t.Fatalf("state %q should not bold its action:\n%q", tc.snap.State, colored)
+			}
 		})
+	}
+}
+
+func TestWatchRowAndWrapBounds(t *testing.T) {
+	// A line at width-1 followed by a token longer than the continuation width
+	// must wrap, not overflow and lose a rune in truncation.
+	needle := strings.Repeat("a", 62) + " " + strings.Repeat("b", 70)
+	lines := watchWrap(needle, "action       ", "             ", watchContentWidth)
+	if len(lines) < 2 {
+		t.Fatalf("long token did not wrap: %q", lines)
+	}
+	bCount := 0
+	for i, line := range lines {
+		if n := watchRuneLen(line); n > watchContentWidth {
+			t.Fatalf("wrapped line %d has %d columns, want <= %d: %q", i, n, watchContentWidth, line)
+		}
+		bCount += strings.Count(line, "b")
+	}
+	if bCount != 70 {
+		t.Fatalf("wrapped token lost runes: kept %d b's, want 70: %q", bCount, lines)
+	}
+
+	// Direct row/truncate fallback: plain and colored overlong content stays 80
+	// columns and keeps the reset escape so color cannot leak past the row.
+	row := watchRow(strings.Repeat("x", watchContentWidth+10))
+	if n := utf8.RuneCountInString(row); n != watchWidth {
+		t.Fatalf("truncated row has %d columns, want %d", n, watchWidth)
+	}
+	if strings.Contains(row, strings.Repeat("x", watchContentWidth+1)) {
+		t.Fatalf("truncated row kept too many runes: %q", row)
+	}
+	coloredLong := watchANSIGreen + strings.Repeat("x", watchContentWidth+10) + watchANSIReset
+	row = watchRow(coloredLong)
+	if n := watchRuneLen(row); n != watchWidth {
+		t.Fatalf("truncated colored row has %d visible columns, want %d", n, watchWidth)
+	}
+	if !strings.Contains(row, watchANSIReset) {
+		t.Fatalf("truncated colored row dropped reset escape: %q", row)
 	}
 }
 

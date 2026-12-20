@@ -10,7 +10,7 @@
 │ action       the portal wants a browser challenge; this is a kill criterion  │
 │              — stop                                                          │
 │                                                                              │
-│ read-only snapshot · 1 Hz · no refresh                                       │
+│ read-only status snapshot · no refresh                                       │
 │                                                                              │
 │                                                                              │
 │                                                                              │

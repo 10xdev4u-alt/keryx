@@ -5,7 +5,7 @@
 // the only signal — the state word and the action sentence are always printed;
 // WatchOptions{Color:false} (the NO_COLOR render) drops every ANSI escape and
 // uses '*' instead of the filled dot. Every visible format and box character
-// lives in internal/ui/strings.go so this file carries no string literal.
+// lives in internal/ui/strings.go so this file carries no visible string literal.
 package ui
 
 import (
@@ -154,6 +154,15 @@ func watchWrap(text, first, next string, width int) []string {
 			if hasWord {
 				space = 1
 			}
+			// Only room for the separating space but not the next rune: start
+			// a continuation line instead of pushing past width.
+			if hasWord && avail <= space {
+				lines = append(lines, cur)
+				cur = next
+				curLen = watchRuneLen(cur)
+				hasWord = false
+				continue
+			}
 			take := len(runes)
 			if space+take > avail {
 				nextLen := watchRuneLen(next)
@@ -166,7 +175,13 @@ func watchWrap(text, first, next string, width int) []string {
 				}
 				take = avail - space
 				if take < 1 {
-					take = 1
+					// No room even without a separating space; wrap the whole
+					// word to the continuation prefix.
+					lines = append(lines, cur)
+					cur = next
+					curLen = watchRuneLen(cur)
+					hasWord = false
+					continue
 				}
 			}
 			if space == 1 {
