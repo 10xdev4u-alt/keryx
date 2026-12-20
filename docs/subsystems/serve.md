@@ -22,7 +22,7 @@ the subcommand.
 | 3 | read the authority once | exit 2, `run keryx login` |
 | 4 | `cred.ProveExclusion` on `auth.lock` | exit 4 for a filesystem without working `flock`; exit 5 while a peer refreshes |
 | 5 | require a portal URL | exit 4 when `serveOptions.portal` is nil; a refresh would have nowhere safe to POST |
-| 6 | `Replay()` the journal | exit 2 for a state a human must decide, including `cred.ErrWitnessUnreadable` when `<state-dir>/credential-epoch` exists but cannot be read or parsed; exit 5 for a peer's lock |
+| 6 | `Replay()` the journal | exit 2 for a state a human must decide, including `cred.ErrWitnessUnreadable` when `<state-dir>/credential-epoch` cannot be read or parsed, `cred.ErrQuarantineUnreadable`, or `cred.ErrTerminal` when `<state-dir>/credential-quarantine.json` quarantines the current grant; exit 5 for a peer's lock |
 | 7 | bind `--addr` | exit 3 when the port is in use; otherwise 4 |
 | 8 | build the handler with the **bound** address | exit 4 |
 | 9 | serve until SIGINT/SIGTERM | exit 0 |
@@ -34,7 +34,9 @@ login`" rather than an error about a lock inside a directory that does not exist
 An unreadable witness (`cred.ErrWitnessUnreadable`) refuses startup: serve does not open the port
 and exits 2, naming the witness and `docs/runbook/login.md`. This is deliberately distinct from a
 sent journal (`cred.ErrUnknownOutcome`), where boot logs the unknown outcome and serves the
-unexpired on-disk token.
+unexpired on-disk token. A quarantine that names the current grant (`cred.ErrTerminal` from
+`Replay`) or a quarantine that cannot be read (`cred.ErrQuarantineUnreadable`) also exits 2 before
+the port opens: the portal already rejected this grant, and a login is the only repair.
 
 The handler is built from `ln.Addr()`, never from the configured string: `--addr 127.0.0.1:0` has no
 port until the kernel picks one, and the Host gate compares against the port that was actually bound.
@@ -65,7 +67,13 @@ returns is exactly what the proxy forwards.
 
 A read failure is the proxy's `503 credential_unavailable`; the daemon log carries the reason, and the
 client body points at the runbook. An expired token is **not** refused here: the portal will answer
-`401`, and the 401 path refreshes. The one exception is the unknown journal below.
+`401`, and the 401 path refreshes. The exceptions are the unknown journal below and a grant
+quarantined after a terminal refusal: `AccessToken` checks `cred.CheckQuarantine` on every request, so
+while the daemon is running a quarantined grant returns `503 credential_unavailable` without touching
+the upstream or POSTing again. A restart refuses at boot with exit 2 (below) instead of binding.
+The quarantine check is unconditional: it stops serving a quarantined grant immediately even if its
+access token is still unexpired, because an unexpired bearer would otherwise let requests reach the
+401 path and re-POST the rejected grant. A login replaces the grant and clears the quarantine.
 
 Refresh POSTs go to the credential portal, not the inference upstream. `serve` sets
 `Refresher.PortalURL` from `defaultPortalURL` in `cmd/keryx/login.go`
@@ -98,14 +106,16 @@ an edge challenge (`ErrRetryable`), and a failure before the POST are retried th
 is logged even before the token is due because cred takes the lock before its due check.
 
 A ticker refusal that names a grant is not re-POSTed automatically for that refresh-token
-fingerprint: `ErrTerminal`, and `ErrPossiblySpent` (a 5xx or unrecognised non-2xx after the POST,
-which also wraps `ErrRetryable` and may have consumed the single-use token). The suppression is
-bound to the fingerprint cred reports from under `auth.lock`, clears only when a successful read
-shows a different refresh token (a new login or peer rotation), and stays in place while the
-authority is unreadable. It is in-memory for this process only and applies to the ticker, not the
-demand-driven 401 path; durable quarantine covering both paths, with a bound for a misclassified
-terminal refusal, is #56. Resolving the 5xx ambiguity inside cred is #36; until then the ticker does
-not make that retry automatic.
+fingerprint. Terminal refusals are durable: cred records `credential-quarantine.json`, and
+`Refresher.Refresh`, `Replay` and serve's `AccessToken` refuse that grant across restarts and on the
+401 path until a login replaces it (see `docs/subsystems/credential.md`). The quarantine has no
+automatic time bound, so a terminal refusal misclassified from an ambiguous answer costs a login
+before proactive refresh or serving resumes for that chain. `ErrPossiblySpent` (a 5xx
+or unrecognised non-2xx after the POST, which also wraps `ErrRetryable` and may have consumed the
+single-use token) is suppressed by the ticker in memory, bound to the fingerprint cred reports from
+under `auth.lock`, until a successful read shows a different refresh token; it stays suppressed while
+the authority is unreadable. The 401 path's retry after that ambiguous answer remains #36, and until
+it is resolved the ticker does not make that retry automatic.
 
 Shutdown cancels the ticker with the same context that stops the server; a tick that wakes after
 cancellation is dropped before it can start a refresh, and an idle ticker does not delay a stop. A
@@ -162,7 +172,7 @@ client that opens a connection and stalls the request line.
 | Exit | Meaning |
 |---|---|
 | `0` | stopped by a signal |
-| `2` | no credential, an unreadable authority, an unreadable credential witness, a terminal refusal, an epoch regression, or a journal a human must resolve |
+| `2` | no credential, an unreadable authority, an unreadable credential witness, an unreadable quarantine, a quarantined grant, a terminal refusal, an epoch regression, or a journal a human must resolve |
 | `3` | another keryx owns the state directory, or the port is already in use |
 | `4` | a non-loopback `--addr`, a filesystem without working `flock`, a missing portal URL, or a failed bind |
 | `5` | the authority lock was contended at boot, or the listener failed after it started |
@@ -206,4 +216,8 @@ not burn the restart budget, which is why `RestartPreventExitStatus=2` exists in
   refusal has the same text.
 - Shutdown cancels an hour-long ticker promptly (the goroutine is observed gone), and a ticker
   refresh already in flight is waited for like a 401 refresh.
+- A terminal refusal during serving quarantines the grant: the next request is 503 with no upstream
+  contact or second POST, and a fresh boot refuses with exit 2 until a login clears it. A grant that
+  is already quarantined at boot exits 2; an unreadable quarantine also exits 2; an access-token
+  read of a quarantined grant reports the terminal refusal, and a login re-admits the new grant.
 - `-race` clean while a server is starting, serving, and shutting down.

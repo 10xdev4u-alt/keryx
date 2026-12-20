@@ -1497,6 +1497,172 @@ func TestServeClosesTheRefreshGateWhenStopBegins(t *testing.T) {
 	}
 }
 
+// TestAccessTokenRefusesAQuarantinedGrant: after a terminal refusal the grant
+// is quarantined; serving its token would only invite a 401 and another POST.
+// A login clears the quarantine and the replacement token is served.
+func TestAccessTokenRefusesAQuarantinedGrant(t *testing.T) {
+	upstream := &fakePortal{}
+	upstreamSrv := httptest.NewServer(upstream)
+	defer upstreamSrv.Close()
+	token, tokenURL := newTokenEndpoint(t)
+	token.setStatus(http.StatusBadRequest, `{"error":"invalid_grant"}`)
+
+	dir := t.TempDir()
+	auth := filepath.Join(dir, ".hermes", "auth.json")
+	state := filepath.Join(dir, "state")
+	writeAuthority(t, auth, "tok-a", "rt-a", time.Now().Add(time.Hour))
+
+	source := &diskCredential{
+		authPath: auth, stateDir: state, now: time.Now,
+		refresher: &cred.Refresher{AuthPath: auth, StateDir: state, PortalURL: tokenURL.String()},
+	}
+	if _, err := source.Refresh(context.Background(), "tok-a"); !errors.Is(err, cred.ErrTerminal) {
+		t.Fatalf("Refresh err = %v, want ErrTerminal", err)
+	}
+	if n := token.refreshPosts(); n != 1 {
+		t.Fatalf("token endpoint saw %d POSTs, want 1", n)
+	}
+	got, err := source.AccessToken(context.Background())
+	if got != "" || !errors.Is(err, cred.ErrTerminal) {
+		t.Fatalf("AccessToken = %q, %v; want the terminal quarantine refusal", got, err)
+	}
+	if n := token.refreshPosts(); n != 1 {
+		t.Fatalf("token endpoint saw %d POSTs after the quarantined access, want 1", n)
+	}
+
+	// A login replaces the grant and clears the quarantine; AccessToken now
+	// serves the new token without any POST.
+	if _, err := cred.StoreLogin(auth, state, cred.Credential{
+		AccessToken:  "tok-b",
+		RefreshToken: "rt-b",
+		ExpiresAt:    time.Now().Add(time.Hour),
+	}, 0, time.Now()); err != nil {
+		t.Fatalf("StoreLogin: %v", err)
+	}
+	got, err = source.AccessToken(context.Background())
+	if err != nil || got != "tok-b" {
+		t.Fatalf("AccessToken after login = %q, %v; want tok-b", got, err)
+	}
+	if n := token.refreshPosts(); n != 1 {
+		t.Fatalf("login caused a token POST: %d", n)
+	}
+}
+
+// TestServeStopsServingAGrantAfterATerminalRefusal: a terminal refusal during
+// serving quarantines the grant. The refusing request gets the portal's 401;
+// later requests get 503 without touching the upstream or POSTing the rejected
+// token again. A restart refuses at boot until a login replaces the grant.
+func TestServeStopsServingAGrantAfterATerminalRefusal(t *testing.T) {
+	upstream := &fakePortal{status: http.StatusUnauthorized}
+	upstreamSrv := httptest.NewServer(upstream)
+	defer upstreamSrv.Close()
+	token, tokenURL := newTokenEndpoint(t)
+	token.setStatus(http.StatusBadRequest, `{"error":"invalid_grant"}`)
+
+	dir := t.TempDir()
+	auth := filepath.Join(dir, ".hermes", "auth.json")
+	state := filepath.Join(dir, "state")
+	writeAuthority(t, auth, "tok-a", "rt-a", time.Now().Add(time.Hour))
+
+	s := startServe(t, serveOptions{
+		addr: "127.0.0.1:0", upstream: mustURL(t, upstreamSrv.URL), portal: tokenURL,
+		authPath: auth, stateDir: state,
+	})
+	joined := false
+	t.Cleanup(func() {
+		s.cancel()
+		if joined {
+			return
+		}
+		select {
+		case <-s.done:
+		case <-time.After(10 * time.Second):
+			t.Errorf("serve did not stop during cleanup:\n%s", s.errOut.String())
+		}
+	})
+
+	resp := do(t, s.addr, "GET", "/v1/models", "")
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want the portal's 401 that triggered the refusal", resp.StatusCode)
+	}
+	if n := token.refreshPosts(); n != 1 {
+		t.Fatalf("token endpoint saw %d POSTs, want 1", n)
+	}
+	if q, ok, err := cred.ReadQuarantine(state); err != nil || !ok || q.RefreshFingerprint != cred.Fingerprint("rt-a") {
+		t.Fatalf("quarantine = %+v ok=%v err=%v, want a record for rt-a", q, ok, err)
+	}
+
+	// The next request does not reach the upstream: the quarantined grant is
+	// refused at the token source.
+	resp = do(t, s.addr, "GET", "/v1/models", "")
+	body := readAll(t, resp.Body)
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503 after quarantine: %s", resp.StatusCode, body)
+	}
+	if !bytes.Contains([]byte(body), []byte("credential_unavailable")) {
+		t.Fatalf("body = %q, want the credential refusal", body)
+	}
+	if seen := upstream.seen(); len(seen) != 1 {
+		t.Fatalf("the upstream saw %d requests, want only the one that triggered the refusal", len(seen))
+	}
+	if n := token.refreshPosts(); n != 1 {
+		t.Fatalf("token endpoint saw %d POSTs for a quarantined grant", n)
+	}
+
+	// A fresh process refuses at boot, naming the login remedy.
+	s.cancel()
+	select {
+	case code := <-s.done:
+		joined = true
+		if code != 0 {
+			t.Fatalf("serve exit = %d, want 0 during shutdown:\n%s", code, s.errOut.String())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("serve did not stop")
+	}
+	var errOut bytes.Buffer
+	code := serveRefused(t, &errOut, serveOptions{
+		addr: "127.0.0.1:0", upstream: mustURL(t, upstreamSrv.URL), portal: tokenURL,
+		authPath: auth, stateDir: state,
+	})
+	if code != 2 {
+		t.Fatalf("boot with a quarantined grant exit = %d, want 2:\n%s", code, errOut.String())
+	}
+	if !bytes.Contains(errOut.Bytes(), []byte("portal rejected the grant")) {
+		t.Fatalf("boot output = %q, want the terminal refusal named", errOut.String())
+	}
+	if n := token.refreshPosts(); n != 1 {
+		t.Fatalf("boot POSTed a quarantined grant: %d", n)
+	}
+}
+
+// TestServeRefusesAnUnreadableQuarantine: an unreadable quarantine cannot rule
+// out a terminally refused grant, so boot exits 2 before opening the port.
+func TestServeRefusesAnUnreadableQuarantine(t *testing.T) {
+	dir := t.TempDir()
+	auth := filepath.Join(dir, ".hermes", "auth.json")
+	state := filepath.Join(dir, "state")
+	writeAuthority(t, auth, "tok-a", "rt-a", time.Now().Add(time.Hour))
+	if err := os.MkdirAll(state, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cred.QuarantinePath(state), []byte("not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var errOut bytes.Buffer
+	code := serveRefused(t, &errOut, serveOptions{
+		addr: "127.0.0.1:0", upstream: mustURL(t, "http://127.0.0.1:1"), portal: mustURL(t, "http://127.0.0.1:2"),
+		authPath: auth, stateDir: state,
+	})
+	if code != 2 {
+		t.Fatalf("exit = %d, want 2:\n%s", code, errOut.String())
+	}
+	if !bytes.Contains(errOut.Bytes(), []byte("quarantine cannot be read")) {
+		t.Fatalf("output = %q, want the quarantine named", errOut.String())
+	}
+}
+
 // TestTickerRefreshesTenMinutesBeforeExpiry: a credential already inside the
 // refresher's ten-minute window is renewed by the ticker before any client
 // request, so the first request pays no refresh latency and never lands on an

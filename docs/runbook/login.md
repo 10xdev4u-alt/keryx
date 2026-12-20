@@ -40,7 +40,7 @@ machine. The exit codes are [PLAN.md §7](../plan/PLAN.md):
 | Exit | Meaning |
 |---|---|
 | `0` | stored; the line names the authority, its epoch and the access token's expiry |
-| `2` | refused: the human denied it, the code expired, the grant has no refresh token or no usable expiry, or the authority on disk cannot be read. Nothing was written |
+| `2` | refused: the human denied it, the code expired, the grant has no refresh token or no usable expiry, or the authority on disk cannot be read (nothing was written); or the credential was stored but its supporting state (witness or quarantine) could not be repaired (the message says which) |
 | `4` | misuse: a non-https portal, a portal that is or resolves to a local address without `--drill` (a local or private `HTTPS_PROXY` is refused too), `--drill` without a throwaway sandbox, or a filesystem without working `flock` |
 | `5` | the lock is held by another process, or the portal did not answer. Nothing was written; safe to retry |
 
@@ -105,6 +105,21 @@ The epoch is one higher than the file it replaced, `agent_key_matches_access_tok
 query compares the two instead of printing the bearer), and `expires_at` is the JWT's own `exp`. The witness now names the new chain at the new epoch. That
 replacement is what makes this page's first row true for `epoch_regressed`: without it, a login over
 a restored file would store an epoch below the witness and every later refresh would refuse it.
+
+A login also clears any quarantine left by a terminal refusal: `$state/credential-quarantine.json`
+names the rejected refresh token, and until a login replaces the chain `serve` exits 2 at boot (or
+returns `503 credential_unavailable` while running) without POSTing that token again. The old grant
+stays in `auth.json.bak` for forensics. A successful login removes the quarantine even when its bytes
+were unreadable; if it reports that the quarantine could not be removed, the new credential is
+stored but the old marker must be moved aside deliberately before serving:
+
+```sh
+state=${KERYX_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/keryx}
+mv "$state/credential-quarantine.json" "$state/credential-quarantine.json.stale-$(date +%s)"
+```
+
+The quarantine has no timer: a terminal refusal that was a misclassification is cleared only by a
+new login (or a peer rotation to a different refresh token), not by waiting.
 
 The login must write the witness the daemon reads, so both resolve the state directory the same way:
 `KERYX_STATE_DIR`, else `$XDG_STATE_HOME/keryx`, else `~/.local/state/keryx`. If the witness cannot
