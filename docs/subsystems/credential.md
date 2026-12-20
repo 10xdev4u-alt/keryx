@@ -58,8 +58,10 @@ recovery and never reads it. The next successful write for that target removes a
 the sweep can prove dead (case 4's boot replay writes `auth.json`, so it sweeps the killed writer's
 temp). A temp whose writer is alive or unproven — another process mid-write, a foreign namespace, or
 an older identity-less name — is never removed, so there is no unconditional "no temp left"
-guarantee. Pre-existing identity-less debris is removed by hand once no keryx process is running;
-`ls ~/.hermes/.keryx-*` lists it (see [the drill runbook](../runbook/drill.md)).
+guarantee. If `boot_id` or `/proc/self/ns/pid` cannot be read at write time, the name carries an
+unusable identity and its temp is likewise never swept. Pre-existing identity-less debris is removed
+by hand once no keryx process is running; `ls ~/.hermes/.keryx-*` lists it (see
+[the drill runbook](../runbook/drill.md)).
 
 ## State machine (the short form)
 

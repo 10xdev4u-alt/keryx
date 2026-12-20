@@ -42,6 +42,18 @@ func TestWriterLivenessStates(t *testing.T) {
 	}
 }
 
+func TestLivenessOnStatErrorCorroboratesWithKill(t *testing.T) {
+	if got := linuxLivenessOnStatError(os.Getpid(), os.ErrNotExist); got != writerAlive {
+		t.Fatalf("hidden /proc entry for a live pid = %v, want writerAlive", got)
+	}
+	if got := linuxLivenessOnStatError(1<<30, os.ErrNotExist); got != writerDead {
+		t.Fatalf("missing /proc entry and ESRCH = %v, want writerDead", got)
+	}
+	if got := linuxLivenessOnStatError(os.Getpid(), errors.New("permission denied")); got != writerUnknown {
+		t.Fatalf("unreadable /proc stat = %v, want writerUnknown", got)
+	}
+}
+
 func TestWriterLivenessZombieIsDead(t *testing.T) {
 	boot, _ := selfWriterIdentity()
 	if boot == "0" {

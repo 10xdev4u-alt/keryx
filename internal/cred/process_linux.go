@@ -63,17 +63,7 @@ func writerLiveness(pid int, boot, start string) tempWriterState {
 	}
 	state, actual, err := linuxProcStat(pid)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			switch kerr := syscall.Kill(pid, 0); {
-			case errors.Is(kerr, syscall.ESRCH):
-				return writerDead
-			case kerr == nil, errors.Is(kerr, syscall.EPERM):
-				return writerAlive
-			default:
-				return writerUnknown
-			}
-		}
-		return writerUnknown
+		return linuxLivenessOnStatError(pid, err)
 	}
 	if state == 'Z' || state == 'X' || state == 'x' {
 		return writerDead
@@ -82,6 +72,24 @@ func writerLiveness(pid int, boot, start string) tempWriterState {
 		return writerDead
 	}
 	return writerAlive
+}
+
+// linuxLivenessOnStatError decides what a failed /proc stat means. Only a
+// missing entry corroborated by kill(pid, 0) returning ESRCH proves the writer
+// is gone; hidepid, ProtectProc or a partial procfs can hide a live process
+// while kill still sees it, and then the temp is kept.
+func linuxLivenessOnStatError(pid int, statErr error) tempWriterState {
+	if !errors.Is(statErr, os.ErrNotExist) {
+		return writerUnknown
+	}
+	switch kerr := syscall.Kill(pid, 0); {
+	case errors.Is(kerr, syscall.ESRCH):
+		return writerDead
+	case kerr == nil, errors.Is(kerr, syscall.EPERM):
+		return writerAlive
+	default:
+		return writerUnknown
+	}
 }
 
 // linuxWriterBootToken combines the boot id hash and the PID-namespace inode
