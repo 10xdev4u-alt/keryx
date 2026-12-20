@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>keryx · Approve in browser</title>
+<style>
+:root{--bg:#fafafa;--fg:#111;--muted:#6b6b6b;--line:#e4e4e4;--card:#fff}
+@media (prefers-color-scheme:dark){:root{--bg:#0e0e0e;--fg:#f2f2f2;--muted:#9a9a9a;--line:#262626;--card:#161616}}
+*{box-sizing:border-box}html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--fg);font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;display:grid;place-items:center;padding:16px}
+.card{width:100%;max-width:380px;background:var(--card);border:1px solid var(--line);border-radius:16px;padding:32px 28px;text-align:center;animation:in .4s cubic-bezier(.2,.8,.2,1)}
+.mark{width:44px;height:44px;margin:0 auto 18px;border-radius:50%;display:grid;place-items:center;background:var(--fg);color:var(--bg)}
+.mark svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:2.2;stroke-linecap:round;stroke-linejoin:round}
+h1{font-size:18px;font-weight:620;margin:0 0 6px;letter-spacing:-.01em;line-height:1.35}
+p{margin:0;color:var(--muted);font-size:14px;overflow-wrap:anywhere}
+.host a,.host span{color:inherit;text-decoration:underline;text-underline-offset:3px;font-weight:560}
+.code{font:28px/1.2 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-weight:600;letter-spacing:.08em;margin:18px 0 10px;padding:12px 10px;border:1px solid var(--line);border-radius:10px;overflow-wrap:anywhere;word-break:break-word;user-select:all}
+button{font:inherit;font-weight:600;color:var(--bg);background:var(--fg);border:0;border-radius:10px;padding:9px 18px;cursor:pointer}
+button:hover{opacity:.86}button:focus-visible,a:focus-visible,.code:focus-visible{outline:2px solid var(--fg);outline-offset:3px}
+.fallback{position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0}
+.wait{margin-top:18px}
+.note{margin-top:14px;font-size:13px}
+.fail{color:var(--fg);margin:10px 0 12px;font:15px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;overflow-wrap:anywhere}
+.do{color:var(--fg)}
+.nb{white-space:nowrap}
+@media (prefers-reduced-motion:reduce){.card{animation:none}}
+@keyframes in{from{opacity:0;transform:translateY(6px) scale(.98)}}
+</style>
+</head>
+<body>
+<main class="card">
+<div class="mark" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M8 5v14M8 12l7-7M8 12l7 7"/></svg></div>
+<h1>Approve in browser</h1>
+<p class="host"><a href="https://portal.nousresearch.com/device?user_code=ABCD-EFGH" rel="noreferrer">portal.nousresearch.com</a></p>
+<div class="code" id="code" role="textbox" aria-readonly="true" tabindex="0">ABCD-EFGH</div>
+<button type="button" id="copy">Copy code</button>
+<textarea id="fallback" class="fallback" readonly tabindex="-1" aria-hidden="true">ABCD-EFGH</textarea>
+<p class="wait" role="status">Waiting for approval · 4:12</p>
+<p class="note">This grants inference only.<br>You can close this tab.</p>
+</main>
+<script>(function(){
+var b=document.getElementById("copy"),c=document.getElementById("code"),t=document.getElementById("fallback");
+if(!b||!c||!t)return;
+var done=function(){b.textContent="Copied";};
+var pick=function(){t.value=c.textContent;t.focus();t.select();try{document.execCommand("copy")}catch(e){}done();};
+b.addEventListener("click",function(){
+if(navigator.clipboard&&navigator.clipboard.writeText)navigator.clipboard.writeText(c.textContent).then(done,pick);else pick();
+});
+})();
+</script>
+</body>
+</html>
