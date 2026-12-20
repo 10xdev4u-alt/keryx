@@ -78,7 +78,7 @@ refresh(why):                          # why = ticker | 401 | force
   journal for another credential     -> discard, it describes a session that is gone
   journal sent, later disk epoch     -> discard: an accepted refresh rotates, so it never was
   journal sent, same credential      -> unresolved: never POST (re-login changes the token)
-  journal answered 200, same epoch+1 -> already applied: unlink, no write, no POST
+  journal answered 200, same epoch+1 -> already applied: repair witness, unlink, no POST
   journal answered else              -> classify, unlink, return (never outlive a re-login)
   disk_rt_fp != rt_fp_seen           -> adopt peer's rotation
   why=="ticker" and >10m left        -> return, nothing stale
@@ -92,7 +92,9 @@ refresh(why):                          # why = ticker | 401 | force
 ```
 
 Boot replays `answered` and discards it if the authority already carries its epoch — replay is
-idempotent, so a crash between the write and the unlink cannot apply a 200 twice. A `sent` journal is
+idempotent, so a crash between the write and the unlink cannot apply a 200 twice. Before retiring an
+already-applied 200 journal it repairs the witness to the authority's epoch; a failed repair keeps the
+journal for a later replay. A `sent` journal is
 never re-POSTed; it stops blocking once a re-login or peer rotation replaces its refresh token, or
 once the authority's epoch moves past the epoch the POST was made at (an accepted refresh rotates, so
 the POST provably never was), which is why one failed attempt cannot latch refresh forever. The
