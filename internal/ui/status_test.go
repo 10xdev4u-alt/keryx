@@ -217,6 +217,10 @@ func TestRenderUnknownReasonsAndUnreadPresences(t *testing.T) {
 				s.Authority = cred.PresenceUnknown
 				s.JournalPhase = cred.JournalPhaseUnknown
 				s.Witness = cred.PresenceUnknown
+				// Match unverifiedStatus: no token was observed, so the pre-fix
+				// code would have rendered "access none", not a valid countdown.
+				s.HasAccessToken = false
+				s.AccessExpiresAt = time.Time{}
 			}
 			got := RenderText(s, Options{Version: "0.4.0"})
 			if !strings.Contains(got, tc.action) {
@@ -237,6 +241,24 @@ func TestRenderUnknownReasonsAndUnreadPresences(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("unreadable authority renders access unknown not none", func(t *testing.T) {
+		s := baseSnapshot(now)
+		s.State = cred.StateUnknown
+		s.Reason = cred.ReasonAuthorityUnreadable
+		s.Authority = cred.PresenceUnreadable
+		s.HasAccessToken = false
+		s.AccessExpiresAt = time.Time{}
+		got := RenderText(s, Options{Version: "0.4.0"})
+		for _, want := range []string{"access      unknown", "credential  unreadable"} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("unreadable authority snapshot missing %q:\n%s", want, got)
+			}
+		}
+		if strings.Contains(got, "access      none") {
+			t.Fatalf("unreadable authority claimed access none:\n%s", got)
+		}
+	})
 }
 
 func TestEveryUIVisibleStringIsAKey(t *testing.T) {

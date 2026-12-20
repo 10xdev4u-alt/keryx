@@ -2,9 +2,11 @@
 //
 // It builds one cred.StatusSnapshot from the authority, journal, witness and
 // quarantine, then renders either the grep-friendly text lines or one JSON
-// object from that same value. It takes no lock, starts no refresh, and never
-// writes: a status read that could spend the rotating token is how this problem
-// started (docs/subsystems/ui.md).
+// object from that same value. It starts no refresh and never writes. When
+// auth.lock exists it takes a non-blocking shared read lock (never creating or
+// writing the lock file) so the authority and witness come from one writer
+// generation: a status read that could spend the rotating token is how this
+// problem started (docs/subsystems/ui.md).
 package main
 
 import (
@@ -23,11 +25,14 @@ const statusUsage = `usage:
   keryx status [--json]
 
 Reads ~/.hermes/auth.json, the refresh journal, the witness and the quarantine
-from disk without locking, writing, or refreshing. Text mode is at most twelve
-lines and stable enough to grep; --json prints the snapshot for the watchdog.
+from disk without refreshing or writing; when auth.lock exists it takes a brief
+non-blocking shared read lock and never creates the file. Text mode is at most
+twelve lines and stable enough to grep; --json prints the snapshot for the
+watchdog.
 
-Exit 0: OK or EXPIRING. Exit 2: absent, UNKNOWN, QUARANTINED, REGRESSED or
-CHALLENGE — a human must look. Exit 4: misuse.`
+Exit 0: OK or EXPIRING. Exit 2: absent, UNKNOWN (including state_changing and
+lock_unverifiable), QUARANTINED, REGRESSED or CHALLENGE — a human must look.
+Exit 4: misuse or an output write error.`
 
 func runStatus(args []string, out, errOut io.Writer) int {
 	fs := flag.NewFlagSet("keryx status", flag.ContinueOnError)
