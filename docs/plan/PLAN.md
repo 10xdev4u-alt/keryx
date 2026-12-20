@@ -313,7 +313,7 @@ the moment the runbook's first question is "what is my state".
 Runbook, no Hermes required:
 
 ```bash
-# 0. what is my state, and is this a drill?
+# 0. what is my state?
 keryx status --json          # read state, reason, journal_phase, access_expires_at
 # 1. who else could redeem a token? (the invariant this design rests on)
 grep -rn 'oauth/token' ~/.local/bin ~/.config/systemd/user

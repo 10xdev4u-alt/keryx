@@ -36,9 +36,10 @@ is `UNKNOWN`; an authority epoch below the witness (or an epochless authority ca
 refresh chain) is `REGRESSED`; unreadable quarantine is `UNKNOWN`; a quarantine for the current
 refresh chain is `QUARANTINED`; unreadable journal is `UNKNOWN`; a matching journal ahead of the
 authority is `REGRESSED`; a matching answered journal is classified with the refresher's
-`terminalOrRetryable`, so a challenge (`428`, or `challenge_required` on a non-5xx answer without
-`x-vercel-mitigated`) is `CHALLENGE` and a terminal refusal that kept its journal because the
-quarantine write failed is `QUARANTINED`; a matching `sent` journal at or past the authority's epoch
+`terminalOrRetryable`, so a challenge (`428`, or `challenge_required` on a non-5xx answer;
+`x-vercel-mitigated` makes only 403/428/429 an edge-retryable answer) is `CHALLENGE` and a terminal
+refusal that kept its journal because the quarantine write failed is `QUARANTINED`; a matching
+`sent` journal at or past the authority's epoch
 is `UNKNOWN` (outranking `EXPIRING`); otherwise `exp - now < 10m` is `EXPIRING` and anything else is
 `OK`. An edge-mitigated 428 and any other answered non-200 the refresher treats as retryable do not
 set state. A journal for another chain, or one a later authority epoch superseded, is still printed
@@ -47,7 +48,9 @@ The refresher's `due` uses the same strict `< 10m` comparison as status. `ErrCha
 answered challenge journal as the durable `CHALLENGE` state (#35), which is the record this snapshot
 reads.
 
-`internal/ui/status.go` renders the grep-friendly text (seven lines, never more than twelve) and the
+`terminalOrRetryable` is a pure, side-effect-free classifier: no I/O, logging, network or clock.
+Status calls it from its read-only snapshot and `TestStatusImportsNoRefresh` cannot see inside
+`refresh.go`, so keep it free of side effects. `internal/ui/status.go` renders the grep-friendly text (seven lines, never more than twelve) and the
 JSON from that same snapshot; `RenderText` and `RenderJSON` read no clock, no file and no
 environment. Every visible string is a key in `internal/ui/strings.go`; `TestEveryUIVisibleStringIsAKey`
 scans the UI sources for literals that bypass the table. `keryx status --json` emits `state`,

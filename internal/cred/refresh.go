@@ -682,6 +682,10 @@ func clipStatus(status int, body string) string {
 // (auth_nous.py:633-690), because the cost of each mistake is asymmetric: a
 // wrong "terminal" makes a human sign in and spend a grant, a wrong "retryable"
 // leaves the daemon serving until the next attempt.
+//
+// It is pure: no I/O, logging, network or clock. ReadStatus calls it from the
+// read-only snapshot surface, and that scan cannot see inside this file, so
+// keep the classifier free of side effects.
 func terminalOrRetryable(status int, mitigated string, body []byte) error {
 	if status >= 500 {
 		return fmt.Errorf("%w: portal answered %d: %w", ErrRetryable, status, ErrPossiblySpent)
