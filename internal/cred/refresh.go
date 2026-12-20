@@ -334,7 +334,7 @@ func (r *Refresher) resolveJournalLocked(disk Credential, atBoot bool) (Credenti
 		// repair fails, keep the record so a later replay can finish it.
 		if j.Status == http.StatusOK {
 			if err := r.recordHighWater(disk); err != nil {
-				return Credential{}, "", false, err
+				return Credential{}, "", false, fmt.Errorf("repair witness before retiring applied journal: %w", err)
 			}
 		}
 		if err := RemoveJournal(path); err != nil {
