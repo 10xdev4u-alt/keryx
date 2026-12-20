@@ -146,10 +146,11 @@ hook for that:
 The hook prints one stderr line and blocks until it is killed. It cannot skip a write, reorder one, or
 return early, and it is inert unless two things hold: a drill armed it with `EnableDrillSeam(root)`
 after its own path checks, and the file about to be written is inside that root. `KERYX_DRILL_PAUSE`
-alone does nothing — not in production `serve`, under any `TMPDIR` — so an inherited variable cannot park a live
-daemon in `writeFileAtomic` on the real authority. `serve --drill` arms the seam only after the same
-sandbox checks pass, with the sandbox root, so a drilled daemon can be paused inside its throwaway
-sandbox while production serve never arms it. `drillBlock` is the function it waits in, and that
+alone does nothing — not in production `serve`, under any `TMPDIR` — so an inherited variable cannot
+park a live daemon in `writeFileAtomic` on the real authority. `serve --drill` arms the seam only
+after the same sandbox checks pass, with the sandbox root, so a drilled daemon can be paused inside
+its throwaway sandbox while production serve never arms it. `drillBlock` is the function it waits in,
+and that
 name is in the guard's `seamNames`: only a `_test.go` may replace it. `drillRoot` is there too, with
 one exception the rule reads from the syntax tree: the free function `EnableDrillSeam`, in
 `internal/cred/drill.go`, is the single production place that may assign it, because arming after the

@@ -35,8 +35,8 @@ https, a loopback host in any spelling login's drill guard accepts, no userinfo,
 and the authority and state directory must pass the same throwaway checks as `keryx drill` and
 `keryx login --drill`: `KERYX_STATE_DIR` is a directory inside one directory of its own under the temp
 dir, `HOME` is inside that same parent, neither the authority nor the state directory resolves out of
-it by a symlink, and any existing journal belongs to this authority's chain. A refusal leaves no state
-directory behind. The command arms `cred.EnableDrillSeam(root)` only after those checks pass, so
+it by a symlink, and any existing journal belongs to this authority's chain. A destination or sandbox
+refusal leaves no state directory behind. The command arms `cred.EnableDrillSeam(root)` only after those checks pass, so
 `KERYX_DRILL_PAUSE` can park the drilled daemon inside its sandbox; production serve never arms it.
 The drill uses `proxy.NewDrillClient` and `cred.NewDrillClient`, so an exported proxy cannot receive
 the stub's traffic. One stub serves both roles: its inference routes answer only the current access

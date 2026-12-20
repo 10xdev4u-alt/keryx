@@ -473,7 +473,7 @@ carries the same chain's previous token and no epoch to compare.
 ## What is verified, and what is not
 
 `make drill` runs the control, all four kill points, the refusal row and the served-daemon row against
-the stub and asserts every value in the table above: 88 assertions in one process, reproducible from a
+the stub and asserts every value in the table above: 89 assertions in one process, reproducible from a
 clean checkout. The exit codes it exercises are the ones [PLAN.md §7](../plan/PLAN.md) names: 0 for a
 completed replay or a refresh, 2 for an unresolved `sent` journal or an absent credential, and 5 for a
 refusal. Row R's `500` arrives before the portal rotates, so that refusal spent nothing; a `500`
