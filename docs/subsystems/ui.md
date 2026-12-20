@@ -47,8 +47,9 @@ authority is `REGRESSED`; a matching answered non-200 journal is classified with
 refusal that kept its journal because the quarantine write failed is `QUARANTINED`, and a matching
 answered non-200 journal classified `ErrPossiblySpent` (endpoint 5xx or unrecognised non-2xx after
 the POST; durable possibly-spent uncertainty, ADR 0010) is `UNKNOWN` with reason
-`journal_possibly_spent` and action copy saying the last refresh may have spent the token, serve the
-unexpired access token and do not retry, and run `keryx login` after it expires or when ready; a matching
+`journal_possibly_spent` and action copy saying the last refresh may have spent the token, not to
+retry, that a valid access token still serves, and to run `keryx login` after it expires or when
+ready; a matching
 unapplied answered 200 journal is validated with the same pure `parseTokenResponse` parser `Replay`
 uses, and a body it would reject (or an exhausted epoch) is `UNKNOWN` with reason
 `journal_unreplayable`; a matching `sent` journal at or past the authority's epoch is `UNKNOWN`
