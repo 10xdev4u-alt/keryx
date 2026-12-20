@@ -177,14 +177,14 @@ func deviceLogin(portal string, noBrowser bool, timeout time.Duration, out io.Wr
 }
 
 // loginFailure maps a login error to PLAN.md §7's exit codes, and says what was
-// and was not stored. A failed login has stored nothing, and that sentence is
-// the one that stops a human from re-running it against a chain it may have
-// half-consumed.
+// and was not stored. A refusal has stored nothing; the ErrStored* errors report
+// a stored credential plus the repair that is still missing, so a caller never
+// says "the authority was not changed" about a login that did change it.
 func loginFailure(err error, timeout time.Duration, errOut io.Writer) int {
 	switch {
 	case errors.Is(err, cred.ErrStoredQuarantined):
 		fmt.Fprintf(errOut, "keryx login: %v\n", err)
-		fmt.Fprintln(errOut, "keryx login: the new credential is stored and usable, but the old quarantine was not removed; clear it per docs/runbook/login.md before serving")
+		fmt.Fprintln(errOut, "keryx login: the new credential is stored, but the old quarantine was not removed so it may not be served; clear it per docs/runbook/login.md before serving")
 		return 2
 	case errors.Is(err, cred.ErrStoredUnwitnessed):
 		fmt.Fprintf(errOut, "keryx login: %v\n", err)
