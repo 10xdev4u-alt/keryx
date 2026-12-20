@@ -62,6 +62,7 @@ const tickerEvery = time.Minute
 
 const serveUsage = `usage:
   keryx serve [--addr 127.0.0.1:8686]
+  keryx serve --drill --portal-url http://127.0.0.1:8687 [--addr 127.0.0.1:8686]
 
 Binds one loopback address and serves the credential in ~/.hermes/auth.json to
 OpenAI-compatible clients. A journal left by a crashed refresh is resolved before
@@ -72,13 +73,26 @@ The process holds <state-dir>/owner.lock for its whole life. A second serve in
 the same state directory exits 3, because two daemons would race the journal and
 the witness and neither would be the one to stop.
 
-The inference endpoint is fixed. A stub portal needs the drill work in #54; an
-operator-chosen upstream is how a bearer token reaches a host nobody vetted.`
+The inference endpoint and the portal are fixed in production, so a refresh
+token cannot reach a host nobody vetted. --portal-url is refused without --drill,
+even for loopback and plaintext URLs. --drill requires --portal-url to name a
+loopback stub and needs the throwaway sandbox docs/runbook/drill.md builds; both
+the forwarded requests and the refresh POST then go to that stub.`
 
 func runServe(args []string, out, errOut io.Writer) int {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return runServeContext(ctx, args, out, errOut)
+}
+
+// runServeContext is runServe with the signal context supplied, so a test can
+// drive the real flag path and stop it without signaling the test process.
+func runServeContext(ctx context.Context, args []string, out, errOut io.Writer) int {
 	fs := flag.NewFlagSet("keryx serve", flag.ContinueOnError)
 	fs.SetOutput(errOut)
 	addr := fs.String("addr", "127.0.0.1:8686", "listen address; loopback only")
+	drill := fs.Bool("drill", false, "run against a loopback stub in a throwaway sandbox")
+	portalURL := fs.String("portal-url", "", "stub base URL for upstream and portal; requires --drill and loopback")
 	if err := fs.Parse(args); err != nil {
 		return 4
 	}
@@ -86,30 +100,78 @@ func runServe(args []string, out, errOut io.Writer) int {
 		fmt.Fprintf(errOut, "keryx serve: unexpected argument %q\n\n%s\n", fs.Arg(0), serveUsage)
 		return 4
 	}
-
+	// Check the listen address before anything can be created or claimed. The
+	// destination policy comes next, before drillPaths makes its state directory.
+	if err := checkServeAddr(*addr); err != nil {
+		fmt.Fprintf(errOut, "keryx serve: %v\n", err)
+		return 4
+	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		fmt.Fprintf(errOut, "keryx serve: %v\n", err)
 		return 4
 	}
-	opt, err := serveWiring(home, *addr)
+	opt, err := serveWiring(home, *addr, *portalURL, *drill)
 	if err != nil {
 		fmt.Fprintf(errOut, "keryx serve: %v\n", err)
 		return 4
 	}
+	if *drill {
+		root, stateDir, authPath, code := drillPaths("serve", errOut)
+		if code != 0 {
+			return code
+		}
+		cred.EnableDrillSeam(root)
+		opt.authPath, opt.stateDir = authPath, stateDir
+	}
 	opt.out = out
 	opt.errOut = errOut
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 	return serve(ctx, opt)
+}
+
+// checkServeAddr refuses a non-loopback bind before anything is created,
+// claimed, or replayed. New validates the address the kernel chose (port 0 has
+// no port until then), and that second check stays: this one is about not
+// opening the socket at all.
+func checkServeAddr(addr string) error {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil || !proxy.IsLoopbackHost(host) {
+		return fmt.Errorf("--addr %q is not loopback; use 127.0.0.1, ::1 or localhost", addr)
+	}
+	return nil
 }
 
 // serveWiring is the production wiring a real invocation hands to serve. Every
 // other test injects serveOptions, so this is the one place a test can assert
-// the hosts and paths a user actually gets. Swapping the portal for the
-// inference host here would send the refresh token to the wrong origin while
-// every injected test stayed green.
-func serveWiring(home, addr string) (serveOptions, error) {
+// the hosts and paths a user actually gets. Without --drill both hosts are the
+// compiled-in pair and any --portal-url is refused; under --drill the caller's
+// loopback portal is required and is both the refresh portal and the inference
+// upstream, because a drill's single stub stands in for both. Swapping the
+// portal for the inference host here would send the refresh token to the wrong
+// origin while every injected test stayed green.
+func serveWiring(home, addr, portalOverride string, drill bool) (serveOptions, error) {
+	if drill {
+		resolved, err := cred.ResolvePortalURL(portalOverride, "", true)
+		if err != nil {
+			return serveOptions{}, err
+		}
+		stub, err := url.Parse(resolved)
+		if err != nil {
+			return serveOptions{}, err
+		}
+		upstream, portal := *stub, *stub
+		return serveOptions{
+			addr:     addr,
+			upstream: &upstream,
+			portal:   &portal,
+			authPath: filepath.Join(home, ".hermes", "auth.json"),
+			stateDir: cred.StateDir(home),
+			drill:    true,
+		}, nil
+	}
+	if portalOverride != "" {
+		return serveOptions{}, fmt.Errorf("--portal-url requires --drill; production serve stays on %s so a refresh token cannot reach a host nobody vetted", defaultPortalURL)
+	}
 	upstream, err := url.Parse(defaultInferenceURL)
 	if err != nil {
 		return serveOptions{}, err
@@ -137,6 +199,10 @@ type serveOptions struct {
 	// token to the inference API, which must never see it.
 	upstream *url.URL
 	portal   *url.URL
+	// drill selects the proxy-less portal and upstream clients and records
+	// that wiring armed the drill seam inside a throwaway sandbox. Injected
+	// tests leave it false; production does too.
+	drill    bool
 	authPath string
 	stateDir string
 	out      io.Writer
@@ -161,12 +227,10 @@ func serve(ctx context.Context, opt serveOptions) int {
 	logger := log.New(opt.errOut, "keryx: ", log.LstdFlags|log.LUTC)
 
 	// Refuse a non-loopback bind before anything is created, claimed, or
-	// replayed. New validates the address the kernel chose (port 0 has no port
-	// until then), and that second check stays: this one is about not opening
-	// the socket at all.
-	host, _, err := net.SplitHostPort(opt.addr)
-	if err != nil || !proxy.IsLoopbackHost(host) {
-		fmt.Fprintf(opt.errOut, "keryx serve: --addr %q is not loopback; use 127.0.0.1, ::1 or localhost\n", opt.addr)
+	// replayed. runServe checks this before drillPaths, and serve checks it
+	// again for callers that inject serveOptions directly.
+	if err := checkServeAddr(opt.addr); err != nil {
+		fmt.Fprintf(opt.errOut, "keryx serve: %v\n", err)
 		return 4
 	}
 
@@ -234,6 +298,11 @@ func serve(ctx context.Context, opt serveOptions) int {
 		LockWait:  opt.lockWait,
 		Timeout:   opt.refreshTimeout,
 	}
+	if opt.drill {
+		// The stub is on loopback by design, and the environment proxy does not
+		// exempt every local spelling --portal-url accepts.
+		refresher.Client = cred.NewDrillClient()
+	}
 	if code := boot(refresher, logger, opt.errOut); code != 0 {
 		return code
 	}
@@ -257,13 +326,17 @@ func serve(ctx context.Context, opt serveOptions) int {
 		now:       time.Now,
 	}
 	addr := ln.Addr().String()
-	handler, err := proxy.New(proxy.Config{
+	cfg := proxy.Config{
 		Upstream: opt.upstream,
 		Addr:     addr,
 		Tokens:   source,
 		Rotator:  source,
 		Logger:   logger,
-	})
+	}
+	if opt.drill {
+		cfg.Client = proxy.NewDrillClient()
+	}
+	handler, err := proxy.New(cfg)
 	if err != nil {
 		fmt.Fprintf(opt.errOut, "keryx serve: %v\n", err)
 		return 4
