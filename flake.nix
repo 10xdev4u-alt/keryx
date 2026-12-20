@@ -34,7 +34,7 @@
         inherit (self.packages.${system}) keryx;
       });
 
-      apps = forAllSystems (system: pkgs:
+      apps = forAllSystems (system: _:
         let app = {
           type = "app";
           program = "${self.packages.${system}.keryx}/bin/keryx";
