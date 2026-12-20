@@ -122,6 +122,7 @@ func runServeContext(ctx context.Context, args []string, out, errOut io.Writer) 
 			return code
 		}
 		cred.EnableDrillSeam(root)
+		defer cred.EnableDrillSeam("")
 		opt.authPath, opt.stateDir = authPath, stateDir
 	}
 	opt.out = out
