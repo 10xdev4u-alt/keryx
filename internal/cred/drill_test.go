@@ -258,18 +258,27 @@ func TestPauseIsInertOutsideTheDrillRoot(t *testing.T) {
 }
 
 // TestAnsweredPauseOnlyFiresForA200: the runbook says the instant exists only
-// behind a 200, because a non-200 journal is unlinked immediately. A refusal has
-// nothing durable and nothing to replay, so the pause must not fire.
+// behind a 200, because only a 200 answer is replayed to write an authority. A
+// challenge or possibly-spent non-200 keeps its answered journal as durable
+// state, but there is no token answer to pause before applying, so the pause
+// must not fire.
 func TestAnsweredPauseOnlyFiresForA200(t *testing.T) {
-	for _, status := range []int{http.StatusInternalServerError, http.StatusForbidden, http.StatusTooManyRequests} {
-		t.Run(strconv.Itoa(status), func(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		phase  string
+	}{
+		{http.StatusInternalServerError, "answered/500"},
+		{http.StatusTooManyRequests, "answered/429"},
+		{http.StatusForbidden, "none"},
+	} {
+		t.Run(strconv.Itoa(tc.status), func(t *testing.T) {
 			t.Setenv(DrillPauseEnv, PauseAfterAnsweredJournal)
 			dir := t.TempDir()
 			EnableDrillSeam(dir)
 			t.Cleanup(func() { EnableDrillSeam("") })
 			auth := writeAuth(t, dir, "old-access", "old-refresh", testNow().Add(time.Hour), 0)
 			portal := newPortal(t, func(w http.ResponseWriter, r *http.Request) {
-				w.WriteHeader(status)
+				w.WriteHeader(tc.status)
 			})
 			r := testRefresher(auth, filepath.Join(dir, "state"), portal.srv.URL)
 
@@ -278,13 +287,13 @@ func TestAnsweredPauseOnlyFiresForA200(t *testing.T) {
 			defer func() { drillBlock = restoreDrillBlock() }()
 
 			if _, _, err := r.Refresh(context.Background(), WhyForce, TokenHandle{}); err == nil {
-				t.Fatalf("a %d refresh succeeded", status)
+				t.Fatalf("a %d refresh succeeded", tc.status)
 			}
 			if fired != 0 {
-				t.Fatalf("the answered pause fired for a %d, where there is no answer to replay", status)
+				t.Fatalf("the answered pause fired for a %d, where there is no answer to replay", tc.status)
 			}
-			if got := journalPhase(t, filepath.Join(dir, "state")); got != "none" {
-				t.Fatalf("journal after a %d = %q, want none", status, got)
+			if got := journalPhase(t, filepath.Join(dir, "state")); got != tc.phase {
+				t.Fatalf("journal after a %d = %q, want %q", tc.status, got, tc.phase)
 			}
 		})
 	}

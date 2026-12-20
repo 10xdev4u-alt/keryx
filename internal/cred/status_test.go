@@ -420,6 +420,69 @@ func TestChallengeFromDurableAnsweredChallengeJournal(t *testing.T) {
 	}
 }
 
+// TestPossiblySpentAnsweredJournalIsUnknown: a matching answered 5xx or
+// unrecognised non-2xx journal is the durable possibly-spent state, so status
+// reports UNKNOWN with its own reason and exit 2 rather than OK/EXPIRING. Edge
+// answers that spent nothing, and stale or superseded journals, stay healthy.
+func TestPossiblySpentAnsweredJournalIsUnknown(t *testing.T) {
+	now := testNow()
+	refreshFP := Fingerprint("refresh-secret")
+	answered := func(epoch int64, status int, mitigated, body, fp string) Journal {
+		return Journal{
+			Phase:              PhaseAnswered,
+			Epoch:              epoch,
+			SentAt:             now,
+			AnsweredAt:         now,
+			RefreshFingerprint: fp,
+			Status:             status,
+			Mitigated:          mitigated,
+			Body:               body,
+		}
+	}
+	snapFor := func(t *testing.T, j Journal) StatusSnapshot {
+		t.Helper()
+		dir := t.TempDir()
+		auth := writeAuth(t, dir, "access", "refresh-secret", now.Add(time.Hour), 7)
+		state := filepath.Join(dir, "state")
+		writeStatusJournal(t, state, j)
+		return ReadStatus(auth, state, now)
+	}
+
+	for name, j := range map[string]Journal{
+		"server error":          answered(7, 500, "", `{}`, refreshFP),
+		"unrecognised 404":      answered(7, 404, "", `<html>not found</html>`, refreshFP),
+		"500 challenge body":    answered(7, 500, "", `{"error":"challenge_required"}`, refreshFP),
+		"unrecognised 429 body": answered(7, 429, "", `{"error":"mystery"}`, refreshFP),
+	} {
+		t.Run(name, func(t *testing.T) {
+			snap := snapFor(t, j)
+			if snap.State != StateUnknown || snap.Reason != ReasonJournalPossiblySpent {
+				t.Fatalf("snapshot = %+v, want UNKNOWN journal_possibly_spent", snap)
+			}
+			if snap.JournalPhase != JournalPhaseAnswered || snap.JournalStatus != j.Status {
+				t.Fatalf("journal phase/status = %q/%d, want answered/%d", snap.JournalPhase, snap.JournalStatus, j.Status)
+			}
+		})
+	}
+
+	for name, j := range map[string]Journal{
+		"edge-mitigated 403": answered(7, 403, "challenge", "", refreshFP),
+		"edge-mitigated 429": answered(7, 429, "challenge", "", refreshFP),
+		"superseded epoch":   answered(6, 500, "", `{}`, refreshFP),
+		"stale fingerprint":  answered(7, 500, "", `{}`, Fingerprint("other-refresh")),
+	} {
+		t.Run(name, func(t *testing.T) {
+			snap := snapFor(t, j)
+			if snap.State != StateOK {
+				t.Fatalf("snapshot = %+v, want OK for a journal that does not block refresh", snap)
+			}
+			if snap.JournalPhase != JournalPhaseAnswered || snap.JournalStatus != j.Status {
+				t.Fatalf("journal phase/status = %q/%d, want answered/%d still printed", snap.JournalPhase, snap.JournalStatus, j.Status)
+			}
+		})
+	}
+}
+
 func TestStatusValidatesUnapplied200Journal(t *testing.T) {
 	now := testNow()
 	refreshFP := Fingerprint("refresh-secret")

@@ -365,10 +365,13 @@ func snapshot(command string, r *cred.Refresher, outcome cred.Outcome, err error
 
 // drillExit maps the drill's errors onto PLAN.md §7's codes.
 //
-// 5 is "safe for a manager to try again": another process holds the lock, or the
-// portal refused in a way that provably spent nothing (a 5xx before the grant, a
-// 403 from the edge). 2 is "a human decides": the outcome is unknown, a crashed
-// process left a journal, the credential is absent, or the portal refused the
+// 5 is what the plan calls "safe for a manager to try again": another process
+// holds the lock, or the portal answered without a credential (ErrRetryable,
+// including ErrPossiblySpent). A 5xx or unrecognised non-2xx keeps its answered
+// journal, so re-running refuses without a POST rather than redeeming a spent
+// token again, until a human signs in or a peer rotates the grant. 2 is "a
+// human decides": the outcome is unknown, a crashed process left a sent
+// journal, the credential is absent, or the portal terminally refused the
 // grant.
 //
 // ErrJournalPending is 2 here even though the daemon may answer 5 for it: the

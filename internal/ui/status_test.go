@@ -261,6 +261,33 @@ func TestRenderUnknownReasonsAndUnreadPresences(t *testing.T) {
 	})
 }
 
+func TestPossiblySpentActionCopy(t *testing.T) {
+	now := goldenNow()
+	s := baseSnapshot(now)
+	s.State = cred.StateUnknown
+	s.Reason = cred.ReasonJournalPossiblySpent
+	s.JournalPhase = cred.JournalPhaseAnswered
+	s.JournalStatus = 500
+	got := RenderText(s, Options{Version: "0.4.0"})
+	want := "action      the last refresh may have spent the token; do not retry; a valid access token still serves; run `keryx login` after it expires or when ready\n"
+	if !strings.Contains(got, want) {
+		t.Fatalf("UNKNOWN journal_possibly_spent action missing %q:\n%s", want, got)
+	}
+	if strings.Contains(got, "Do not re-login before") {
+		t.Fatalf("possibly-spent action used the sent-journal copy:\n%s", got)
+	}
+	if !strings.Contains(got, "state       UNKNOWN") || !strings.Contains(got, "journal     answered 500") {
+		t.Fatalf("snapshot lines do not show UNKNOWN and answered 500:\n%s", got)
+	}
+	data, err := RenderJSON(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"reason": "journal_possibly_spent"`) {
+		t.Fatalf("JSON reason is not journal_possibly_spent:\n%s", data)
+	}
+}
+
 func TestEveryUIVisibleStringIsAKey(t *testing.T) {
 	if len(stringTable) == 0 {
 		t.Fatal("stringTable is empty")

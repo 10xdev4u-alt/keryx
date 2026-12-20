@@ -707,6 +707,310 @@ func TestServeUnknownJournalAndExpiredTokenIs503(t *testing.T) {
 	}
 }
 
+// TestServeBootServesAnAnsweredPossiblySpentJournal: an answered 5xx is durable
+// uncertainty, not a fatal boot. Serve logs that the on-disk token is served
+// and nothing re-posts, keeps the journal, and forwards with the unexpired
+// token without a POST.
+func TestServeBootServesAnAnsweredPossiblySpentJournal(t *testing.T) {
+	portal := &fakePortal{}
+	upstream := httptest.NewServer(portal)
+	defer upstream.Close()
+	token, tokenURL := newTokenEndpoint(t)
+
+	dir := t.TempDir()
+	auth := filepath.Join(dir, ".hermes", "auth.json")
+	state := filepath.Join(dir, "state")
+	writeAuthority(t, auth, "tok-a", "rt-a", time.Now().Add(time.Hour))
+	writeJournal(t, state, cred.Journal{
+		Phase:              cred.PhaseAnswered,
+		Epoch:              0,
+		SentAt:             time.Now().Add(-time.Minute),
+		AnsweredAt:         time.Now().Add(-time.Minute),
+		RefreshFingerprint: cred.Fingerprint("rt-a"),
+		Status:             http.StatusInternalServerError,
+		Body:               `{"error":"server_error"}`,
+	})
+
+	s := startServe(t, serveOptions{
+		addr: "127.0.0.1:0", upstream: mustURL(t, upstream.URL), portal: tokenURL,
+		authPath: auth, stateDir: state,
+	})
+	defer s.stop(t)
+
+	if out := s.errOut.String(); !bytes.Contains([]byte(out), []byte("serving the on-disk token")) ||
+		!bytes.Contains([]byte(out), []byte("nothing will re-post")) ||
+		!bytes.Contains([]byte(out), []byte("last refresh may have spent it")) {
+		t.Fatalf("boot log = %q, want the on-disk token served and no re-post named", out)
+	}
+	if resp := do(t, s.addr, "GET", "/v1/models", ""); resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want the unexpired token served", resp.StatusCode)
+	}
+	if portal.refreshPosts() != 0 || token.refreshPosts() != 0 {
+		t.Fatal("an answered possibly-spent journal was re-POSTed")
+	}
+	seen := portal.seen()
+	if len(seen) != 1 || seen[0].auth != "Bearer tok-a" {
+		t.Fatalf("upstream saw %+v, want one request with the on-disk token", seen)
+	}
+	j, ok, err := cred.ReadJournal(cred.JournalPath(state))
+	if err != nil || !ok || j.Phase != cred.PhaseAnswered || j.Status != http.StatusInternalServerError {
+		t.Fatalf("journal = %+v ok=%v err=%v, want answered/500 kept", j, ok, err)
+	}
+}
+
+// TestServeExpiredTokenWithPossiblySpentJournalIs503: once the access token has
+// expired, a matching answered possibly-spent journal forbids inviting a 401
+// refresh. The request gets 503 credential_unavailable, no upstream or token
+// endpoint request happens, the journal stays, and no answer body is logged.
+func TestServeExpiredTokenWithPossiblySpentJournalIs503(t *testing.T) {
+	portal := &fakePortal{}
+	upstream := httptest.NewServer(portal)
+	defer upstream.Close()
+	token, tokenURL := newTokenEndpoint(t)
+
+	dir := t.TempDir()
+	auth := filepath.Join(dir, ".hermes", "auth.json")
+	state := filepath.Join(dir, "state")
+	writeAuthority(t, auth, "tok-old", "rt-a", time.Now().Add(-time.Minute))
+	writeJournal(t, state, cred.Journal{
+		Phase:              cred.PhaseAnswered,
+		Epoch:              0,
+		SentAt:             time.Now().Add(-time.Hour),
+		AnsweredAt:         time.Now().Add(-time.Hour),
+		RefreshFingerprint: cred.Fingerprint("rt-a"),
+		Status:             http.StatusInternalServerError,
+		Body:               `{"error":"server_error","error_description":"CANARY-BODY-NOT-LOGGED"}`,
+	})
+
+	s := startServe(t, serveOptions{
+		addr: "127.0.0.1:0", upstream: mustURL(t, upstream.URL), portal: tokenURL,
+		authPath: auth, stateDir: state,
+	})
+	defer s.stop(t)
+
+	resp := do(t, s.addr, "GET", "/v1/models", "")
+	body := readAll(t, resp.Body)
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503: %s", resp.StatusCode, body)
+	}
+	if !bytes.Contains([]byte(body), []byte("credential_unavailable")) {
+		t.Fatalf("body = %q, want the credential refusal", body)
+	}
+	if len(portal.seen()) != 0 || token.refreshPosts() != 0 {
+		t.Fatal("an expired token with an answered possibly-spent journal left this process")
+	}
+	if strings.Contains(s.errOut.String(), "CANARY-BODY-NOT-LOGGED") {
+		t.Fatalf("daemon log echoed the journal body:\n%s", s.errOut.String())
+	}
+	if !strings.Contains(s.errOut.String(), "did not rule out a spent token") {
+		t.Fatalf("daemon log = %q, want the possibly-spent refusal named", s.errOut.String())
+	}
+	j, ok, err := cred.ReadJournal(cred.JournalPath(state))
+	if err != nil || !ok || j.Phase != cred.PhaseAnswered || j.Status != http.StatusInternalServerError {
+		t.Fatalf("journal = %+v ok=%v err=%v, want answered/500 kept", j, ok, err)
+	}
+}
+
+// TestServe401WithPossiblySpentJournalDoesNotPost: while the access token is
+// still unexpired the daemon serves it, but an upstream 401 reaches Refresh,
+// which refuses through the kept answered possibly-spent journal without a
+// token POST. The original 401 is forwarded once, and the journal stays.
+func TestServe401WithPossiblySpentJournalDoesNotPost(t *testing.T) {
+	upstreamFake := &fakePortal{status: http.StatusUnauthorized}
+	upstream := httptest.NewServer(upstreamFake)
+	defer upstream.Close()
+	token, tokenURL := newTokenEndpoint(t)
+
+	dir := t.TempDir()
+	auth := filepath.Join(dir, ".hermes", "auth.json")
+	state := filepath.Join(dir, "state")
+	writeAuthority(t, auth, "tok-a", "rt-a", time.Now().Add(time.Hour))
+	writeJournal(t, state, cred.Journal{
+		Phase:              cred.PhaseAnswered,
+		Epoch:              0,
+		SentAt:             time.Now().Add(-time.Minute),
+		AnsweredAt:         time.Now().Add(-time.Minute),
+		RefreshFingerprint: cred.Fingerprint("rt-a"),
+		Status:             http.StatusInternalServerError,
+		Body:               `{"error":"server_error","error_description":"CANARY-BODY-NOT-LOGGED"}`,
+	})
+
+	s := startServe(t, serveOptions{
+		addr: "127.0.0.1:0", upstream: mustURL(t, upstream.URL), portal: tokenURL,
+		authPath: auth, stateDir: state,
+	})
+	defer s.stop(t)
+
+	resp := do(t, s.addr, "GET", "/v1/models", "")
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want the original 401 after the refused refresh", resp.StatusCode)
+	}
+	if n := token.refreshPosts(); n != 0 {
+		t.Fatalf("token endpoint saw %d POSTs on the 401 path, want 0", n)
+	}
+	if seen := upstreamFake.seen(); len(seen) != 1 || seen[0].auth != "Bearer tok-a" {
+		t.Fatalf("upstream saw %+v, want one request with the on-disk token", seen)
+	}
+	if strings.Contains(s.errOut.String(), "CANARY-BODY-NOT-LOGGED") {
+		t.Fatalf("daemon log echoed the journal body:\n%s", s.errOut.String())
+	}
+	if !strings.Contains(s.errOut.String(), "did not rule out a spent token") {
+		t.Fatalf("daemon log = %q, want the possibly-spent refusal named", s.errOut.String())
+	}
+	j, ok, err := cred.ReadJournal(cred.JournalPath(state))
+	if err != nil || !ok || j.Phase != cred.PhaseAnswered || j.Status != http.StatusInternalServerError {
+		t.Fatalf("journal = %+v ok=%v err=%v, want answered/500 kept", j, ok, err)
+	}
+}
+
+// TestAccessTokenChecksAnsweredPossiblySpentJournal covers the expired-token
+// gate directly: a matching answered possibly-spent journal refuses, wrapping
+// ErrUnknownOutcome without the body; a journal for another refresh token, one
+// superseded by a later authority epoch, or a plain edge-retryable answer does
+// not block the token; a journal ahead of the authority is the restore refusal.
+func TestAccessTokenChecksAnsweredPossiblySpentJournal(t *testing.T) {
+	now := time.Now()
+	for name, tc := range map[string]struct {
+		authEpoch int64
+		journal   cred.Journal
+		wantErr   error
+		wantToken string
+	}{
+		"matching 500 refuses": {
+			authEpoch: 3,
+			journal: cred.Journal{
+				Phase: cred.PhaseAnswered, Epoch: 3, SentAt: now.Add(-time.Minute), AnsweredAt: now.Add(-time.Minute),
+				RefreshFingerprint: cred.Fingerprint("rt-a"), Status: http.StatusInternalServerError,
+				Body: `{"error":"server_error","error_description":"CANARY-BODY-NOT-LOGGED"}`,
+			},
+			wantErr: cred.ErrUnknownOutcome,
+		},
+		"matching 404 refuses": {
+			authEpoch: 3,
+			journal: cred.Journal{
+				Phase: cred.PhaseAnswered, Epoch: 3, SentAt: now.Add(-time.Minute), AnsweredAt: now.Add(-time.Minute),
+				RefreshFingerprint: cred.Fingerprint("rt-a"), Status: http.StatusNotFound, Body: `<html>not found</html>`,
+			},
+			wantErr: cred.ErrUnknownOutcome,
+		},
+		"stale fingerprint serves": {
+			authEpoch: 3,
+			journal: cred.Journal{
+				Phase: cred.PhaseAnswered, Epoch: 3, SentAt: now.Add(-time.Minute), AnsweredAt: now.Add(-time.Minute),
+				RefreshFingerprint: cred.Fingerprint("rt-other"), Status: http.StatusInternalServerError, Body: `{}`,
+			},
+			wantToken: "tok-a",
+		},
+		"superseded epoch serves": {
+			authEpoch: 4,
+			journal: cred.Journal{
+				Phase: cred.PhaseAnswered, Epoch: 3, SentAt: now.Add(-time.Minute), AnsweredAt: now.Add(-time.Minute),
+				RefreshFingerprint: cred.Fingerprint("rt-a"), Status: http.StatusInternalServerError, Body: `{}`,
+			},
+			wantToken: "tok-a",
+		},
+		"edge retryable serves": {
+			authEpoch: 3,
+			journal: cred.Journal{
+				Phase: cred.PhaseAnswered, Epoch: 3, SentAt: now.Add(-time.Minute), AnsweredAt: now.Add(-time.Minute),
+				RefreshFingerprint: cred.Fingerprint("rt-a"), Status: http.StatusForbidden, Mitigated: "challenge", Body: ``,
+			},
+			wantToken: "tok-a",
+		},
+		"answered 200 serves": {
+			authEpoch: 3,
+			journal: cred.Journal{
+				Phase: cred.PhaseAnswered, Epoch: 3, SentAt: now.Add(-time.Minute), AnsweredAt: now.Add(-time.Minute),
+				RefreshFingerprint: cred.Fingerprint("rt-a"), Status: http.StatusOK, Body: `{"access_token":"tok-next"}`,
+			},
+			wantToken: "tok-a",
+		},
+		"journal ahead is restore refusal": {
+			authEpoch: 1,
+			journal: cred.Journal{
+				Phase: cred.PhaseAnswered, Epoch: 2, SentAt: now.Add(-time.Minute), AnsweredAt: now.Add(-time.Minute),
+				RefreshFingerprint: cred.Fingerprint("rt-a"), Status: http.StatusInternalServerError, Body: `{}`,
+			},
+			wantErr: cred.ErrEpochRegressed,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			auth := filepath.Join(dir, ".hermes", "auth.json")
+			state := filepath.Join(dir, "state")
+			writeAuthorityAtEpoch(t, auth, "tok-a", "rt-a", now.Add(-time.Minute), tc.authEpoch)
+			writeJournal(t, state, tc.journal)
+			source := &diskCredential{authPath: auth, stateDir: state, now: time.Now}
+			got, err := source.AccessToken(context.Background())
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("err = %v, want %v", err, tc.wantErr)
+				}
+				if got.Value != "" {
+					t.Fatalf("token = %+v, want no token with a refusing journal", got)
+				}
+				if strings.Contains(err.Error(), "CANARY-BODY-NOT-LOGGED") {
+					t.Fatalf("refusal echoed the journal body: %v", err)
+				}
+			} else if err != nil || got.Value != tc.wantToken {
+				t.Fatalf("AccessToken = %+v, err=%v; want token %q", got, err, tc.wantToken)
+			}
+			if _, ok, jerr := cred.ReadJournal(cred.JournalPath(state)); jerr != nil || !ok {
+				t.Fatalf("journal was removed or unreadable: ok=%v err=%v", ok, jerr)
+			}
+		})
+	}
+}
+
+// TestPossiblySpentJournalClearsAfterPeerRotation: a peer rotation changes the
+// refresh token on disk while preserving the chain. The old answered
+// possibly-spent journal is stale, so an expired token is served by the new
+// grant and a 401 refresh discards the journal and redeems the peer's token.
+func TestPossiblySpentJournalClearsAfterPeerRotation(t *testing.T) {
+	token, tokenURL := newTokenEndpoint(t)
+	dir := t.TempDir()
+	auth := filepath.Join(dir, ".hermes", "auth.json")
+	state := filepath.Join(dir, "state")
+	writeAuthority(t, auth, "tok-a", "rt-a", time.Now().Add(-time.Minute))
+	writeJournal(t, state, cred.Journal{
+		Phase:              cred.PhaseAnswered,
+		Epoch:              0,
+		SentAt:             time.Now().Add(-time.Minute),
+		AnsweredAt:         time.Now().Add(-time.Minute),
+		RefreshFingerprint: cred.Fingerprint("rt-a"),
+		Status:             http.StatusInternalServerError,
+		Body:               `{"error":"server_error"}`,
+	})
+	source := &diskCredential{
+		authPath: auth, stateDir: state, now: time.Now,
+		refresher: &cred.Refresher{AuthPath: auth, StateDir: state, PortalURL: tokenURL.String()},
+	}
+	if _, err := source.AccessToken(context.Background()); !errors.Is(err, cred.ErrUnknownOutcome) {
+		t.Fatalf("AccessToken before peer rotation err = %v, want ErrUnknownOutcome", err)
+	}
+	// rewriteAuthority preserves the existing chain marker and replaces the
+	// refresh token, which is the peer rotation the resolver sees as stale.
+	rewriteAuthority(t, auth, "tok-peer", "rt-peer", time.Now().Add(time.Hour))
+	got, err := source.AccessToken(context.Background())
+	if err != nil || got.Value != "tok-peer" {
+		t.Fatalf("AccessToken after peer rotation = %+v, err=%v; want tok-peer served", got, err)
+	}
+	if token.refreshPosts() != 0 {
+		t.Fatal("AccessToken POSTed during a peer rotation")
+	}
+	refreshed, err := source.Refresh(context.Background(), got)
+	if err != nil || refreshed.Value != "tok-refreshed" {
+		t.Fatalf("Refresh after peer rotation = %+v, err=%v; want the peer grant refreshed", refreshed, err)
+	}
+	seen := token.seen()
+	if len(seen) != 1 || seen[0].refresh != "rt-peer" {
+		t.Fatalf("token endpoint saw %+v, want one POST for rt-peer", seen)
+	}
+	if _, ok, jerr := cred.ReadJournal(cred.JournalPath(state)); jerr != nil || ok {
+		t.Fatalf("journal after peer rotation refresh: ok=%v err=%v, want stale file removed", ok, jerr)
+	}
+}
+
 func TestServeRefreshSurvivesClientDisconnect(t *testing.T) {
 	portal := &fakePortal{}
 	upstream := httptest.NewServer(portal)
@@ -2315,8 +2619,13 @@ func TestTickerDoesNotRepostAfterAPossiblySpentAnswer(t *testing.T) {
 	if got := strings.Count(s.errOut.String(), "ticker: "); got != 1 {
 		t.Fatalf("ticker log lines = %d, want 1:\n%s", got, s.errOut.String())
 	}
+	j, ok, err := cred.ReadJournal(cred.JournalPath(state))
+	if err != nil || !ok || j.Phase != cred.PhaseAnswered || j.Status != http.StatusServiceUnavailable {
+		t.Fatalf("journal = %+v ok=%v err=%v, want answered/503 kept after the refusal", j, ok, err)
+	}
 
-	// A new login replaces the grant; the ticker may try the new one.
+	// A new login replaces the grant; its refresh token makes the journal
+	// stale, so the ticker may try the new one.
 	token.setStatus(0, "")
 	rewriteAuthority(t, auth, "tok-new", "rt-new", time.Now().Add(9*time.Minute))
 	waitFor(t, "the ticker to refresh the replacement grant", func() bool {
@@ -2326,6 +2635,82 @@ func TestTickerDoesNotRepostAfterAPossiblySpentAnswer(t *testing.T) {
 	posts := token.seen()
 	if len(posts) != 2 || posts[0].refresh != "rt-a" || posts[1].refresh != "rt-new" {
 		t.Fatalf("token endpoint saw %+v, want one POST for rt-a and one for rt-new", posts)
+	}
+	if _, ok, err := cred.ReadJournal(cred.JournalPath(state)); err != nil || ok {
+		t.Fatalf("journal after the replacement grant refreshed: ok=%v err=%v, want stale journal removed", ok, err)
+	}
+}
+
+// TestTickerDoesNotPostWithPossiblySpentJournalAfterRestart: the answered
+// possibly-spent journal is durable, so a fresh daemon suppresses the grant
+// across restarts with zero POSTs. The ticker logs the refusal once, keeps the
+// journal, and a new login (StoreLogin) replaces the refresh token and lets the
+// new grant refresh.
+func TestTickerDoesNotPostWithPossiblySpentJournalAfterRestart(t *testing.T) {
+	upstream := &fakePortal{}
+	upstreamSrv := httptest.NewServer(upstream)
+	defer upstreamSrv.Close()
+	token, tokenURL := newTokenEndpoint(t)
+
+	dir := t.TempDir()
+	auth := filepath.Join(dir, ".hermes", "auth.json")
+	state := filepath.Join(dir, "state")
+	writeAuthority(t, auth, "tok-a", "rt-a", time.Now().Add(9*time.Minute))
+	writeJournal(t, state, cred.Journal{
+		Phase:              cred.PhaseAnswered,
+		Epoch:              0,
+		SentAt:             time.Now().Add(-time.Minute),
+		AnsweredAt:         time.Now().Add(-time.Minute),
+		RefreshFingerprint: cred.Fingerprint("rt-a"),
+		Status:             http.StatusInternalServerError,
+		Body:               `{"error":"server_error"}`,
+	})
+
+	s := startServe(t, serveOptions{
+		addr: "127.0.0.1:0", upstream: mustURL(t, upstreamSrv.URL), portal: tokenURL,
+		authPath: auth, stateDir: state,
+		refreshEvery: 5 * time.Millisecond,
+	})
+	defer s.stop(t)
+
+	waitFor(t, "the ticker's possibly-spent journal refusal to be logged", func() bool {
+		return strings.Contains(s.errOut.String(), "ticker: refresh refused temporarily: portal answered 500")
+	})
+	time.Sleep(80 * time.Millisecond) // many ticks on the same fingerprint
+	if n := token.refreshPosts(); n != 0 {
+		t.Fatalf("token endpoint saw %d POSTs with a possibly-spent journal, want 0 (durable across restart)", n)
+	}
+	if got := strings.Count(s.errOut.String(), "ticker: "); got != 1 {
+		t.Fatalf("ticker log lines = %d, want 1:\n%s", got, s.errOut.String())
+	}
+	if j, ok, err := cred.ReadJournal(cred.JournalPath(state)); err != nil || !ok || j.Status != http.StatusInternalServerError {
+		t.Fatalf("journal = %+v ok=%v err=%v, want answered/500 kept", j, ok, err)
+	}
+	if !strings.Contains(s.errOut.String(), "serving the on-disk token") {
+		t.Fatalf("boot did not log serving the on-disk token:\n%s", s.errOut.String())
+	}
+
+	// A new login mints a new refresh token and witness; the old journal is
+	// stale and the ticker refreshes the new grant.
+	if _, err := cred.StoreLogin(auth, state, cred.Credential{
+		AccessToken:  "tok-login",
+		RefreshToken: "rt-login",
+		TokenType:    "Bearer",
+		Scope:        "inference:invoke",
+		ExpiresAt:    time.Now().Add(9 * time.Minute),
+	}, 0, time.Now()); err != nil {
+		t.Fatalf("StoreLogin: %v", err)
+	}
+	waitFor(t, "the ticker to refresh the login's grant", func() bool {
+		c, err := cred.Read(auth)
+		return err == nil && c.AccessToken == "tok-refreshed"
+	})
+	posts := token.seen()
+	if len(posts) != 1 || posts[0].refresh != "rt-login" {
+		t.Fatalf("token endpoint saw %+v, want one POST for the login's rt-login", posts)
+	}
+	if _, ok, err := cred.ReadJournal(cred.JournalPath(state)); err != nil || ok {
+		t.Fatalf("journal after the login refreshed: ok=%v err=%v, want stale journal removed", ok, err)
 	}
 }
 

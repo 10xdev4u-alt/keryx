@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The mechanical form of docs/runbook/drill.md: issue #10's four kill points, one
-# negative case that looks like one of them, the positive control, and a refusal
-# that spent nothing (which is where exit 5 comes from).
+# negative case that looks like one of them, the positive control, the refusal
+# rows R and R2 (500 and 500after keep the answered possibly-spent journal), and
+# the served-daemon row S.
 #
 # Every row starts from a fake authority — never `~/.hermes/auth.json` — and a
 # fresh stub on an ephemeral port, so this spends nothing and touches no real
@@ -75,6 +76,11 @@ phase() {
   [ -e "$JOURNAL" ] || { echo none; return; }
   local out
   if out=$(jq -r '.phase' "$JOURNAL" 2>/dev/null); then echo "$out"; else echo corrupt; fi
+}
+jstatus() {
+  [ -e "$JOURNAL" ] || { echo none; return; }
+  local out
+  if out=$(jq -r '.status // "none"' "$JOURNAL" 2>/dev/null); then echo "$out"; else echo corrupt; fi
 }
 posts() { curl -fsS "$PORTAL/drill/state" | jq -r .posts; }
 sfield() { curl -fsS "$PORTAL/drill/state" | jq -r ".$1"; }
@@ -238,17 +244,79 @@ check "4 after boot: .bak still reads absent" absent "$(jq -r '.providers.nous.c
 check "4 after boot: no temp left" 0 "$(temps)"
 
 # ---- R ------------------------------------------------------------------------
-echo "== R: a 500 before the grant is a restart, not a page"
+echo "== R: a 500 keeps its answered journal and refuses the retry without a POST"
 pristine
 F0=$(fp)
 mode 500
 keryx drill refresh --drill --portal-url "$PORTAL" --json >"$D/refusal.json" 2>&1
-check "R exit (restartable)" 5 $?
+check "R exit (retryable classification)" 5 $?
 check "R after refusal: posts" 1 "$(posts)"
 check "R after refusal: epoch" absent "$(epoch)"
 check "R after refusal: fp is still F0" "$F0" "$(fp)"
-check "R after refusal: journal" none "$(phase)"
+check "R after refusal: journal" answered "$(phase)"
+check "R after refusal: journal status" 500 "$(jstatus)"
 check "R after refusal: revoked" false "$(sfield revoked)"
+check "R boot exit (journaled possibly-spent refusal)" 5 "$(boot_exit)"
+check "R boot snapshot journal" answered/500 "$(jq -r .journal "$D/boot.json")"
+check "R after boot: posts" 1 "$(posts)"
+check "R after boot: journal" answered "$(phase)"
+check "R after boot: revoked" false "$(sfield revoked)"
+keryx drill refresh --drill --portal-url "$PORTAL" --json >"$D/second.json" 2>&1
+check "R second refresh exit" 5 $?
+check "R after second refresh: posts" 1 "$(posts)"
+check "R after second refresh: journal" answered "$(phase)"
+check "R after second refresh: revoked" false "$(sfield revoked)"
+# A new login replaces the refresh token; the old journal is stale, not cleared
+# by login itself, and the next refresh discards it and refreshes the new grant.
+printf '{"access_token":"login-access","refresh_token":"login-refresh","token_type":"Bearer","expires_at":"2030-01-01T00:00:00Z"}' \
+  | keryx login --paste >"$D/login.log" 2>&1
+check "R new login exit" 0 $?
+check "R after login: journal still there" answered "$(phase)"
+start_stub
+keryx drill refresh --drill --portal-url "$PORTAL" --json >"$D/after-login.json" 2>&1
+check "R after new login: refresh exit" 0 $?
+check "R after new login: posts (fresh stub)" 1 "$(posts)"
+check "R after new login: journal" none "$(phase)"
+check "R after new login: epoch" 2 "$(epoch)"
+check "R after new login: fp is the stub's" "$(sfield refresh_fp)" "$(fp)"
+check "R after new login: revoked" false "$(sfield revoked)"
+
+# ---- R2 -----------------------------------------------------------------------
+echo "== R2: a 500after spends the token; the kept journal stops the retry revoking it"
+pristine
+F0=$(fp)
+mode 500after
+keryx drill refresh --drill --portal-url "$PORTAL" --json >"$D/refusal-after.json" 2>&1
+check "R2 exit (retryable classification)" 5 $?
+check "R2 after refusal: posts" 1 "$(posts)"
+check "R2 after refusal: epoch" absent "$(epoch)"
+check "R2 after refusal: fp is still F0" "$F0" "$(fp)"
+check "R2 after refusal: journal" answered "$(phase)"
+check "R2 after refusal: journal status" 500 "$(jstatus)"
+check "R2 after refusal: the stub rotated away from F0" true "$([ "$(sfield refresh_fp)" != "$F0" ] && echo true || echo false)"
+check "R2 after refusal: revoked" false "$(sfield revoked)"
+check "R2 boot exit (journaled possibly-spent refusal)" 5 "$(boot_exit)"
+check "R2 boot snapshot journal" answered/500 "$(jq -r .journal "$D/boot.json")"
+check "R2 after boot: posts" 1 "$(posts)"
+check "R2 after boot: journal" answered "$(phase)"
+check "R2 after boot: revoked" false "$(sfield revoked)"
+keryx drill refresh --drill --portal-url "$PORTAL" --json >"$D/second-after.json" 2>&1
+check "R2 second refresh exit" 5 $?
+check "R2 after second refresh: posts" 1 "$(posts)"
+check "R2 after second refresh: journal" answered "$(phase)"
+check "R2 after second refresh: revoked" false "$(sfield revoked)"
+printf '{"access_token":"login-access","refresh_token":"login-refresh","token_type":"Bearer","expires_at":"2030-01-01T00:00:00Z"}' \
+  | keryx login --paste >"$D/login.log" 2>&1
+check "R2 new login exit" 0 $?
+check "R2 after login: journal still there" answered "$(phase)"
+start_stub
+keryx drill refresh --drill --portal-url "$PORTAL" --json >"$D/after-login.json" 2>&1
+check "R2 after new login: refresh exit" 0 $?
+check "R2 after new login: posts (fresh stub)" 1 "$(posts)"
+check "R2 after new login: journal" none "$(phase)"
+check "R2 after new login: epoch" 2 "$(epoch)"
+check "R2 after new login: fp is the stub's" "$(sfield refresh_fp)" "$(fp)"
+check "R2 after new login: revoked" false "$(sfield revoked)"
 
 # ---- S ------------------------------------------------------------------------
 echo "== S: serve --drill stops during an in-flight refresh; the successor resolves the journal"

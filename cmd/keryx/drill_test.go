@@ -334,10 +334,13 @@ func TestDrillNeedsAStateDir(t *testing.T) {
 	})
 }
 
-// TestDrillRefreshOnA500IsRestartable: a refusal that provably spent nothing is
-// a retry, not a page. The authority must not move, and the exit code has to say
-// "restart" rather than "a human decides".
-func TestDrillRefreshOnA500IsRestartable(t *testing.T) {
+// TestDrillRefreshOnA500KeepsPossiblySpentJournal: a 500 before rotation is
+// still durable uncertainty, because the client cannot prove from a status
+// alone that the token was unspent. The drill exits 5, the authority does not
+// move, the answered journal stays, and a second refresh or boot refuses
+// without another POST. A new login replaces the refresh token, makes the old
+// journal stale, and lets the new grant refresh.
+func TestDrillRefreshOnA500KeepsPossiblySpentJournal(t *testing.T) {
 	home, state := drillHome(t, "seed-access", "seed-refresh")
 	s := drill.New()
 	defer s.Close()
@@ -346,7 +349,7 @@ func TestDrillRefreshOnA500IsRestartable(t *testing.T) {
 
 	code, out := runDrillArgs(t, "refresh", "--drill", "--portal-url", s.URL(), "--json")
 	if code != 5 {
-		t.Fatalf("exit = %d, want 5 (restartable, nothing was spent): %q", code, out)
+		t.Fatalf("exit = %d, want 5 (retryable classification): %q", code, out)
 	}
 	if posts := s.Posts(); posts != 1 {
 		t.Fatalf("POSTs = %d, want 1", posts)
@@ -361,8 +364,164 @@ func TestDrillRefreshOnA500IsRestartable(t *testing.T) {
 	if c.RefreshToken != "seed-refresh" || c.EpochSet {
 		t.Fatalf("a 500 changed the authority: refresh=%q epoch_set=%v", c.RefreshToken, c.EpochSet)
 	}
-	if _, err := os.Stat(cred.JournalPath(state)); !os.IsNotExist(err) {
-		t.Fatalf("the journal survived a refusal that does not rotate: %v", err)
+	jpath := cred.JournalPath(state)
+	j, ok, jerr := cred.ReadJournal(jpath)
+	if jerr != nil || !ok || j.Phase != cred.PhaseAnswered || j.Status != 500 || j.RefreshFingerprint != cred.Fingerprint("seed-refresh") {
+		t.Fatalf("journal = %+v ok=%v err=%v, want answered/500 kept", j, ok, jerr)
+	}
+
+	// Immediate retry refuses from the kept journal with zero POSTs.
+	code, out = runDrillArgs(t, "refresh", "--drill", "--portal-url", s.URL(), "--json")
+	if code != 5 {
+		t.Fatalf("second refresh exit = %d, want 5: %q", code, out)
+	}
+	code, out = runDrillArgs(t, "boot", "--json")
+	if code != 5 {
+		t.Fatalf("boot exit = %d, want 5: %q", code, out)
+	}
+	if posts := s.Posts(); posts != 1 {
+		t.Fatalf("POSTs after retry/boot = %d, want 1", posts)
+	}
+	if s.Revoked() {
+		t.Fatal("the chain was revoked on retry/boot of an answered possibly-spent journal")
+	}
+	if j, ok, jerr := cred.ReadJournal(jpath); jerr != nil || !ok || j.Status != 500 {
+		t.Fatalf("journal after retry/boot = %+v ok=%v err=%v, want answered/500 kept", j, ok, jerr)
+	}
+
+	// A new login replaces the grant; its refresh token makes the old journal
+	// stale, so the next refresh proceeds and removes it.
+	if _, err := cred.StoreLogin(authPath(home), state, cred.Credential{
+		AccessToken:  "login-access",
+		RefreshToken: "login-refresh",
+		TokenType:    "Bearer",
+		Scope:        "inference:invoke",
+		ExpiresAt:    time.Now().Add(time.Hour),
+	}, 0, time.Now()); err != nil {
+		t.Fatalf("StoreLogin: %v", err)
+	}
+	s.Seed("login-access", "login-refresh")
+	s.SetMode(drill.Rotate)
+	code, out = runDrillArgs(t, "refresh", "--drill", "--portal-url", s.URL(), "--json")
+	if code != 0 {
+		t.Fatalf("refresh after new login exit = %d, want 0: %q", code, out)
+	}
+	if posts := s.Posts(); posts != 2 {
+		t.Fatalf("POSTs after new login refresh = %d, want 2 (one refusal + one refresh)", posts)
+	}
+	if _, ok, jerr := cred.ReadJournal(jpath); jerr != nil || ok {
+		t.Fatalf("journal after new login refresh: ok=%v err=%v, want stale file removed", ok, jerr)
+	}
+	c, err = cred.Read(authPath(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stubAccess, stubRefresh := s.Tokens()
+	if c.AccessToken != stubAccess || c.RefreshToken != stubRefresh {
+		t.Fatalf("authority after new login refresh = access %q refresh %q, want the stub's pair", c.AccessToken, c.RefreshToken)
+	}
+	if c.Epoch != 2 || !c.EpochSet {
+		t.Fatalf("epoch = %d set=%v, want 2 (login epoch 1 + refresh)", c.Epoch, c.EpochSet)
+	}
+	if s.Revoked() {
+		t.Fatal("the chain was revoked after the new login")
+	}
+}
+
+// TestDrillRefreshOn500AfterKeepsPossiblySpentJournal: 500after rotates and then
+// answers 500. The answered journal must keep the retry from re-POSTing the
+// spent token: the first refresh exits 5, the authority stays at the seed,
+// retry and boot make zero POSTs, the chain is not revoked, and a new login
+// lets the new grant refresh.
+func TestDrillRefreshOn500AfterKeepsPossiblySpentJournal(t *testing.T) {
+	home, state := drillHome(t, "seed-access", "seed-refresh")
+	s := drill.New()
+	defer s.Close()
+	s.Seed("seed-access", "seed-refresh")
+	s.SetMode(drill.Answer500After)
+
+	code, out := runDrillArgs(t, "refresh", "--drill", "--portal-url", s.URL(), "--json")
+	if code != 5 {
+		t.Fatalf("exit = %d, want 5 (retryable classification): %q", code, out)
+	}
+	if posts := s.Posts(); posts != 1 {
+		t.Fatalf("POSTs = %d, want 1", posts)
+	}
+	if s.Revoked() {
+		t.Fatal("the chain was revoked by the first 500after answer")
+	}
+	stubAccess, stubRefresh := s.Tokens()
+	if stubRefresh == "seed-refresh" {
+		t.Fatal("500after did not rotate the stub's chain")
+	}
+	c, err := cred.Read(authPath(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.RefreshToken != "seed-refresh" || c.EpochSet {
+		t.Fatalf("a 500after changed the authority: refresh=%q epoch_set=%v", c.RefreshToken, c.EpochSet)
+	}
+	jpath := cred.JournalPath(state)
+	j, ok, jerr := cred.ReadJournal(jpath)
+	if jerr != nil || !ok || j.Phase != cred.PhaseAnswered || j.Status != 500 || j.RefreshFingerprint != cred.Fingerprint("seed-refresh") {
+		t.Fatalf("journal = %+v ok=%v err=%v, want answered/500 kept", j, ok, jerr)
+	}
+
+	// Immediate retry and boot must not POST the spent seed token again.
+	code, out = runDrillArgs(t, "refresh", "--drill", "--portal-url", s.URL(), "--json")
+	if code != 5 {
+		t.Fatalf("second refresh exit = %d, want 5: %q", code, out)
+	}
+	code, out = runDrillArgs(t, "boot", "--json")
+	if code != 5 {
+		t.Fatalf("boot exit = %d, want 5: %q", code, out)
+	}
+	if posts := s.Posts(); posts != 1 {
+		t.Fatalf("POSTs after retry/boot = %d, want 1 (the spent token was re-POSTed)", posts)
+	}
+	if s.Revoked() {
+		t.Fatal("the chain was revoked: the retry re-POSTed the spent token")
+	}
+	if gotAccess, gotRefresh := s.Tokens(); gotAccess != stubAccess || gotRefresh != stubRefresh {
+		t.Fatalf("the stub chain moved after retry/boot: %q/%q, want %q/%q", gotAccess, gotRefresh, stubAccess, stubRefresh)
+	}
+	if j, ok, jerr := cred.ReadJournal(jpath); jerr != nil || !ok || j.Status != 500 {
+		t.Fatalf("journal after retry/boot = %+v ok=%v err=%v, want answered/500 kept", j, ok, jerr)
+	}
+
+	// A new login replaces the grant; the stale journal is discarded and the
+	// new chain refreshes normally.
+	if _, err := cred.StoreLogin(authPath(home), state, cred.Credential{
+		AccessToken:  "login-access",
+		RefreshToken: "login-refresh",
+		TokenType:    "Bearer",
+		Scope:        "inference:invoke",
+		ExpiresAt:    time.Now().Add(time.Hour),
+	}, 0, time.Now()); err != nil {
+		t.Fatalf("StoreLogin: %v", err)
+	}
+	s.Seed("login-access", "login-refresh")
+	s.SetMode(drill.Rotate)
+	code, out = runDrillArgs(t, "refresh", "--drill", "--portal-url", s.URL(), "--json")
+	if code != 0 {
+		t.Fatalf("refresh after new login exit = %d, want 0: %q", code, out)
+	}
+	if posts := s.Posts(); posts != 2 {
+		t.Fatalf("POSTs after new login refresh = %d, want 2", posts)
+	}
+	if _, ok, jerr := cred.ReadJournal(jpath); jerr != nil || ok {
+		t.Fatalf("journal after new login refresh: ok=%v err=%v, want stale file removed", ok, jerr)
+	}
+	c, err = cred.Read(authPath(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stubAccess, stubRefresh = s.Tokens()
+	if c.AccessToken != stubAccess || c.RefreshToken != stubRefresh {
+		t.Fatalf("authority after new login refresh = access %q refresh %q, want the stub's pair", c.AccessToken, c.RefreshToken)
+	}
+	if s.Revoked() {
+		t.Fatal("the chain was revoked after the new login")
 	}
 }
 

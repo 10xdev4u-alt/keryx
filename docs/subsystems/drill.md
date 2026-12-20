@@ -68,10 +68,16 @@ the whole reason the journal exists. `500after` is the case a proxy in front of 
 and the one `refresh.go` names when it says "retryable" is a bet: a 5xx that arrives after the grant
 was spent.
 
-**A drill on `500after` is expected to fail today.** Keryx unlinks the journal for any non-200
-(`internal/cred/refresh.go:384-391`) and returns `ErrRetryable`, so the next refresh re-posts the
-spent token and the stub revokes the chain. That is the defect the mode exists to show, tracked as
-#36; do not write a #10 case that assumes the journal already covers non-200 answers.
+**Both `500` and `500after` keep their answered journal as durable uncertainty.** Keryx cannot tell
+from a status alone whether the token was spent, so it classifies endpoint 5xx (and unrecognised
+non-2xx) as `ErrRetryable` wrapping `ErrPossiblySpent`, keeps the answered journal, and refuses the
+same grant on the next refresh, boot or 401 without another POST (ADR 0010, issue #36). The chain
+stays unrevoked (`revoked=false`). `500` arrives before rotation and therefore pays a deliberate
+availability cost until the access token expires and a new login replaces the grant (or a peer
+rotation changes the token); `500after` is the case where that refusal prevents the retry from
+re-POSTing a spent token and revoking the chain. `scripts/drill-e2e.sh` rows R and R2 assert both, and
+`cmd/keryx/drill_test.go` drives them in-process. Plain edge-retryable answers and terminal refusals
+keep their previous journal rules: edge unlinks, terminal quarantines and unlinks, challenge keeps.
 
 A generated pair skips any name this chain already spent. A drill seeds from the authority under test,
 and a seed named like the next pair (`drill-refresh-2` while the stub is at generation 1) would

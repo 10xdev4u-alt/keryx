@@ -124,8 +124,12 @@ refresh(why):                          # why = ticker | 401 | force
   journal sent, later disk epoch     -> discard: an accepted refresh rotates, so it never was
   journal sent, same credential      -> unresolved: never POST (re-login changes the token)
   journal answered 200, same epoch+1 -> already applied: repair witness, unlink, no POST
-  journal answered else              -> classify; challenge keeps the journal as CHALLENGE;
-                                         other non-200 unlinks (never outlive a re-login)
+  journal answered non-200, same epoch -> classify:
+      challenge (428 / challenge_required) -> keep answered journal as CHALLENGE, ErrChallenge
+      endpoint 5xx / unrecognised non-2xx -> keep answered journal as durable possibly-spent,
+                                              ErrRetryable + ErrPossiblySpent, no POST
+      terminal                            -> record quarantine (fingerprint+epoch), unlink, sign-in
+      edge retryable (403/428/429 + x-vercel-mitigated) -> unlink, plain ErrRetryable
   disk_rt_fp != rt_fp_seen           -> adopt peer's rotation
   why=="ticker" and >10m left        -> return, nothing stale
   why=="401" and a fresh different access token on the same chain -> retry, no refresh
@@ -133,8 +137,10 @@ refresh(why):                          # why = ticker | 401 | force
   200                       -> journal{answered,200,body,mitigated} durable -> apply -> epoch+=1
   timeout                   -> stay "sent": unknown; serve if unexpired; never re-POST
   non-2xx                   -> classify:
-                               endpoint 5xx / unrecognised -> retryable + possibly-spent (ticker skips);
-                               edge challenge (403/428/429 + x-vercel-mitigated) -> retryable, no spend;
+                               endpoint 5xx / unrecognised non-2xx -> keep answered journal as durable
+                                 possibly-spent; ErrRetryable + ErrPossiblySpent; no auto-repost
+                               edge challenge (403/428/429 + x-vercel-mitigated) -> plain ErrRetryable, no spend,
+                                 unlink journal;
                                terminal -> record quarantine (fingerprint+epoch), unlink, sign-in;
                                428 / challenge_required (non-5xx, no edge header) -> keep answered journal,
                                ErrChallenge (kill criterion)
@@ -146,7 +152,9 @@ already-applied 200 journal it repairs the witness to the authority's epoch; a f
 journal for a later replay. A `sent` journal is
 never re-POSTed; it stops blocking once a re-login or peer rotation replaces its refresh token, or
 once the authority's epoch moves past the epoch the POST was made at (an accepted refresh rotates, so
-the POST provably never was), which is why one failed attempt cannot latch refresh forever. The
+the POST provably never was), which is why one failed attempt cannot latch refresh forever. An
+answered possibly-spent journal follows the same stale/superseded rules and is also never re-POSTed
+while it remains (see below). The
 derived row is repaired from the authority. `~/.local/state/keryx/credential-epoch` records the last
 epoch this process applied: it moves forward within a chain and is replaced when the chain changes,
 so a restored `auth.json.bak` is refused even when no journal survives. The witness names the
@@ -176,9 +184,58 @@ forensics. A failed quarantine write does not unlink the answered journal: the j
 durable record and replay reclassifies and records it later. A successful `StoreLogin` removes the
 file; if removal itself fails, `StoreLogin` returns `ErrStoredQuarantined` together with the stored
 credential rather than reporting a clean login. An unreadable quarantine is
-`ErrQuarantineUnreadable` and refuses refresh, replay and serving rather than guessing; a
-5xx-after-spend `ErrPossiblySpent` is not a terminal refusal and stays the ticker's local guard, with
-its ambiguity tracked in #36.
+`ErrQuarantineUnreadable` and refuses refresh, replay and serving rather than guessing. A 5xx or
+unrecognised non-2xx answer is not a terminal refusal and is not quarantined; it keeps its answered
+journal as durable possibly-spent uncertainty, described next.
+
+## Durable possibly-spent uncertainty (ADR 0010)
+
+A refresh POST can spend the single-use refresh token and then receive an endpoint 5xx or an
+unrecognised non-2xx answer (a proxy or HTML error after the portal rotated is the motivating case,
+`500after` in the stub). The status alone cannot distinguish "refused before the spend" from "spent,
+then the answer failed", and re-POSTing a spent token returns `refresh_token_reused` and revokes the
+chain. The choice for issue #36 is durable safety over availability: a possibly-spent non-2xx
+answer is answered uncertainty, never auto-reposted for the same grant.
+
+- `terminalOrRetryable` classifies endpoint 5xx and unrecognised non-2xx as `ErrRetryable` wrapping
+  `ErrPossiblySpent`. Edge-mitigated 403/428/429 stays plain `ErrRetryable` (the edge spent
+  nothing); 428/`challenge_required` stays `ErrChallenge`; terminal stays `ErrTerminal`.
+- `redeem` keeps the answered journal when the classification wraps `ErrPossiblySpent`, exactly as
+  it does for `ErrChallenge`. Terminal still records quarantine then removes; plain retryable
+  (edge and other non-possibly-spent 4xx) still removes.
+- `resolveJournalLocked` on an answered non-200 journal keeps the journal and returns the
+  classification for `ErrPossiblySpent` with no POST, no removal and no quarantine. `Refresh` and
+  `Replay` therefore refuse the same grant while the journal remains. Stale or superseded journals
+  keep the existing discard rules: a different refresh-token fingerprint (new login or peer
+  rotation) or an authority epoch later than the journal's removes the file, so a new login or a
+  peer rotation clears the state naturally. `Refresh` binds the refusal to the judged grant's
+  fingerprint (`RejectedFingerprint`).
+- The serve ticker's existing `RejectedFingerprint` suppression is now durable across restarts
+  because the journal stays on disk: on boot or on its next tick `Refresh` refuses through the
+  journal without a POST, the skip is bound to the refresh-token fingerprint, and a changed
+  refresh token clears it. The demand-driven 401 path refuses through the same journal with zero
+  POSTs; it no longer auto-retries an answered possibly-spent grant. The edge-retryable path remains
+  plain retryable.
+- Serve boot treats `Replay`'s `ErrPossiblySpent` as nonfatal like `ErrUnknownOutcome`: it logs that
+  the on-disk token will be served and nothing re-posts, returns 0, and keeps serving the unexpired
+  access token. The answered journal remains on disk. Once the access token is expired,
+  `diskCredential.AccessToken` calls `journalForbidsRefresh`, which refuses a matching answered
+  possibly-spent journal (same fingerprint, same epoch or no epoch; not stale, superseded or ahead)
+  with an error wrapping `ErrUnknownOutcome` and never echoing the answer body. The request gets
+  `503 credential_unavailable` instead of inviting a 401 refresh. A journal ahead of the authority
+  is still the resolver's `ErrEpochRegressed`; a later authority epoch or a different fingerprint
+  lets the expired token through.
+- Status reports a matching answered non-200 journal classified `ErrPossiblySpent` as `UNKNOWN`
+  with reason `journal_possibly_spent` (exit 2), with action copy that says the last refresh may
+  have spent the token, not to retry, that a valid access token still serves, and to run
+  `keryx login` after it expires or when ready. The six-state vocabulary and its goldens are
+  unchanged; plain edge-retryable answers and stale/superseded journals do not set state.
+- The availability cost is deliberate: a possibly-spent answer that arrived before the spend (5xx
+  or unrecognised non-2xx) also parks proactive and demand-driven refresh for that grant until the
+  access token expires and a human runs
+  `keryx login`, or a peer rotates the grant. A new login changes the refresh token and clears the
+  stale journal; `keryx login` itself does not touch the journal. [ADR 0010](../adr/0010-possibly-spent-answered-journal.md)
+  records the tradeoff and the rejected alternatives.
 
 ## The drill seam, and the two commands that drive it
 
@@ -236,15 +293,17 @@ the file and Replay unlinks it first.
 Both print fingerprints and an epoch, never a token, because the output goes into a run log. Exit codes
 follow [PLAN.md §7](../plan/PLAN.md): 0 done, 2 a human decides (`ErrUnknownOutcome`, `ErrAbsent`, a
 terminal refusal), 5 another owner holds the lock or the portal answered without a grant
-(`ErrRetryable`). Exit 5 does **not** by itself mean the token was unspent: a `500` **after** the portal
-rotated answers `ErrRetryable` too, and that case is [#36](https://github.com/10xdev4u-alt/keryx/issues/36),
-where a restart re-POSTs a spent token. A 5xx or an unrecognised non-2xx from the endpoint also wraps
-`ErrPossiblySpent` and carries the refused grant's fingerprint (`RejectedFingerprint`), so the serve
-ticker does not re-POST that grant automatically; the demand-driven 401 path is unchanged until #36
-is resolved. Terminal refusals are quarantined durably as described above. Row R's `500` arrives
-before rotation, so that row is safe; the code cannot know for a status alone. A journal from a
-crashed run is 2, not 5: the drill cannot see a peer, and a live refresh and a dead one leave the same
-file.
+(`ErrRetryable`, including `ErrPossiblySpent`). Exit 5 does **not** by itself mean the token was
+unspent: a `500` before rotation and a `500after` that arrived after the portal rotated both answer
+with `ErrRetryable` wrapping `ErrPossiblySpent`. The answered journal is kept as durable uncertainty,
+so a second `drill refresh`, `drill boot` or `Replay` refuses the same grant with no POST (exit 5
+from the drill, boot 0 for serve); a new login or peer rotation changes the refresh token and makes
+the old journal stale, so the new grant refreshes normally. The refused grant's fingerprint travels
+as `RejectedFingerprint` for the serve ticker, and status reports `UNKNOWN journal_possibly_spent`
+while the journal matches. Terminal refusals are quarantined durably as described above. Rows R and
+R2 of the drill script assert this for `500` and `500after`; the code cannot know from a status alone
+whether the token was spent, so both pay the same refusal. A journal from a crashed `sent` run is 2,
+not 5: the drill cannot see a peer, and a live refresh and a dead one leave the same file.
 
 ## Login
 
@@ -377,8 +436,13 @@ stub.
 - A grant with no usable expiry, or a scope without `inference:invoke`, is refused.
 - A terminal refusal is quarantined across restarts; a restored older authority of the same chain
   and an unreadable quarantine both refuse to POST; a new login clears it.
-- A ticker-refused 5xx (`ErrPossiblySpent`) is not re-posted automatically while the refresh token
-  is unchanged; a grant change clears the local skip.
+- A possibly-spent answered 5xx or unrecognised non-2xx journal is durable across restarts: Refresh,
+  Replay, the 401 path and the ticker refuse the same grant with zero POSTs; a grant change (new login
+  or peer rotation) or a later authority epoch discards the stale journal, and a pre-spend 5xx pays
+  the same availability cost as a post-spend one.
+- Status reports a matching answered possibly-spent journal as `UNKNOWN journal_possibly_spent` (exit
+  2); serve boots on it, serves only the unexpired access token, and returns 503 for an expired token
+  with zero POSTs.
 - A dead writer's authority temp is swept before the next temp; a live, foreign-namespace, or
   otherwise unprovable writer's temp is never swept; a sweep failure never blocks a write.
 - A login replacing the grant between a token read and its 401 causes no retry and zero POSTs,
@@ -397,9 +461,13 @@ stub.
 `challenge_required` error code on a non-5xx answer is `ErrChallenge`, the plan's kill criterion.
 While 5xx is classified retryable before its body is read, and an edge-mitigated 403/428/429 is
 classified retryable before its status or body is read (the edge refused before the grant was
-touched). `ErrChallenge` is neither retryable nor a dead grant: the answered journal is kept as the
-durable `CHALLENGE` state (status reports it and no later refresh or replay POSTs again) until a
-human acts, and boot exits 2 naming the browser challenge.
+touched). Endpoint 5xx and unrecognised non-2xx wrap `ErrPossiblySpent` as well as `ErrRetryable`; the
+answered journal is kept as durable possibly-spent uncertainty (status reports it and no later
+refresh or replay POSTs again for the same grant) until a new login or peer rotation changes the
+refresh token or the authority's later epoch supersedes it. `ErrChallenge` is neither retryable nor a
+dead grant: the answered journal is kept as the durable `CHALLENGE` state (status reports it and no
+later refresh or replay POSTs again) until a human acts, and boot exits 2 naming the browser
+challenge. Terminal refusals are quarantined; plain edge-retryable answers keep no journal.
 
 ## What this subsystem must never do
 
@@ -408,6 +476,8 @@ never will be). Retry a terminal code. Refresh on a status read. Treat a missing
 credential. Write when the authority does not parse. Treat a reset or timeout as "not sent". Send a
 drill refresh to a portal that is not loopback, or from a state directory that is not throwaway.
 Replay a 401 under a different login chain, or adopt a changed token whose chain is unknown.
+Re-POST a possibly-spent refresh token for the same grant after a 5xx or unrecognised non-2xx answer;
+the journal is durable uncertainty until a new login or peer rotation replaces the grant.
 
 ## Open window, stated honestly
 
