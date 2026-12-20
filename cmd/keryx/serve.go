@@ -462,6 +462,14 @@ func boot(r *cred.Refresher, logger *log.Logger, errOut io.Writer) int {
 		logger.Printf("boot: %v", err)
 		logger.Printf("boot: serving the on-disk token; a refresh POST may already have happened, so nothing will re-post")
 		return 0
+	case errors.Is(err, cred.ErrPossiblySpent):
+		// An answered 5xx or unrecognised non-2xx is durable uncertainty, not
+		// a failed boot: the on-disk access token may still work, and the
+		// answered journal left in place makes every refresh refuse without
+		// re-posting. The token source turns an expired token into a 503.
+		logger.Printf("boot: %v", err)
+		logger.Printf("boot: serving the on-disk token; the last refresh may have spent it, so nothing will re-post")
+		return 0
 	case errors.Is(err, cred.ErrLocked), errors.Is(err, cred.ErrLockReplaced), errors.Is(err, cred.ErrRetryable):
 		logger.Printf("boot: %v", err)
 		logger.Printf("boot: another owner is refreshing; restarting is safe")
@@ -560,13 +568,13 @@ var errTickerClosed = errors.New("ticker refresh refused: shutting down")
 //
 // A ticker refusal that names a grant — ErrTerminal or ErrPossiblySpent (a 5xx
 // or unrecognised non-2xx after the POST) — is not re-POSTed automatically for
-// that refresh-token fingerprint. The skip is bound to the fingerprint cred
-// reports from under its lock and clears only when a successful read shows the
-// authority carries a different refresh token (a new login or peer rotation).
-// It is in-memory for this process only, and the 401 path does not consult it:
-// a restart forgets it, and durable quarantine covering both paths (including a
-// misclassification bound) is #56. When a stop is requested, a ready tick is
-// dropped rather than admitted.
+// that refresh-token fingerprint. Terminal refusals are quarantined on disk;
+// possibly-spent answers keep their answered journal on disk, so the suppression
+// survives a restart and the 401 path refuses through the journal too. The skip
+// is bound to the fingerprint cred reports from under its lock and clears only
+// when a successful read shows the authority carries a different refresh token
+// (a new login or peer rotation), which also makes the journal stale. When a
+// stop is requested, a ready tick is dropped rather than admitted.
 func (d *diskCredential) ticker(ctx context.Context, every time.Duration, logger *log.Logger) {
 	if every <= 0 {
 		every = tickerEvery
@@ -715,24 +723,17 @@ func (b *refreshes) wait(limit time.Duration) bool {
 }
 
 // journalForbidsRefresh returns the refusal an expired token earns, or nil when
-// the journal does not block a refresh. It reports the one journal state that
-// blocks a POST for this credential: a sent phase for the same refresh-token
-// chain. A journal for another chain describes a session that has ended, and
-// Refresh discards it.
+// the journal does not block a refresh. It reports the two journal states that
+// block a POST for this credential: a sent phase, and an answered possibly-spent
+// answer (a 5xx or unrecognised non-2xx that did not rule out a spent token),
+// both only for the same refresh-token chain. A journal for another chain
+// describes a session that has ended, and Refresh discards it.
 func (d *diskCredential) journalForbidsRefresh(c cred.Credential) error {
 	j, ok, err := cred.ReadJournal(cred.JournalPath(d.stateDir))
 	if err != nil || !ok {
 		return nil
 	}
-	if j.Phase != cred.PhaseSent || j.RefreshFingerprint != cred.Fingerprint(c.RefreshToken) {
-		return nil
-	}
-	// Mirror resolveJournalLocked's discard branch: the authority is at a later
-	// epoch than this sent journal with the same refresh token, so a newer
-	// answer has already been applied and the older journal is obsolete; there
-	// is nothing to protect and the token is good to serve. Latching here would
-	// turn a healthy credential into a permanent 503.
-	if c.EpochSet && c.Epoch > j.Epoch {
+	if j.RefreshFingerprint != cred.Fingerprint(c.RefreshToken) {
 		return nil
 	}
 	// A journal ahead of the authority is the resolver's restore refusal; name
@@ -740,5 +741,24 @@ func (d *diskCredential) journalForbidsRefresh(c cred.Credential) error {
 	if c.EpochSet && c.Epoch < j.Epoch {
 		return fmt.Errorf("%w: the authority carries epoch %d but the refresh journal was sent at epoch %d; a backup or snapshot may have been restored", cred.ErrEpochRegressed, c.Epoch, j.Epoch)
 	}
-	return fmt.Errorf("%w: the access token expired with a refresh journal unresolved; a re-post could redeem it twice", cred.ErrUnknownOutcome)
+	// Mirror resolveJournalLocked's discard branch: the authority is at a later
+	// epoch than this journal with the same refresh token, so a newer answer has
+	// already been applied and the older journal is obsolete; there is nothing
+	// to protect and the token is good to serve. Latching here would turn a
+	// healthy credential into a permanent 503.
+	if c.EpochSet && c.Epoch > j.Epoch {
+		return nil
+	}
+	switch j.Phase {
+	case cred.PhaseSent:
+		return fmt.Errorf("%w: the access token expired with a refresh journal unresolved; a re-post could redeem it twice", cred.ErrUnknownOutcome)
+	case cred.PhaseAnswered:
+		if cred.JournalPossiblySpent(j) {
+			// The same classification redeem and resolveJournalLocked use:
+			// answered 5xx or unrecognised non-2xx is durable uncertainty.
+			// Refuse safely, without echoing the answer body.
+			return fmt.Errorf("%w: the access token expired after a refresh answer that did not rule out a spent token; a re-post could redeem it twice", cred.ErrUnknownOutcome)
+		}
+	}
+	return nil
 }

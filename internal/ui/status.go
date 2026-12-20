@@ -190,6 +190,8 @@ func unknownActionText(s cred.StatusSnapshot) string {
 			return t(keyActionUnknownSent, deadline)
 		}
 		return t(keyActionUnknownExpired)
+	case cred.ReasonJournalPossiblySpent:
+		return t(keyActionUnknownPossiblySpent)
 	case cred.ReasonAuthorityAbsent:
 		return t(keyActionUnknownAbsent)
 	case cred.ReasonAuthorityUnreadable:

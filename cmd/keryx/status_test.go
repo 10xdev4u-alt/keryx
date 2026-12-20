@@ -178,6 +178,24 @@ func TestStatusStatesAndExitCodes(t *testing.T) {
 			wantReason: string(cred.ReasonJournalSent),
 		},
 		{
+			name: "unknown possibly spent",
+			setup: func(t *testing.T, auth, state string) {
+				writeStatusAuthorityCmd(t, auth, "access-secret", refresh, now.Add(time.Hour), 7)
+				writeStatusJournalCmd(t, state, cred.Journal{
+					Phase:              cred.PhaseAnswered,
+					Epoch:              7,
+					SentAt:             now,
+					AnsweredAt:         now,
+					RefreshFingerprint: cred.Fingerprint(refresh),
+					Status:             500,
+					Body:               `{}`,
+				})
+			},
+			wantExit:   2,
+			wantState:  "UNKNOWN",
+			wantReason: string(cred.ReasonJournalPossiblySpent),
+		},
+		{
 			name: "quarantined",
 			setup: func(t *testing.T, auth, state string) {
 				writeStatusAuthorityCmd(t, auth, "access-secret", refresh, now.Add(time.Hour), 7)

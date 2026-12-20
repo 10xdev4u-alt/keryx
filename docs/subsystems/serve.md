@@ -51,7 +51,7 @@ token and return `401` for a stale bearer, which is what drives the refresh path
 | 3 | read the authority once | exit 2, `run keryx login` |
 | 4 | `cred.ProveExclusion` on `auth.lock` | exit 4 for a filesystem without working `flock`; exit 5 while a peer refreshes |
 | 5 | require a portal URL | exit 4 when `serveOptions.portal` is nil; a refresh would have nowhere safe to POST |
-| 6 | `Replay()` the journal | exit 2 for a state a human must decide, including `cred.ErrWitnessUnreadable` when `<state-dir>/credential-epoch` cannot be read or parsed, `cred.ErrQuarantineUnreadable`, or `cred.ErrTerminal` when `<state-dir>/credential-quarantine.json` quarantines the current grant; exit 5 for a peer's lock |
+| 6 | `Replay()` the journal | exit 2 for a state a human must decide, including `cred.ErrWitnessUnreadable` when `<state-dir>/credential-epoch` cannot be read or parsed, `cred.ErrQuarantineUnreadable`, or `cred.ErrTerminal` when `<state-dir>/credential-quarantine.json` quarantines the current grant; `cred.ErrUnknownOutcome` and `cred.ErrPossiblySpent` are nonfatal (log, serve the on-disk token, exit 0); exit 5 for a peer's lock |
 | 7 | bind `--addr` | exit 3 when the port is in use; otherwise 4 |
 | 8 | build the handler with the **bound** address | exit 4 |
 | 9 | serve until SIGINT/SIGTERM | exit 0 |
@@ -64,10 +64,12 @@ exist yet.
 
 An unreadable witness (`cred.ErrWitnessUnreadable`) refuses startup: serve does not open the port
 and exits 2, naming the witness and `docs/runbook/login.md`. This is deliberately distinct from a
-sent journal (`cred.ErrUnknownOutcome`), where boot logs the unknown outcome and serves the
-unexpired on-disk token. A quarantine that names the current grant (`cred.ErrTerminal` from
-`Replay`) or a quarantine that cannot be read (`cred.ErrQuarantineUnreadable`) also exits 2 before
-the port opens: the portal already rejected this grant, and a login is the only repair.
+sent journal (`cred.ErrUnknownOutcome`) and an answered possibly-spent journal
+(`cred.ErrPossiblySpent`), where boot logs the refusal and serves the unexpired on-disk token without
+re-posting; once that token expires the request path returns 503. A quarantine that names the current
+grant (`cred.ErrTerminal` from `Replay`) or a quarantine that cannot be read
+(`cred.ErrQuarantineUnreadable`) also exits 2 before the port opens: the portal already rejected this
+grant, and a login is the only repair.
 
 The handler is built from `ln.Addr()`, never from the configured string: `--addr 127.0.0.1:0` has no
 port until the kernel picks one, and the Host gate compares against the port that was actually bound.
@@ -99,13 +101,17 @@ returns is exactly what the proxy forwards. The returned `proxy.Token` also carr
 
 A read failure is the proxy's `503 credential_unavailable`; the daemon log carries the reason, and the
 client body points at the runbook. An expired token is **not** refused here: the portal will answer
-`401`, and the 401 path refreshes. The exceptions are the unknown journal below and a grant
-quarantined after a terminal refusal: `AccessToken` checks `cred.CheckQuarantine` on every request, so
-while the daemon is running a quarantined grant returns `503 credential_unavailable` without touching
-the upstream or POSTing again. A restart refuses at boot with exit 2 (below) instead of binding.
-The quarantine check is unconditional: it stops serving a quarantined grant immediately even if its
-access token is still unexpired, because an unexpired bearer would otherwise let requests reach the
-401 path and re-POST the rejected grant. A login replaces the grant and clears the quarantine.
+`401`, and the 401 path refreshes. The exceptions are the unknown/possibly-spent journal below and a
+grant quarantined after a terminal refusal: `AccessToken` checks `cred.CheckQuarantine` on every
+request, so while the daemon is running a quarantined grant returns `503 credential_unavailable`
+without touching the upstream or POSTing again. A restart refuses at boot with exit 2 (below) instead
+of binding. The quarantine check is unconditional: it stops serving a quarantined grant immediately
+even if its access token is still unexpired, because an unexpired bearer would otherwise let requests
+reach the 401 path and re-POST the rejected grant. A login replaces the grant and clears the
+quarantine. A matching answered possibly-spent journal is checked once the token is expired: it
+returns `503 credential_unavailable` with an `ErrUnknownOutcome` refusal naming the state safely (no
+answer body), so an expired token cannot invite a 401 refresh; while the token is unexpired it is
+served and an upstream 401 reaches `Refresh`, which refuses through the same journal with zero POSTs.
 
 Refresh POSTs go to the credential portal, not the inference upstream. In production `serve` sets
 `Refresher.PortalURL` from `defaultPortalURL` in `cmd/keryx/login.go`
@@ -148,36 +154,48 @@ fingerprint. Terminal refusals are durable: cred records `credential-quarantine.
 `Refresher.Refresh`, `Replay` and serve's `AccessToken` refuse that grant across restarts and on the
 401 path until a login replaces it (see `docs/subsystems/credential.md`). The quarantine has no
 automatic time bound, so a terminal refusal misclassified from an ambiguous answer costs a login
-before proactive refresh or serving resumes for that chain. `ErrPossiblySpent` (a 5xx
-or unrecognised non-2xx after the POST, which also wraps `ErrRetryable` and may have consumed the
-single-use token) is suppressed by the ticker in memory, bound to the fingerprint cred reports from
-under `auth.lock`, until a successful read shows a different refresh token; it stays suppressed while
-the authority is unreadable. The 401 path's retry after that ambiguous answer remains #36, and until
-it is resolved the ticker does not make that retry automatic.
+before proactive refresh or serving resumes for that chain. `ErrPossiblySpent` (a 5xx or unrecognised
+non-2xx after the POST, which also wraps `ErrRetryable` and may have consumed the single-use token) is
+now durable too: `redeem` keeps its answered journal and `resolveJournalLocked` refuses the same grant
+with no POST, so the ticker's in-memory skip is backed by the journal across restarts, the 401 path
+refuses through the same journal, and the ticker logs once per streak while the refresh token is
+unchanged. The skip clears when the authority carries a different refresh token (a new login or peer
+rotation), which also makes the journal stale; a later authority epoch supersedes it. A ticker that
+boots on a possibly-spent journal serves the unexpired access token and never POSTs; after expiry the
+token source answers 503.
 
 Shutdown cancels the ticker with the same context that stops the server; a tick that wakes after
 cancellation is dropped before it can start a refresh, and an idle ticker does not delay a stop. A
 tick whose refresh is already in flight is counted by `refreshes` and waited for like a 401 refresh.
 
-## An unknown journal
+## A journal that forbids refresh
 
 A `sent` journal for this credential's refresh chain means a POST may have been received and not
-answered. Boot keeps it, reports it, and serves the on-disk token if it is still valid. Nothing
-re-posts, on boot or on a 401.
+answered. An answered non-200 journal whose answer did not rule out a spent token (endpoint 5xx or
+unrecognised non-2xx; ADR 0010) is the durable possibly-spent state. Boot keeps either journal,
+reports it, and serves the on-disk token if it is still valid. Nothing re-posts, on boot, on the
+ticker, or on a 401.
 
 Once that token expires the daemon has nothing it may send and must not buy a refresh: the request
 gets `503 credential_unavailable`, with the runbook in the body. The check is per request, not a flag
 latched at boot: a peer rotation discards the journal while the process runs, and a latched
 "unknown" would keep answering `503` after the state healed.
 
-`journalForbidsRefresh` mirrors the epoch rule in `resolveJournalLocked` (`internal/cred/refresh.go`):
-a `sent` journal for the same refresh-token fingerprint at an older epoch than the authority's
-`credential_epoch` is discarded, because a newer answer was applied at the later epoch without
-rotating the refresh token, so the older sent journal is obsolete (a failed answered-journal write
-after a successful POST leaves exactly this state). The expired token is then served. At the same
-epoch, when the authority carries no epoch, or when the journal is ahead of the authority (the
-resolver's restore refusal, reported as `cred.ErrEpochRegressed`), the `503` refusal stands. A journal
-for a different fingerprint describes a chain that has ended and does not block the new credential.
+`journalForbidsRefresh` mirrors `resolveJournalLocked` (`internal/cred/refresh.go`):
+
+- a journal for a different refresh-token fingerprint describes a chain that has ended (a new login
+  or peer rotation) and does not block the new credential;
+- a journal ahead of the authority is the resolver's restore refusal, reported as
+  `cred.ErrEpochRegressed`;
+- a journal the authority's later epoch has superseded is obsolete and does not block: a newer answer
+  was applied at the later epoch without rotating the refresh token, so the older record is discarded
+  and the token is served;
+- at the same epoch (or when the authority carries no epoch), a matching `sent` journal blocks, and a
+  matching answered journal classified possibly spent
+  (`cred.JournalPossiblySpent` — the same pure classifier redeem and the resolver use) blocks with an
+  `ErrUnknownOutcome` refusal that names the state and never echoes the answer body. An answered 200
+  journal is left for the 401 path to replay, and plain edge-retryable or terminal/challenge answers
+  do not use this check; the resolver handles them when a refresh runs.
 
 ## Shutdown
 
@@ -210,7 +228,7 @@ client that opens a connection and stalls the request line.
 | Exit | Meaning |
 |---|---|
 | `0` | stopped by a signal |
-| `2` | no credential, an unreadable authority, an unreadable credential witness, an unreadable quarantine, a quarantined grant, a terminal refusal, an epoch regression, or a journal a human must resolve |
+| `2` | no credential, an unreadable authority, an unreadable credential witness, an unreadable quarantine, a quarantined grant, a terminal refusal, an epoch regression, a browser challenge, or a corrupt journal |
 | `3` | another keryx owns the state directory, or the port is already in use |
 | `4` | a non-loopback `--addr`, a `--portal-url` without `--drill`, an unsafe drill portal or sandbox, a filesystem without working `flock`, a missing portal URL, or a failed bind |
 | `5` | the authority lock was contended at boot, or the listener failed after it started |
@@ -232,10 +250,16 @@ not burn the restart budget, which is why `RestartPreventExitStatus=2` exists in
 - The bound port, not `--addr 127.0.0.1:0`, is what the Host gate accepts.
 - The authority is read on every request, so a peer rewrite is served immediately and nothing is
   redeemed.
-- An `answered` journal is applied before the port opens and the file is gone afterwards; a `sent`
-  journal is kept and never re-POSTed.
+- An `answered` 200 journal is applied before the port opens and the file is gone afterwards; a `sent`
+  journal and an answered possibly-spent journal are kept and never re-POSTed.
+- An answered possibly-spent (5xx/unrecognised) journal lets boot serve the unexpired access token
+  with exit 0 and zero POSTs, and is kept; once the access token is expired the request is 503 with
+  zero upstream or token POSTs; an upstream 401 while unexpired reaches `Refresh`, which refuses
+  through the journal with zero POSTs and returns the original 401.
 - A client disconnect during a refresh still completes the refresh and writes the new authority.
-- An expired token with a `sent` journal is `503`, and the upstream sees no request at all.
+- An expired token with a `sent` or matching answered possibly-spent journal is `503`, and the
+  upstream sees no request at all; an edge-retryable, answered 200 or stale/superseded journal does
+  not use that block.
 - An expired token with a `sent` journal at an older epoch than the authority's is served, while the
   same epoch stays `503`; a journal for another chain does not block, and a journal ahead of the
   authority is reported as a restore refusal.
@@ -259,9 +283,11 @@ not burn the restart budget, which is why `RestartPreventExitStatus=2` exists in
 - A credential inside the ten-minute window is refreshed by the ticker before any request; a fresh
   credential is left alone.
 - A lock-contended or edge-retryable ticker failure logs once per streak and retries while requests
-  keep being answered. A terminal or possibly-spent ticker refusal is not re-posted for that grant
-  until the refresh token changes, including across an unreadable authority and a new grant whose
-  refusal has the same text.
+  keep being answered. A terminal refusal is quarantined and is not re-posted for that grant until the
+  refresh token changes. A possibly-spent answered 5xx/unrecognised refusal keeps its journal across
+  restarts: the ticker and 401 path make zero POSTs for that grant until a new login or peer rotation
+  changes the refresh token, including across an unreadable authority and a new grant whose refusal
+  has the same text.
 - Shutdown cancels an hour-long ticker promptly (the goroutine is observed gone), and a ticker
   refresh already in flight is waited for like a 401 refresh.
 - A terminal refusal during serving quarantines the grant: the next request is 503 with no upstream

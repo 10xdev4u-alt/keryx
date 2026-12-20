@@ -38,6 +38,7 @@ type StatusReason string
 const (
 	ReasonNone                 StatusReason = ""
 	ReasonJournalSent          StatusReason = "journal_sent"
+	ReasonJournalPossiblySpent StatusReason = "journal_possibly_spent"
 	ReasonJournalCorrupt       StatusReason = "journal_corrupt"
 	ReasonJournalUnreplayable  StatusReason = "journal_unreplayable"
 	ReasonAuthorityAbsent      StatusReason = "authority_absent"
@@ -116,7 +117,8 @@ type StatusSnapshot struct {
 //	journal ahead of authority            -> REGRESSED
 //	matching sent journal                 -> UNKNOWN (outranks EXPIRING)
 //	matching answered non-200             -> classify: challenge -> CHALLENGE;
-//	                                         terminal (quarantine write failed) -> QUARANTINED
+//	                                         terminal (quarantine write failed) -> QUARANTINED;
+//	                                         possibly spent -> UNKNOWN journal_possibly_spent
 //	matching unapplied answered 200       -> validate body; failure -> UNKNOWN journal_unreplayable
 //	exp - now < 10m                       -> EXPIRING; else OK
 //
@@ -285,8 +287,10 @@ func readStatusLocked(authPath, stateDir string, now time.Time) StatusSnapshot {
 				// read the same classification the refresher uses. A challenge
 				// (428 / challenge_required, no 403/428/429 edge header) is
 				// durable CHALLENGE; a terminal refusal whose quarantine write
-				// failed kept its journal and is QUARANTINED; retryable answers
-				// do not change the state on disk.
+				// failed kept its journal and is QUARANTINED; a possibly-spent
+				// 5xx or unrecognised non-2xx journal is the durable
+				// possibly-spent state and reports UNKNOWN; plain retryable
+				// edge answers do not change the state on disk.
 				class := terminalOrRetryable(j.Status, j.Mitigated, []byte(j.Body))
 				switch {
 				case errors.Is(class, ErrChallenge):
@@ -294,6 +298,10 @@ func readStatusLocked(authPath, stateDir string, now time.Time) StatusSnapshot {
 					return snap
 				case errors.Is(class, ErrTerminal):
 					snap.State = StateQuarantined
+					return snap
+				case errors.Is(class, ErrPossiblySpent):
+					snap.State = StateUnknown
+					snap.Reason = ReasonJournalPossiblySpent
 					return snap
 				}
 				break

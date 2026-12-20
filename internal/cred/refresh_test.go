@@ -746,21 +746,23 @@ func TestAnswerWithoutRefreshTokenKeepsTheOldOne(t *testing.T) {
 
 func TestFailureClassification(t *testing.T) {
 	for name, tc := range map[string]struct {
-		status int
-		header map[string]string
-		body   string
-		want   error
+		status      int
+		header      map[string]string
+		body        string
+		want        error
+		possibly    bool
+		keepJournal bool
 	}{
-		"server error":                 {500, nil, `{}`, ErrRetryable},
-		"server error, challenge body": {500, nil, `{"error":"challenge_required"}`, ErrRetryable},
-		"edge challenge":               {403, map[string]string{"x-vercel-mitigated": "deny"}, ``, ErrRetryable},
-		"edge challenge on 429":        {429, map[string]string{"x-vercel-mitigated": "challenge"}, ``, ErrRetryable},
-		"edge challenge on 428":        {428, map[string]string{"x-vercel-mitigated": "challenge"}, ``, ErrRetryable},
-		"invalid_grant":                {400, nil, `{"error":"invalid_grant","error_description":"expired"}`, ErrTerminal},
-		"reused":                       {400, nil, `{"error":"refresh_token_reused"}`, ErrTerminal},
-		"unauthorized no code":         {401, nil, ``, ErrTerminal},
-		"reuse in description":         {400, nil, `{"error":"invalid_request","error_description":"Refresh token reuse detected"}`, ErrTerminal},
-		"gateway body, no error":       {404, nil, `<html>not found</html>`, ErrRetryable},
+		"server error":                 {500, nil, `{}`, ErrRetryable, true, true},
+		"server error, challenge body": {500, nil, `{"error":"challenge_required"}`, ErrRetryable, true, true},
+		"edge challenge":               {403, map[string]string{"x-vercel-mitigated": "deny"}, ``, ErrRetryable, false, false},
+		"edge challenge on 429":        {429, map[string]string{"x-vercel-mitigated": "challenge"}, ``, ErrRetryable, false, false},
+		"edge challenge on 428":        {428, map[string]string{"x-vercel-mitigated": "challenge"}, ``, ErrRetryable, false, false},
+		"invalid_grant":                {400, nil, `{"error":"invalid_grant","error_description":"expired"}`, ErrTerminal, false, false},
+		"reused":                       {400, nil, `{"error":"refresh_token_reused"}`, ErrTerminal, false, false},
+		"unauthorized no code":         {401, nil, ``, ErrTerminal, false, false},
+		"reuse in description":         {400, nil, `{"error":"invalid_request","error_description":"Refresh token reuse detected"}`, ErrTerminal, false, false},
+		"gateway body, no error":       {404, nil, `<html>not found</html>`, ErrRetryable, true, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -781,6 +783,9 @@ func TestFailureClassification(t *testing.T) {
 			if !errors.Is(err, tc.want) {
 				t.Fatalf("err = %v, want %v", err, tc.want)
 			}
+			if got := errors.Is(err, ErrPossiblySpent); got != tc.possibly {
+				t.Fatalf("err = %v, possiblySpent=%v want %v", err, got, tc.possibly)
+			}
 			after, err := os.ReadFile(auth)
 			if err != nil {
 				t.Fatal(err)
@@ -788,14 +793,221 @@ func TestFailureClassification(t *testing.T) {
 			if string(after) != string(before) {
 				t.Fatal("a failed refresh changed the authority")
 			}
-			// The classification is what survives, not the journal, for every
-			// row here: a terminal or retryable rejection unlinks so it cannot
-			// outlive the sign-in that fixed it. A challenge row is different:
-			// it keeps the journal as CHALLENGE (TestChallenge428IsDurableAndNotRetryable).
-			if _, ok, err := ReadJournal(filepath.Join(dir, "state", "refresh-inflight.json")); ok || err != nil {
-				t.Fatalf("journal ok=%v err=%v, want it removed after classification", ok, err)
+			jpath := filepath.Join(dir, "state", "refresh-inflight.json")
+			j, ok, jerr := ReadJournal(jpath)
+			if tc.keepJournal {
+				// A possibly-spent answer is durable uncertainty: the answered
+				// journal stays for the next Refresh/Replay to refuse without
+				// another POST, and it is not a terminal quarantine.
+				if jerr != nil || !ok || j.Phase != PhaseAnswered || j.Status != tc.status || j.RefreshFingerprint != Fingerprint("old-refresh") {
+					t.Fatalf("journal = %+v ok=%v err=%v; want the answered %d kept", j, ok, jerr, tc.status)
+				}
+				if _, qok, qerr := ReadQuarantine(filepath.Join(dir, "state")); qerr != nil || qok {
+					t.Fatalf("quarantine ok=%v err=%v; a possibly-spent answer is not terminal", qok, qerr)
+				}
+			} else if ok || jerr != nil {
+				t.Fatalf("journal ok=%v err=%v, want it removed after classification", ok, jerr)
 			}
 		})
+	}
+}
+
+// TestPossiblySpentJournalBlocksRefreshAndReplayUntilGrantChanges: a 5xx or
+// unrecognised non-2xx answer is durable uncertainty. Its answered journal is
+// kept; Refresh (force, 401 and ticker) and Replay refuse the same grant with no
+// POST; a new login replaces the refresh token and makes the journal stale, so
+// the new grant may refresh.
+func TestPossiblySpentJournalBlocksRefreshAndReplayUntilGrantChanges(t *testing.T) {
+	dir := t.TempDir()
+	state := filepath.Join(dir, "state")
+	auth := writeAuth(t, dir, "old-access", "old-refresh", testNow().Add(time.Hour), 3)
+	before, err := os.ReadFile(auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	refuse := true
+	var posted []string
+	portal := newPortal(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		posted = append(posted, r.Header.Get("x-nous-refresh-token"))
+		refusing := refuse
+		mu.Unlock()
+		if refusing {
+			w.WriteHeader(http.StatusInternalServerError)
+			fmt.Fprint(w, `{}`)
+			return
+		}
+		fmt.Fprint(w, tokenAnswer("fresh-access", "fresh-refresh", 3600))
+	})
+	r := testRefresher(auth, state, portal.srv.URL)
+	if _, _, err := r.Refresh(context.Background(), WhyForce, TokenHandle{}); !errors.Is(err, ErrPossiblySpent) || !errors.Is(err, ErrRetryable) {
+		t.Fatalf("first err = %v, want ErrRetryable wrapping ErrPossiblySpent", err)
+	}
+	jpath := JournalPath(state)
+	assertPossiblySpentJournal := func(stage string) {
+		t.Helper()
+		j, ok, jerr := ReadJournal(jpath)
+		if jerr != nil || !ok || j.Phase != PhaseAnswered || j.Status != http.StatusInternalServerError || j.RefreshFingerprint != Fingerprint("old-refresh") {
+			t.Fatalf("%s: journal = %+v ok=%v err=%v; want answered/500 kept", stage, j, ok, jerr)
+		}
+	}
+	assertPossiblySpentJournal("after first refusal")
+	if portal.posts.Load() != 1 {
+		t.Fatalf("POSTs = %d, want 1", portal.posts.Load())
+	}
+	if _, qok, qerr := ReadQuarantine(state); qerr != nil || qok {
+		t.Fatalf("quarantine ok=%v err=%v; a possibly-spent answer is not terminal", qok, qerr)
+	}
+
+	// No automatic retry path may POST the same grant: force, ticker and the
+	// demand-driven 401 all refuse through the kept journal, with the judged
+	// grant's fingerprint for ticker suppression.
+	for _, tc := range []struct {
+		name   string
+		why    Why
+		failed TokenHandle
+	}{
+		{"force", WhyForce, TokenHandle{}},
+		{"ticker", WhyTicker, TokenHandle{}},
+		{"401", Why401, TokenHandle{Token: "old-access", ChainID: testChainID("old-refresh")}},
+	} {
+		_, _, err := r.Refresh(context.Background(), tc.why, tc.failed)
+		if !errors.Is(err, ErrPossiblySpent) || !errors.Is(err, ErrRetryable) {
+			t.Fatalf("%s err = %v, want ErrRetryable wrapping ErrPossiblySpent", tc.name, err)
+		}
+		if fp, ok := RejectedFingerprint(err); !ok || fp != Fingerprint("old-refresh") {
+			t.Fatalf("%s RejectedFingerprint = %q, %v; want the judged grant", tc.name, fp, ok)
+		}
+		assertPossiblySpentJournal("after " + tc.name)
+	}
+	if _, err := r.Replay(); !errors.Is(err, ErrPossiblySpent) {
+		t.Fatalf("Replay err = %v, want ErrPossiblySpent", err)
+	}
+	assertPossiblySpentJournal("after Replay")
+	if portal.posts.Load() != 1 {
+		t.Fatalf("POSTs after retry/replay = %d, want 1", portal.posts.Load())
+	}
+	after, err := os.ReadFile(auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != string(before) {
+		t.Fatal("a possibly-spent refusal changed the authority")
+	}
+
+	// A new login replaces the refresh token and witness; the old journal is
+	// stale (different fingerprint) and is discarded on the next refresh.
+	if _, err := StoreLogin(auth, state, Credential{
+		AccessToken:  "login-access",
+		RefreshToken: "login-refresh",
+		TokenType:    "Bearer",
+		Scope:        "inference:invoke",
+		ExpiresAt:    testNow().Add(time.Hour),
+	}, 0, testNow()); err != nil {
+		t.Fatalf("StoreLogin: %v", err)
+	}
+	mu.Lock()
+	refuse = false
+	mu.Unlock()
+	next := testRefresher(auth, state, portal.srv.URL)
+	got, outcome, err := next.Refresh(context.Background(), WhyForce, TokenHandle{})
+	if err != nil || outcome != OutcomeRefreshed || got.AccessToken != "fresh-access" {
+		t.Fatalf("after new login: outcome=%q cred=%q err=%v, want one refresh of the new grant", outcome, got.AccessToken, err)
+	}
+	mu.Lock()
+	gotPosted := append([]string(nil), posted...)
+	mu.Unlock()
+	if len(gotPosted) != 2 || gotPosted[0] != "old-refresh" || gotPosted[1] != "login-refresh" {
+		t.Fatalf("POSTed refresh tokens %q, want old-refresh then the login's token", gotPosted)
+	}
+	if _, ok, err := ReadJournal(jpath); ok || err != nil {
+		t.Fatalf("journal after new login refresh: ok=%v err=%v, want the stale file removed", ok, err)
+	}
+}
+
+// TestPossiblySpentJournalClearsAfterPeerRotation: a peer rotation changes the
+// refresh token on disk (same login chain), which makes the possibly-spent
+// journal stale. The next refresh discards it and redeems the peer's token.
+func TestPossiblySpentJournalClearsAfterPeerRotation(t *testing.T) {
+	dir := t.TempDir()
+	state := filepath.Join(dir, "state")
+	auth := writeAuth(t, dir, "old-access", "old-refresh", testNow().Add(time.Hour), 3)
+	if err := WriteJournal(JournalPath(state), Journal{
+		Phase:              PhaseAnswered,
+		Epoch:              3,
+		SentAt:             testNow().Add(-time.Minute),
+		AnsweredAt:         testNow().Add(-time.Minute),
+		RefreshFingerprint: Fingerprint("old-refresh"),
+		Status:             http.StatusInternalServerError,
+		Body:               `{}`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := Write(auth, Credential{
+		AccessToken:  "peer-access",
+		RefreshToken: "peer-refresh",
+		TokenType:    "Bearer",
+		Scope:        "inference:invoke",
+		ExpiresAt:    testNow().Add(time.Hour),
+		Epoch:        4,
+		ChainID:      testChainID("old-refresh"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var saw string
+	portal := newPortal(t, func(w http.ResponseWriter, r *http.Request) {
+		saw = r.Header.Get("x-nous-refresh-token")
+		fmt.Fprint(w, tokenAnswer("next-access", "next-refresh", 3600))
+	})
+	r := testRefresher(auth, state, portal.srv.URL)
+	got, outcome, err := r.Refresh(context.Background(), WhyForce, TokenHandle{})
+	if err != nil || outcome != OutcomeRefreshed || got.AccessToken != "next-access" {
+		t.Fatalf("outcome=%q cred=%q err=%v, want one refresh of the peer's grant", outcome, got.AccessToken, err)
+	}
+	if saw != "peer-refresh" {
+		t.Fatalf("POSTed refresh token %q, want the peer's token", saw)
+	}
+	if portal.posts.Load() != 1 {
+		t.Fatalf("POSTs = %d, want 1", portal.posts.Load())
+	}
+	if _, ok, err := ReadJournal(JournalPath(state)); ok || err != nil {
+		t.Fatalf("journal ok=%v err=%v, want the stale file removed", ok, err)
+	}
+}
+
+// TestPossiblySpentJournalSupersededByLaterAuthorityEpoch: the authority's later
+// epoch with the same refresh token means a newer answer was already applied
+// and this answered journal is obsolete; it is discarded without a POST, the
+// existing superseded rule for any answered non-200 journal.
+func TestPossiblySpentJournalSupersededByLaterAuthorityEpoch(t *testing.T) {
+	dir := t.TempDir()
+	state := filepath.Join(dir, "state")
+	auth := writeAuth(t, dir, "old-access", "old-refresh", testNow().Add(time.Hour), 4)
+	if err := WriteJournal(JournalPath(state), Journal{
+		Phase:              PhaseAnswered,
+		Epoch:              3,
+		SentAt:             testNow().Add(-time.Minute),
+		AnsweredAt:         testNow().Add(-time.Minute),
+		RefreshFingerprint: Fingerprint("old-refresh"),
+		Status:             http.StatusInternalServerError,
+		Body:               `{}`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	portal := newPortal(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Error("a superseded possibly-spent journal was re-POSTed")
+	})
+	r := testRefresher(auth, state, portal.srv.URL)
+	outcome, err := r.Replay()
+	if err != nil || outcome != OutcomeNone {
+		t.Fatalf("Replay outcome=%q err=%v, want none from the superseded journal", outcome, err)
+	}
+	if _, ok, err := ReadJournal(JournalPath(state)); ok || err != nil {
+		t.Fatalf("journal ok=%v err=%v, want the superseded file removed", ok, err)
+	}
+	if portal.posts.Load() != 0 {
+		t.Fatalf("POSTs = %d, want 0", portal.posts.Load())
 	}
 }
 

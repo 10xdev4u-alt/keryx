@@ -158,8 +158,10 @@ only thing it does, so a drill with the hook is a drill without it, at a chosen 
 | `mid-authority-write` | `writeFileAtomic()`, after the temp file's `fsync` and before the `rename`, for `auth.json` only | journal `answered`, `.bak`, a complete temp file (swept by the next write for `auth.json`) |
 
 These are the four points of [PLAN.md §9](../plan/PLAN.md), named so that the name says which file is
-already durable. The third and fourth fire only for a 200: a non-200 journal is unlinked immediately
-after it is written, so there is nothing to find there.
+already durable. The third and fourth fire only for a 200: a non-200 journal is never replayed to
+write an authority, so there is no token answer to pause before applying. A non-200 answer may still
+keep its answered journal as durable `CHALLENGE` or possibly-spent state (rows R/R2), and it is
+written in the same place, just without a pause point.
 
 Wait for the pause line; never `sleep` a guessed number of seconds.
 
@@ -207,7 +209,8 @@ Run one case at a time from a pristine copy.
 | 3 | `KERYX_DRILL_PAUSE=after-answered-journal`, stub `rotate` | Journal `{phase: answered, status: 200, body: <the token answer>}`, epoch `0`, `F0`. `auth.json` untouched at `absent`/`F0`. No `.bak` | Replay the journaled answer: write epoch `1` with `F1`, unlink the journal. No POST | `posts()=1`, `phase()=none`, `epoch()=1`, `fp()=F1` and equals `sfield refresh_fp`, `access_fp()` equals `sfield access_fp` | Either a POST that ignores the answer, which redeems `F0` twice, or the answer applied twice, which lands at `2` with a token already spent |
 | 4 | `KERYX_DRILL_PAUSE=mid-authority-write`, stub `rotate` | Journal `answered`. `.bak` holds the pre-drill file (`absent`, `F0`). `auth.json` still `absent`/`F0`. A `.keryx-*` temp beside `auth.json` holds the complete `1`/`F1` document | Same as 3: replay the journal, write, unlink; the write sweeps the killed writer's temp for `auth.json` if its identity is provably dead | `posts()=1`, `phase()=none`, `epoch()=1`, `fp()=F1`, `.bak` reads `absent`, `access_fp()` equals `sfield access_fp`, no provably-dead writer's `.keryx-*` in the authority directory when the sweep succeeds | The authority durable before its journal: a kill here loses the rotated token with no record, the next start sees `absent` and POSTs a spent token. A surviving temp is a second complete authority beside the first |
 | C | Nothing is killed. Stub `rotate`, one refresh, then a second refresh | After the first: `epoch()=1`, `F1`, no journal, `posts()=1` | The second refresh redeems `F1`, the token the first one wrote | `posts()=2`, `epoch()=2`, `fp()` equals `sfield refresh_fp`, `sfield revoked=false` | Two POSTs for one refresh, or a second refresh that presents `F0`, which the first one already spent. A red control means every green row above is meaningless |
-| R | Nothing is killed. Stub `500`, one refresh | No journal. `auth.json` untouched at `absent`/`F0`. The stub has rotated nothing | Nothing: the refusal spent nothing, so the next tick may POST again | `posts()=1`, `epoch()=absent`, `fp()=F0`, `phase()=none`, `sfield revoked=false`, exit `5` | The refusal kept its journal, moved the authority, or exited `2`: a page for a token that was never spent, and a restart that is safe |
+| R | Nothing is killed. Stub `500`, one refresh | Answered journal `{phase: answered, status: 500, refresh_fingerprint: F0}` kept; `auth.json` untouched at `absent`/`F0`. The stub has rotated nothing (`sfield refresh_fp` is still `F0`) | Refuse without a POST (second refresh and boot exit `5`): the status alone cannot prove the token was unspent. `serve` boots on it, serves the unexpired token, and after expiry answers 503. A new login/new chain makes the stale journal stale and lets the new grant refresh | `posts()=1`, `epoch()=absent`, `fp()=F0`, `phase()=answered`, journal status `500`, `sfield revoked=false`, first exit `5`; second refresh and boot exit `5` with `posts()=1` and journal kept; after `login --paste` with a fresh token + fresh stub, exit `0`, `posts()=1` on that fresh stub, `phase()=none`, `epoch()=2`, `fp()` equals `sfield refresh_fp`, `revoked=false` | Old behaviour unlinked the journal and let a retry POST `F0` again; safe here only because the stub did not rotate, while the code cannot know that from a status. A refusal that exited `2` or quarantined would page a human for a transient 5xx |
+| R2 | Nothing is killed. Stub `500after`, one refresh | Answered journal `{phase: answered, status: 500, refresh_fingerprint: F0}` kept; `auth.json` untouched at `absent`/`F0`. The stub rotated to `F1`, `posts()=1`, and the chain is not revoked | Same as R: refuse without a POST (second refresh and boot exit `5`), never redeem `F0` again; boot serve keeps the unexpired token; a new login/new chain clears the stale journal | `posts()=1`, `epoch()=absent`, `fp()=F0`, `phase()=answered`, journal status `500`, `sfield refresh_fp` is no longer `F0`, `sfield revoked=false`, first exit `5`; second refresh and boot exit `5` with `posts()=1`, journal kept, `revoked=false`; after a new login + fresh stub, exit `0`, `phase()=none`, `epoch()=2`, `fp()` equals `sfield refresh_fp`, `revoked=false` | A retry POSTs the spent `F0`, the stub answers `refresh_token_reused` and revokes the chain; the token that no file has dies with it (#36) |
 | S | `serve --drill --portal-url "$STUB"` with `KERYX_DRILL_PAUSE=after-answered-journal`; a proxied request carries a stale access token, the stub answers `401`, refreshes once and pauses; kill the daemon at the pause | Journal `answered`, epoch `0`, `F0`. `auth.json` still the seed at `absent`/`F0`. Stub rotated to `F1`, `posts()=1`, `upstream()=1`. No listener survives the kill | The successor `serve --drill --portal-url "$STUB"` replays the journal before it opens the port, then serves and forwards with `F1` | Boot log contains `boot: journal resolved as refreshed`; `epoch()=1`, `fp()=F1` and equals `sfield refresh_fp`, `access_fp()` equals `sfield access_fp`, `phase()=none`, `posts()=1` (no second POST), `sfield revoked=false`, a `/v1/models` request returns the stub's model and `upstream()` becomes `2`, SIGTERM exit `0` | The daemon forwarded to the wrong host, refreshed at the wrong host, or the successor deleted the journal instead of applying it, or re-POSTed `F0` and revoked the chain |
 
 Row 1's next start is a refresh, because there is no journal to replay and the point is that nothing
@@ -286,11 +289,13 @@ before it listens, prints the status snapshot, and exits. It writes the authorit
 answer, so it is held to the same throwaway rule as `refresh`. One refusal exists here and not in
 `serve`: a journal that is neither this chain's nor one rotation behind it (when a usable witness
 exists; without one the epoch-behind rule applies) is exit 4 instead of being deleted as stale,
-because a drill's files are supposed to belong to the drill that is running. Rows 2a, 2b, 3 and 4 assert that the POST
-count did not move across it. An unresolved `sent` journal prints its snapshot and exits 2:
-`ErrUnknownOutcome` means a human decides, never a restart ([PLAN.md §7](../plan/PLAN.md)). A lock held
-by another process exits 5, which is restartable. The assertion is on the JSON and the counter; the
-exit code is what a service manager would read.
+because a drill's files are supposed to belong to the drill that is running. Rows 2a, 2b, 3, 4, R and
+R2 assert that the POST count did not move across it. An unresolved `sent` journal prints its snapshot
+and exits 2: `ErrUnknownOutcome` means a human decides, never a restart
+([PLAN.md §7](../plan/PLAN.md)). An answered possibly-spent journal prints `answered/500` and exits 5
+because `ErrPossiblySpent` wraps `ErrRetryable`; it still refuses without a POST and leaves the journal
+for the next refresh, boot or `serve`. A lock held by another process exits 5, which is restartable.
+The assertion is on the JSON and the counter; the exit code is what a service manager would read.
 
 7. For row 1, the next start is the refresh itself.
 
@@ -371,21 +376,24 @@ which is how one stubd can rotate once and then refuse.
 |---|---|---|
 | `rotate` | yes | cases 1, 3, 4 and the control |
 | `hang` | yes | case 2b: the rotation happened and the answer never arrives |
-| `500` | no | refused, token still good: `ErrRetryable` + `ErrPossiblySpent`, exit `5` (row R); the serve ticker suppresses this grant, a demand-driven 401 retry may still POST |
-| `500after` | **yes** | the 5xx that arrives after the grant was spent. See the warning below |
-| `edge403` | no | the edge refused: `x-vercel-mitigated`, retryable, keep the credential |
-| `deny403` | no | the grant refused: terminal, sign in, never retry |
+| `500` | no | refused, token still good, but indistinguishable from a post-spend 5xx: `ErrRetryable` + `ErrPossiblySpent`, exit `5` (row R). Answered journal kept; no retry POSTs the same grant on refresh, boot, ticker or 401 until a new login replaces it |
+| `500after` | **yes** | the 5xx that arrives after the grant was spent: same durable possibly-spent refusal, answered journal kept, chain not revoked (row R2) |
+| `edge403` | no | the edge refused: `x-vercel-mitigated`, plain `ErrRetryable`, journal unlinked, keep the credential |
+| `deny403` | no | the grant refused: terminal, quarantine recorded, sign in, never retry |
 | `428` | no | a kill criterion, not a retry: `ErrChallenge`, exit 2, the answered journal is kept as the durable CHALLENGE state |
 
-The journal must be gone after a refusal, and that is correct only because the four refusing modes do
-not rotate. The exception is a `428` / `challenge_required` answer: `ErrChallenge` keeps its answered
-journal as the durable CHALLENGE state. `500after` rotates and then answers 500, and Keryx unlinks
-the journal for any other non-200 (`internal/cred/refresh.go`), then returns `ErrRetryable` wrapped
-with `ErrPossiblySpent`. `serve`'s
-ticker now suppresses the grant after that answer, but the demand-driven 401 path and any direct
-refresh still re-post the spent token, the stub sets `revoked`, and the chain is dead. That is the
-defect the mode exists to show, filed as #36. Do not write a #10 case that assumes the journal
-already covers a non-200 answer, and do not treat a red `500after` run as a drill bug.
+The journal is removed for a terminal refusal (after quarantine) and for a plain edge or 4xx
+retryable answer that is not possibly spent. It is kept for a `428` / `challenge_required` answer as
+the durable CHALLENGE state, and for any endpoint 5xx or unrecognised non-2xx answer as durable
+possibly-spent uncertainty. `500after` rotates and then answers 500; Keryx keeps its answered journal
+and returns `ErrRetryable` wrapping `ErrPossiblySpent`, so neither `drill refresh`, `drill boot`,
+`serve` boot/401/ticker nor a direct refresh POSTs that grant again. The chain stays unrevoked
+(`revoked=false`). A pre-spend `500` cannot be told apart from a post-spend 5xx by status alone, so
+it pays the same availability cost until the access token expires and a human runs `keryx login`
+(or a peer rotation changes the grant); a new login changes the refresh token and makes the old
+journal stale, so the next refresh discards it. `serve` boots on the answered possibly-spent journal
+and serves the unexpired access token, answers 503 after expiry, and `status` reports `UNKNOWN`
+`journal_possibly_spent`. Rows R and R2 assert both; ADR 0010 records the decision.
 
 ## What a red row means
 
@@ -474,14 +482,15 @@ carries the same chain's previous token and no epoch to compare.
 
 ## What is verified, and what is not
 
-`make drill` runs the control, all four kill points, the refusal row and the served-daemon row against
-the stub and asserts every value in the table above: 89 assertions in one process, reproducible from a
-clean checkout. The exit codes it exercises are the ones [PLAN.md §7](../plan/PLAN.md) names: 0 for a
-completed replay or a refresh, 2 for an unresolved `sent` journal or an absent credential, and 5 for a
-refusal. Row R's `500` arrives before the portal rotates, so that refusal spent nothing; a `500`
-**after** a rotation exits 5 as well and does not, which is [#36](https://github.com/10xdev4u-alt/keryx/issues/36).
-A lock held by another process also exits 5; no row holds one, because the command waits 30 seconds for
-it by default.
+`make drill` runs the control, all four kill points, the refusal rows R and R2 and the served-daemon
+row against the stub and asserts every value in the table above: 132 assertions in one process,
+reproducible from a clean checkout. The exit codes it exercises are the ones
+[PLAN.md §7](../plan/PLAN.md) names: 0 for a completed replay or a refresh, 2 for an unresolved `sent`
+journal or an absent credential, and 5 for a refusal. Row R's `500` arrives before the portal rotates
+while row R2's `500after` rotates first; both keep the answered journal, exit 5 from `drill
+refresh`/`drill boot`, refuse a retry with zero POSTs, and leave the chain unrevoked until a new login
+makes the old journal stale (ADR 0010, #36). A lock held by another process also exits 5; no row
+holds one, because the command waits 30 seconds for it by default.
 
 Still not verified:
 
@@ -489,11 +498,11 @@ Still not verified:
   it.
 - A kill during the `.bak` write inside `Write`. It shares case 3's outcome, because the journal is
   `answered` and the authority is untouched, but no row runs it.
-- `keryx status --json` and `keryx status --drill`. `status` is still a usage stub
-  (`cmd/keryx/main.go`), so this page does not run it; the portal pin is `--portal-url` and the two
-  path checks.
-- A 428 row is not in the #10 script yet; `terminalOrRetryable` now returns `ErrChallenge`, keeps
-  the answered 428 journal (the durable `CHALLENGE` state) and exits 2, and a `500after` row is still
-  filed as #36 rather than encoded here.
+- `keryx status --json` and its text rendering are covered by the Go and UI tests (including
+  `UNKNOWN journal_possibly_spent`), not by a timed shell row here.
+- A 428 row is not in the #10 script yet; `terminalOrRetryable` returns `ErrChallenge`, keeps the
+  answered 428 journal (the durable `CHALLENGE` state) and exits 2. Rows R and R2 cover the
+  possibly-spent 500/500after path in the script; the daemon's boot, expired-503 and 401 paths for
+  the same answered journal are Go tests in `cmd/keryx/serve_test.go`.
 - Row S's stop is a SIGKILL at the answered pause; the graceful stop's wait for an in-flight refresh
   is a Go test (`TestServeWaitsForAnInFlightRefreshOnStop`), not a timed shell row.

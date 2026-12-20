@@ -45,8 +45,9 @@ const (
 	// Answer500 answers 500 and does not rotate.
 	Answer500
 	// Answer500After rotates, then answers 500. This is the 5xx that arrives
-	// after the grant was spent, which refresh.go names as the reason
-	// "retryable" is a bet rather than a fact.
+	// after the grant was spent. Keryx classifies it only as possibly spent,
+	// keeps the answered journal, and refuses a retry without another POST, so
+	// the chain stays unrevoked until a new login replaces the grant.
 	Answer500After
 	// Answer428 answers 428 and does not rotate.
 	Answer428
@@ -500,12 +501,13 @@ func (p *Portal) serveToken(w http.ResponseWriter, r *http.Request) {
 
 	switch mode {
 	case Answer500, Answer500After:
-		// The last one rotated first: that is the 5xx a proxy returns after the
-		// grant was spent. Keryx currently classifies any 5xx as retryable and
-		// drops the journal, so the next refresh re-posts the spent token and
-		// revokes the chain. This mode is the instrument that shows that (#36);
-		// a drill on it is expected to FAIL until the journal covers non-200
-		// answers, and that failure is the finding, not a broken drill.
+		// Answer500After rotated first: the 5xx a proxy returns after the
+		// grant was spent. Keryx cannot prove from a status alone whether the
+		// token was spent, so it keeps the answered journal as durable
+		// possibly-spent uncertainty and refuses the same grant on the next
+		// refresh, boot or 401 without another POST. The chain stays
+		// unrevoked; a new login replaces the refresh token and clears the
+		// stale journal. Rows R and R2 in scripts/drill-e2e.sh assert this.
 		w.Header().Set("Content-Type", "text/html")
 		w.WriteHeader(http.StatusInternalServerError)
 		fmt.Fprint(w, "<html><body>Internal Server Error</body></html>")

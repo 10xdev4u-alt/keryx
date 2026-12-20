@@ -43,15 +43,19 @@ refresh chain) is `REGRESSED`; unreadable quarantine is `UNKNOWN`; a quarantine 
 refresh chain is `QUARANTINED`; unreadable journal is `UNKNOWN`; a matching journal ahead of the
 authority is `REGRESSED`; a matching answered non-200 journal is classified with the refresher's
 `terminalOrRetryable`, so a challenge (`428`, or `challenge_required` on a non-5xx answer;
-`x-vercel-mitigated` makes only 403/428/429 an edge-retryable answer) is `CHALLENGE` and a terminal
-refusal that kept its journal because the quarantine write failed is `QUARANTINED`; a matching
+`x-vercel-mitigated` makes only 403/428/429 an edge-retryable answer) is `CHALLENGE`, a terminal
+refusal that kept its journal because the quarantine write failed is `QUARANTINED`, and a matching
+answered non-200 journal classified `ErrPossiblySpent` (endpoint 5xx or unrecognised non-2xx after
+the POST; durable possibly-spent uncertainty, ADR 0010) is `UNKNOWN` with reason
+`journal_possibly_spent` and action copy saying the last refresh may have spent the token, serve the
+unexpired access token and do not retry, and run `keryx login` after it expires or when ready; a matching
 unapplied answered 200 journal is validated with the same pure `parseTokenResponse` parser `Replay`
 uses, and a body it would reject (or an exhausted epoch) is `UNKNOWN` with reason
 `journal_unreplayable`; a matching `sent` journal at or past the authority's epoch is `UNKNOWN`
 (outranking `EXPIRING`); otherwise `exp - now < 10m` is `EXPIRING` and anything else is `OK`. An
-edge-mitigated 428 and any other answered non-200 the refresher treats as retryable do not set
-state. A journal for another chain, or one a later authority epoch superseded, is still printed as
-the journal phase but does not set the state (its body is not validated); the refresher would
+edge-mitigated 403/428/429 and any other plain retryable answered non-200 (not possibly spent) do not
+set state. A journal for another chain, or one a later authority epoch superseded, is still printed
+as the journal phase but does not set the state (its body is not validated); the refresher would
 discard it rather than refuse. The refresher's `due` uses the same strict `< 10m` comparison as
 status. `ErrChallenge` keeps the answered challenge journal as the durable `CHALLENGE` state (#35),
 which is the record this snapshot reads.
@@ -67,19 +71,20 @@ environment. Every visible string is a key in `internal/ui/strings.go`;
 status --json` emits `state`, `reason`, `authority`, `epoch`, `epoch_set`, `witness`, `witness_epoch`,
 `has_access_token`, `has_refresh_token`, `scope_present`, `scope_ok`, `access_expires_at`,
 `journal_phase` (`none`|`sent`|`answered`|`corrupt`|`unknown`), `journal_status` and `checked_at`.
-`reason` is one of the closed `StatusReason` values (`journal_sent`, `journal_corrupt`,
-`journal_unreplayable`, `authority_absent`, `authority_unreadable`, `witness_unreadable`,
-`quarantine_unreadable`, `state_changing`, `lock_unverifiable`); `authority` and `witness` are
-`present`|`absent`|`unreadable`|`unknown`. Golden text and JSON for all six states are
+`reason` is one of the closed `StatusReason` values (`journal_sent`, `journal_possibly_spent`,
+`journal_corrupt`, `journal_unreplayable`, `authority_absent`, `authority_unreadable`,
+`witness_unreadable`, `quarantine_unreadable`, `state_changing`, `lock_unverifiable`); `authority` and
+`witness` are `present`|`absent`|`unreadable`|`unknown`. Golden text and JSON for all six states are
 `internal/ui/testdata/status_*.{txt,json}`. Deadlines in the action line include seconds
 (`until 12:42:18Z`), and duration magnitudes are computed in unsigned arithmetic so a year-0001
 expiry cannot render a negative age.
 
 Exit codes: `0` for `OK` or `EXPIRING`; `2` for every other state (`UNKNOWN` including absent,
-`state_changing`, `lock_unverifiable` and `journal_unreplayable`, `QUARANTINED`, `REGRESSED`,
-`CHALLENGE`); `4` for misuse or a stdout write error. Status never takes an exclusive lock, so the
-lock-contention codes do not apply. ADR 0008 records how this supersedes the status examples and
-exit-code mapping in the historical plan (`docs/plan/PLAN.md`, `docs/plan/UI.md`).
+`state_changing`, `lock_unverifiable`, `journal_unreplayable` and `journal_possibly_spent`,
+`QUARANTINED`, `REGRESSED`, `CHALLENGE`); `4` for misuse or a stdout write error. Status never takes
+an exclusive lock, so the lock-contention codes do not apply. ADR 0008 records how this supersedes
+the status examples and exit-code mapping in the historical plan (`docs/plan/PLAN.md`,
+`docs/plan/UI.md`).
 
 ## Watch rendering
 

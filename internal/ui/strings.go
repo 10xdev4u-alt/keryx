@@ -62,6 +62,7 @@ const (
 	keyActionOK                   = "status.action.ok"
 	keyActionExpiring             = "status.action.expiring"
 	keyActionUnknownSent          = "status.action.unknown.sent"
+	keyActionUnknownPossiblySpent = "status.action.unknown.possibly_spent"
 	keyActionUnknownExpired       = "status.action.unknown.expired"
 	keyActionUnknownAbsent        = "status.action.unknown.absent"
 	keyActionUnknownAuthority     = "status.action.unknown.authority"
@@ -210,6 +211,7 @@ var stringTable = map[string]string{
 	keyActionOK:                   "none",
 	keyActionExpiring:             "refresh scheduled; nothing to do",
 	keyActionUnknownSent:          "serving the token on disk until %s. Do not re-login before then.",
+	keyActionUnknownPossiblySpent: "the last refresh may have spent the token; serve the unexpired access token and do not retry; run `keryx login` after it expires or when ready",
 	keyActionUnknownExpired:       "the token on disk has expired; run `keryx login`",
 	keyActionUnknownAbsent:        "no credential; run `keryx login`",
 	keyActionUnknownAuthority:     "the authority cannot be read; inspect it and do not log in or overwrite it",

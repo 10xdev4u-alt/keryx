@@ -63,20 +63,21 @@ var (
 	// it, and the credentials are kept for forensics.
 	ErrTerminal = errors.New("refresh rejected: sign-in required")
 
-	// ErrRetryable means this attempt produced no credential and no ambiguous
-	// portal answer is in question: a failure before the POST (lock, journal,
-	// dial, unsendable request) or an edge challenge. A 5xx or an unrecognised
-	// non-2xx from the endpoint wraps ErrPossiblySpent as well, because it may
-	// have arrived after the token was consumed; a demand-driven 401 retry can
-	// still try again, but an unattended retry must not.
+	// ErrRetryable means this attempt produced no credential: a failure before
+	// the POST (lock, journal, dial, unsendable request), a plain edge challenge,
+	// or a non-possibly-spent 4xx rejection. A 5xx or an unrecognised non-2xx
+	// from the endpoint wraps ErrPossiblySpent as well, because it may have
+	// arrived after the token was consumed; its answered journal stays durable
+	// and neither a demand-driven 401 retry nor the ticker re-POSTs that grant.
 	ErrRetryable = errors.New("refresh refused temporarily")
 
 	// ErrPossiblySpent means the portal answered a non-2xx after the POST, so the
 	// single-use refresh token may already have been consumed even though the
 	// answer carried no credential. It wraps ErrRetryable for the caller's exit
-	// classification, and tells an unattended retry (the serve ticker) to stop
-	// re-POSTing the same grant until the authority changes. Resolving the
-	// ambiguity in cred itself is #36.
+	// classification, and the answered journal is kept as durable uncertainty:
+	// Refresh, Replay, the serve 401 path and the ticker refuse the same grant
+	// without another POST until a new login or peer rotation replaces the
+	// refresh token (or the authority's later epoch supersedes the journal).
 	ErrPossiblySpent = errors.New("refresh answer did not rule out a spent token")
 
 	// ErrChallenge means the portal answered 428 (or named challenge_required):
@@ -397,7 +398,9 @@ func (r *Refresher) Replay() (Outcome, error) {
 //     because deleting it is exactly the "re-post and revoke" mistake;
 //   - answered, non-200: classify. A terminal refusal records quarantine and
 //     removes the journal; a challenge (428 / challenge_required) keeps the
-//     answered journal as the durable CHALLENGE state; other rejections remove
+//     answered journal as the durable CHALLENGE state; a possibly-spent answer
+//     (endpoint 5xx or unrecognised non-2xx) keeps the answered journal as
+//     durable uncertainty and refuses without a POST; other rejections remove
 //     the file so they do not outlive the sign-in that fixed them;
 //   - answered, 200: apply at most once. If the authority already carries the
 //     answer's epoch, the write happened before a crash and only the unlink was
@@ -482,6 +485,14 @@ func (r *Refresher) resolveJournalLocked(disk Credential, atBoot bool) (Credenti
 		if errors.Is(classification, ErrChallenge) {
 			// Keep the answered 428 journal: it is the durable CHALLENGE state
 			// status reports and it blocks further POSTs until a human acts.
+			return Credential{}, "", false, classification
+		}
+		if errors.Is(classification, ErrPossiblySpent) {
+			// Keep the answered journal as durable uncertainty: the POST may
+			// have spent the token, so a later Refresh or Replay refuses this
+			// grant without another POST until a new login or peer rotation
+			// replaces the refresh token (or a later authority epoch
+			// supersedes the journal). It is not terminal, so no quarantine.
 			return Credential{}, "", false, classification
 		}
 		if errors.Is(classification, ErrTerminal) {
@@ -605,6 +616,14 @@ func (r *Refresher) redeem(ctx context.Context, c Credential) (Credential, error
 		if errors.Is(classification, ErrChallenge) {
 			// Keep the answered 428 journal: it is the durable CHALLENGE state
 			// status reports and it blocks another POST until a human acts.
+			removeJournal = false
+		}
+		if errors.Is(classification, ErrPossiblySpent) {
+			// Keep the answered journal: a 5xx or unrecognised non-2xx after
+			// the POST may have spent the single-use token, so the record is
+			// the durable uncertainty. A later Refresh or Replay refuses the
+			// same grant without another POST until a new login or peer
+			// rotation replaces the refresh token.
 			removeJournal = false
 		}
 		if errors.Is(classification, ErrTerminal) {
@@ -872,6 +891,23 @@ func terminalOrRetryable(status int, mitigated string, body []byte) error {
 	default:
 		return fmt.Errorf("%w: status %d, %s: %w", ErrRetryable, status, portalCode(code), ErrPossiblySpent)
 	}
+}
+
+// JournalPossiblySpent reports whether j is an answered non-200 journal whose
+// answer did not rule out a spent token. Such a journal is the durable
+// possibly-spent state: redeem and resolveJournalLocked keep it, Refresh and
+// Replay refuse the same grant with no POST while it remains, and serve's
+// expired-token check refuses it as an unknown outcome. A journal for another
+// refresh token, or one a later authority epoch superseded, is discarded by
+// resolveJournalLocked before this classification matters.
+//
+// It is pure, like terminalOrRetryable, so the read-only status and serve
+// checks can share the exact classification without side effects.
+func JournalPossiblySpent(j Journal) bool {
+	if j.Phase != PhaseAnswered || j.Status == 0 || j.Status == http.StatusOK {
+		return false
+	}
+	return errors.Is(terminalOrRetryable(j.Status, j.Mitigated, []byte(j.Body)), ErrPossiblySpent)
 }
 
 // grantError attaches the refresh-token fingerprint a terminal or possibly
