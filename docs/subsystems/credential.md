@@ -337,11 +337,12 @@ stub.
 
 `terminal` = `invalid_grant`, `invalid_token`, `refresh_token_reused`, or 401/403 without
 `x-vercel-mitigated`. Everything else is transient, except a **challenge**: a 428 status or a
-`challenge_required` error code on a non-5xx answer is `ErrChallenge`, the plan's kill criterion. A
-5xx status is classified retryable before its body is read. `ErrChallenge` is neither retryable nor a
-dead grant: the answered journal is kept as the durable `CHALLENGE` state (status reports it and no
-later refresh or replay POSTs again) until a human acts, and boot exits 2 naming the browser
-challenge.
+`challenge_required` error code on a non-5xx answer is `ErrChallenge`, the plan's kill criterion.
+While 5xx is classified retryable before its body is read, and an edge-mitigated 403/428/429 is
+classified retryable before its status or body is read (the edge refused before the grant was
+touched). `ErrChallenge` is neither retryable nor a dead grant: the answered journal is kept as the
+durable `CHALLENGE` state (status reports it and no later refresh or replay POSTs again) until a
+human acts, and boot exits 2 naming the browser challenge.
 
 ## What this subsystem must never do
 

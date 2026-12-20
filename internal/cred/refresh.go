@@ -683,17 +683,18 @@ func clipStatus(status int, body string) string {
 // wrong "terminal" makes a human sign in and spend a grant, a wrong "retryable"
 // leaves the daemon serving until the next attempt.
 func terminalOrRetryable(status int, mitigated string, body []byte) error {
-	if status == http.StatusPreconditionRequired {
-		return fmt.Errorf("%w: the portal answered 428", ErrChallenge)
-	}
 	if status >= 500 {
 		return fmt.Errorf("%w: portal answered %d: %w", ErrRetryable, status, ErrPossiblySpent)
 	}
 	// The portal sits behind an edge that challenges non-browser clients. That
-	// is the edge, not the grant, so credentials are kept. A replay has no
-	// header to read, so the value is journaled with the answer.
-	if mitigated != "" && (status == 403 || status == 429) {
+	// is the edge, not the grant, so credentials are kept and the answer is
+	// retryable, not a challenge: a 428 carrying this header spent nothing. A
+	// replay has no header to read, so the value is journaled with the answer.
+	if mitigated != "" && (status == http.StatusForbidden || status == http.StatusPreconditionRequired || status == http.StatusTooManyRequests) {
 		return fmt.Errorf("%w: the edge challenged the refresh (status %d)", ErrRetryable, status)
+	}
+	if status == http.StatusPreconditionRequired {
+		return fmt.Errorf("%w: the portal answered 428", ErrChallenge)
 	}
 
 	var payload struct {

@@ -743,14 +743,16 @@ func TestFailureClassification(t *testing.T) {
 		body   string
 		want   error
 	}{
-		"server error":           {500, nil, `{}`, ErrRetryable},
-		"edge challenge":         {403, map[string]string{"x-vercel-mitigated": "deny"}, ``, ErrRetryable},
-		"edge challenge on 429":  {429, map[string]string{"x-vercel-mitigated": "challenge"}, ``, ErrRetryable},
-		"invalid_grant":          {400, nil, `{"error":"invalid_grant","error_description":"expired"}`, ErrTerminal},
-		"reused":                 {400, nil, `{"error":"refresh_token_reused"}`, ErrTerminal},
-		"unauthorized no code":   {401, nil, ``, ErrTerminal},
-		"reuse in description":   {400, nil, `{"error":"invalid_request","error_description":"Refresh token reuse detected"}`, ErrTerminal},
-		"gateway body, no error": {404, nil, `<html>not found</html>`, ErrRetryable},
+		"server error":                 {500, nil, `{}`, ErrRetryable},
+		"server error, challenge body": {500, nil, `{"error":"challenge_required"}`, ErrRetryable},
+		"edge challenge":               {403, map[string]string{"x-vercel-mitigated": "deny"}, ``, ErrRetryable},
+		"edge challenge on 429":        {429, map[string]string{"x-vercel-mitigated": "challenge"}, ``, ErrRetryable},
+		"edge challenge on 428":        {428, map[string]string{"x-vercel-mitigated": "challenge"}, ``, ErrRetryable},
+		"invalid_grant":                {400, nil, `{"error":"invalid_grant","error_description":"expired"}`, ErrTerminal},
+		"reused":                       {400, nil, `{"error":"refresh_token_reused"}`, ErrTerminal},
+		"unauthorized no code":         {401, nil, ``, ErrTerminal},
+		"reuse in description":         {400, nil, `{"error":"invalid_request","error_description":"Refresh token reuse detected"}`, ErrTerminal},
+		"gateway body, no error":       {404, nil, `<html>not found</html>`, ErrRetryable},
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
