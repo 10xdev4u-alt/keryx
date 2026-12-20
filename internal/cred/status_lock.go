@@ -10,6 +10,12 @@
 // lock file before touching any state, so an absent lock file means no writer has
 // started; the caller re-checks that it is still absent after reading to catch a
 // writer that started mid-read.
+//
+// In-process callers that already hold auth.lock (for example a future /health
+// path invoked while this daemon's own ticker holds the exclusive lock during a
+// POST) must not call ReadStatus: the shared flock would report state_changing
+// against this process's own lock. Such a path has to distinguish its own lock
+// from a peer's before adopting ReadStatus.
 package cred
 
 import "errors"

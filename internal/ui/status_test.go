@@ -226,10 +226,13 @@ func TestRenderUnknownReasonsAndUnreadPresences(t *testing.T) {
 				t.Fatalf("an unstable snapshot must not recommend logging in:\n%s", got)
 			}
 			if tc.reason == cred.ReasonStateChanging || tc.reason == cred.ReasonLockUnverifiable {
-				for _, want := range []string{"credential  unknown", "journal     unknown", "witness     unknown"} {
+				for _, want := range []string{"access      unknown", "credential  unknown", "journal     unknown", "witness     unknown"} {
 					if !strings.Contains(got, want) {
 						t.Fatalf("unread snapshot missing %q:\n%s", want, got)
 					}
+				}
+				if strings.Contains(got, "access      none") {
+					t.Fatalf("unread snapshot claimed access none:\n%s", got)
 				}
 			}
 		})

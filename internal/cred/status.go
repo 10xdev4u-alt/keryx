@@ -135,7 +135,8 @@ type StatusSnapshot struct {
 // a writer that started mid-read.
 // statusAfterRead is a test seam for the narrow race where a writer creates
 // auth.lock between the reads and the post-read check. Production leaves it a
-// no-op; tests replace it to inject the appearance deterministically.
+// no-op; tests replace it to inject the appearance deterministically. Tests that
+// swap it must not run in parallel: internal/cred tests are sequential.
 var statusAfterRead = func() {}
 
 func ReadStatus(authPath, stateDir string, now time.Time) StatusSnapshot {

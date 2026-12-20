@@ -283,6 +283,8 @@ keryx version
   (non-loopback bind, drill without a safe state dir, no working `flock`); `5` lock contended or
   refresh in flight in another process — **restartable**, not a human page. Transient upstream
   trouble never exits — it serves 503 and retries in-process.
+  *(Status surface and read-only exit mapping as shipped: see
+  [ADR 0008](../adr/0008-status-surface.md); this plan remains the historical record.)*
 - Unit: `Restart=on-failure`, `RestartSec=5`, `RestartPreventExitStatus=2`. Exit 2 must not burn the
   restart budget and leave OpenCode on a closed port forever; the watchdog handles notification.
   Exit 5 must restart: another owner is refreshing, and it will be finished in seconds.
