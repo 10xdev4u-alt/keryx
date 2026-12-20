@@ -1,4 +1,4 @@
-# 0008 — Nix pins the toolchain and the release artifact
+# 0009 — Nix pins the toolchain and the release artifact
 
 Status: accepted (2026-12-20). Supersedes nothing. Related: #3.
 
@@ -35,9 +35,11 @@ Nix 2.36, flake pinned to `nixpkgs` `23bf3288d87fd6d46b0f2ef6e7050b770839f5d6` (
 `x86_64-darwin` is not listed because nixpkgs 26.11 dropped that platform; the native CI matrix
 still covers `linux/amd64`, `linux/arm64`, `darwin/arm64`, and `windows/amd64`.
 
-GitHub Actions `nix` job on the PR run: **CI_PLACEHOLDER** (runner wall time from the Actions run,
-including checkout and `cachix/install-nix-action@v32.1.1`; hosted-runner minutes on a public
-repository are free, so the cost is wall time and the maintenance of the pin, not billing).
+GitHub Actions `nix` job on PR #66 (run 50609933036, `nix flake check --print-build-logs`):
+**24 s** job wall time (09:52:30–09:52:54 UTC; 30 s for the whole workflow including queueing),
+including checkout and `cachix/install-nix-action@v32.1.1`. Hosted-runner minutes on a public
+repository are free, so the cost is wall time (about the same as one native build job) and the
+maintenance of the pin, not billing.
 
 ## Decision
 

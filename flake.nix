@@ -19,7 +19,7 @@
           ldflags = [ "-s" "-w" "-X" "main.version=${version}" ];
           env.CGO_ENABLED = 0;
           # Native CI runs go test and -race on every commit; this derivation
-          # is the pinned release artifact (docs/adr/0008-nix-pinned-toolchain.md).
+          # is the pinned release artifact (docs/adr/0009-nix-pinned-toolchain.md).
           doCheck = false;
           meta = {
             description = "One binary that owns the Nous Portal credential";
