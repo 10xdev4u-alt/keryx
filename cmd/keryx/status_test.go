@@ -325,6 +325,18 @@ type failingWriter struct{}
 
 func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("write failed") }
 
+func TestStatusExitCoversUnstableReasons(t *testing.T) {
+	for _, reason := range []cred.StatusReason{
+		cred.ReasonStateChanging,
+		cred.ReasonLockUnverifiable,
+		cred.ReasonJournalUnreplayable,
+	} {
+		if got := statusExit(cred.StatusSnapshot{State: cred.StateUnknown, Reason: reason}); got != 2 {
+			t.Errorf("statusExit(UNKNOWN, %q) = %d, want 2", reason, got)
+		}
+	}
+}
+
 func TestStatusOutputErrorsReturnFour(t *testing.T) {
 	_, _, auth := statusSandbox(t)
 	writeStatusAuthorityCmd(t, auth, "access-secret", "refresh-secret", time.Now().Add(time.Hour), 7)

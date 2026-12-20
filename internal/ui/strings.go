@@ -31,6 +31,7 @@ const (
 	keyAccessValid   = "status.access.valid"
 	keyAccessExpired = "status.access.expired"
 	keyAccessNone    = "status.access.none"
+	keyAccessUnknown = "status.access.unknown"
 
 	keyDurationHMS = "duration.hms"
 	keyDurationMS  = "duration.ms"
@@ -105,6 +106,7 @@ var stringTable = map[string]string{
 	keyAccessValid:   "valid %s (until %s)",
 	keyAccessExpired: "expired %s ago (at %s)",
 	keyAccessNone:    "none",
+	keyAccessUnknown: "unknown",
 
 	keyDurationHMS: "%dh %dm %ds",
 	keyDurationMS:  "%dm %ds",

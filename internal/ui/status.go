@@ -71,6 +71,9 @@ func stateText(state cred.StatusState) string {
 }
 
 func accessText(s cred.StatusSnapshot) string {
+	if s.Authority == cred.PresenceUnknown || s.Authority == cred.PresenceUnreadable {
+		return t(keyAccessUnknown)
+	}
 	if !s.HasAccessToken {
 		return t(keyAccessNone)
 	}
