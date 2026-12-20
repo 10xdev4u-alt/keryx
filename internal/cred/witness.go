@@ -52,6 +52,9 @@ type Witness struct {
 // ReadWitness returns the witness for stateDir. ok is false when there is no
 // witness; bytes that cannot be read or parsed are ErrWitnessUnreadable.
 func ReadWitness(stateDir string) (Witness, bool, error) {
+	if stateDir == "" {
+		return Witness{}, false, errors.New("cred: no state directory for the witness")
+	}
 	r := &Refresher{StateDir: stateDir}
 	hw, ok, err := r.readWitness()
 	if err != nil || !ok {

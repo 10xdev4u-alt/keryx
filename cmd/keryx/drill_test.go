@@ -373,6 +373,9 @@ func TestDrillRefreshOnA500IsRestartable(t *testing.T) {
 func TestDrillBootAppliesTheJournalBeforeIt(t *testing.T) {
 	home, state := drillHome(t, "old-access", "old-refresh")
 	seedAuthority(t, home, "new-access", "new-refresh", 1)
+	// The apply writes the witness for the new chain; the lost-unlink journal
+	// still names the pre-rotation token.
+	seedWitnessFile(t, state, 1, cred.Fingerprint("new-refresh"))
 
 	if err := cred.WriteJournal(cred.JournalPath(state), cred.Journal{
 		Phase:              cred.PhaseAnswered,
@@ -418,6 +421,7 @@ func TestDrillBootAppliesTheJournalBeforeIt(t *testing.T) {
 func TestDrillBootDiscardsASentJournalTheAuthorityMovedPast(t *testing.T) {
 	home, state := drillHome(t, "old-access", "old-refresh")
 	seedAuthority(t, home, "new-access", "new-refresh", 1)
+	seedWitnessFile(t, state, 1, cred.Fingerprint("new-refresh"))
 	writeSent(t, state, "old-refresh")
 
 	code, out, errOut := runDrillOut(t, "boot", "--json")
@@ -489,12 +493,15 @@ func TestCheckJournalChainUsesTheWitness(t *testing.T) {
 		wantErr      bool
 	}{
 		{"authority chain", authFP, 0, 3, witnessCase{set: true, epoch: 3, fp: authFP}, false},
-		{"foreign behind, no witness", journalFP, 0, 3, witnessCase{}, false},
+		{"foreign behind, no witness keeps epoch rule", journalFP, 0, 3, witnessCase{}, false},
 		{"foreign behind, witness names authority", journalFP, 0, 3, witnessCase{set: true, epoch: 3, fp: authFP}, true},
-		{"foreign behind, witness names journal chain", journalFP, 0, 3, witnessCase{set: true, epoch: 1, fp: journalFP}, false},
+		{"foreign behind, witness names journal chain", journalFP, 0, 3, witnessCase{set: true, epoch: 0, fp: journalFP}, true},
 		{"foreign behind, witness names another", journalFP, 0, 3, witnessCase{set: true, epoch: 2, fp: otherFP}, true},
+		{"one rotation behind, witness names authority", journalFP, 0, 1, witnessCase{set: true, epoch: 1, fp: authFP}, false},
+		{"one rotation behind, witness names journal chain", journalFP, 0, 1, witnessCase{set: true, epoch: 0, fp: journalFP}, false},
+		{"one rotation behind, witness names a third chain", journalFP, 0, 1, witnessCase{set: true, epoch: 1, fp: otherFP}, true},
 		{"foreign ahead, no witness", journalFP, 5, 3, witnessCase{}, true},
-		{"foreign ahead, witness names journal chain", journalFP, 5, 3, witnessCase{set: true, epoch: 1, fp: journalFP}, false},
+		{"foreign ahead, witness names journal chain", journalFP, 5, 3, witnessCase{set: true, epoch: 1, fp: journalFP}, true},
 		{"legacy witness without fingerprint", journalFP, 0, 3, witnessCase{set: true, epoch: 3, fp: ""}, false},
 		{"unreadable witness falls back to epoch rule", journalFP, 0, 3, witnessCase{set: true, corrupt: true}, false},
 	}
@@ -562,6 +569,29 @@ func TestDrillRefusesAForeignJournalBehindTheAuthorityEpoch(t *testing.T) {
 	}
 	if _, err := os.Stat(cred.JournalPath(state)); err != nil {
 		t.Fatalf("the refusal removed the foreign journal: %v", err)
+	}
+}
+
+// TestDrillBootWithUnreadableWitnessReportsItAsState: checkJournalChain does
+// not guess from a witness it cannot read; the normal replay path reports
+// ErrWitnessUnreadable as exit 2 and leaves the journal alone.
+func TestDrillBootWithUnreadableWitnessReportsItAsState(t *testing.T) {
+	home, state := drillHome(t, "old-access", "old-refresh")
+	seedAuthority(t, home, "new-access", "new-refresh", 3)
+	if err := os.MkdirAll(state, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(state, "credential-epoch"), []byte("not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeSent(t, state, "old-refresh")
+
+	code, _, errOut := runDrillOut(t, "boot")
+	if code != 2 {
+		t.Fatalf("exit = %d, want 2 for an unreadable witness: %q", code, errOut)
+	}
+	if _, err := os.Stat(cred.JournalPath(state)); err != nil {
+		t.Fatalf("the journal was removed despite the unreadable witness: %v", err)
 	}
 }
 
