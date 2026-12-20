@@ -146,6 +146,11 @@ type Refresher struct {
 	mu sync.Mutex
 }
 
+// refreshAfterRead is a test seam for the race between the pre-lock read and
+// a peer's write under the lock. Production leaves it a no-op; tests replace it
+// to close a handshake without sleeping.
+var refreshAfterRead = func() {}
+
 // Refresh renews the credential if, and only if, nobody else already did.
 //
 // failed is the access-token handle whose 401 triggered this call, or the zero
@@ -158,23 +163,20 @@ type Refresher struct {
 //     share a chain, is refused before any journal or POST;
 //  3. a lower epoch than one already applied means a restore, and a restore
 //     re-arms a spent token: refuse;
-//  4. a journal whose credential has not moved forbids the POST; a journal for
+//  4. the witness must vouch for the authority's chain marker; a legacy writer
+//     that preserved the marker without writing it to the witness refuses here;
+//  5. a journal whose credential has not moved forbids the POST; a journal for
 //     a credential that has moved on (a re-login, a peer's rotation) is stale
 //     and is discarded, because otherwise one failed attempt latches the daemon
 //     out of refreshing forever;
-//  5. if the refresh token differs from the one seen before the lock, a peer
+//  6. if the refresh token differs from the one seen before the lock, a peer
 //     rotated it: adopt;
-//  6. a ticker call for a credential that is not due returns without a POST;
-//  7. a 401 for a token that is not the one on disk retries with the disk token;
-//  8. otherwise, and only otherwise, POST once.
+//  7. a ticker call for a credential that is not due returns without a POST;
+//  8. a 401 for a token that is not the one on disk retries with the disk token;
+//  9. otherwise, and only otherwise, POST once.
 //
 // Lock contention with another process is ErrLocked, which the command maps to
 // exit 5: a second owner is a stop, never a retry.
-// refreshAfterRead is a test seam for the race between the pre-lock read and a
-// peer's write under the lock. Production leaves it a no-op; tests replace it
-// to close a handshake without sleeping.
-var refreshAfterRead = func() {}
-
 func (r *Refresher) Refresh(ctx context.Context, why Why, failed TokenHandle) (Credential, Outcome, error) {
 	if err := r.validate(); err != nil {
 		return Credential{}, OutcomeNone, err
@@ -426,7 +428,10 @@ func (r *Refresher) resolveJournalLocked(disk Credential, atBoot bool) (Credenti
 		// after Write). Repair the witness before retiring the journal; if the
 		// repair fails, keep the record so a later replay can finish it.
 		if j.Status == http.StatusOK {
-			if err := r.recordHighWater(disk); err != nil {
+			// Repairing an epoch is not evidence of a chain: never attach a
+			// chain marker here, or Replay could launder a legacy writer's
+			// chainless witness into one that vouches for the authority.
+			if err := r.recordHighWater(disk, false); err != nil {
 				return Credential{}, "", false, fmt.Errorf("repair witness before retiring applied journal: %w", err)
 			}
 		}
@@ -476,7 +481,7 @@ func (r *Refresher) resolveJournalLocked(disk Credential, atBoot bool) (Credenti
 	if err := Write(r.AuthPath, next); err != nil {
 		return Credential{}, "", false, err
 	}
-	if err := r.recordHighWater(next); err != nil {
+	if err := r.recordHighWater(next, true); err != nil {
 		return Credential{}, "", false, err
 	}
 	if err := RemoveJournal(path); err != nil {
@@ -577,7 +582,7 @@ func (r *Refresher) redeem(ctx context.Context, c Credential) (Credential, error
 	if err := Write(r.AuthPath, next); err != nil {
 		return next, fmt.Errorf("%w: the answer could not be written: %v", ErrUnknownOutcome, err)
 	}
-	if err := r.recordHighWater(next); err != nil {
+	if err := r.recordHighWater(next, true); err != nil {
 		return next, fmt.Errorf("%w: applied, high-water epoch not written: %v", ErrUnknownOutcome, err)
 	}
 	if journalErr != nil {
@@ -826,7 +831,7 @@ func (e *grantError) Unwrap() error { return e.err }
 // bindGrant wraps a refusal that names a grant with the fingerprint of the
 // credential the refresher actually judged, read under auth.lock.
 func bindGrant(err error, disk Credential) error {
-	if errors.Is(err, ErrTerminal) || errors.Is(err, ErrPossiblySpent) {
+	if errors.Is(err, ErrTerminal) || errors.Is(err, ErrPossiblySpent) || errors.Is(err, ErrChainUnknown) || errors.Is(err, ErrChainReplaced) {
 		return &grantError{fingerprint: Fingerprint(disk.RefreshToken), err: err}
 	}
 	return err

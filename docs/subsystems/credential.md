@@ -106,8 +106,8 @@ refresh(why):                          # why = ticker | 401 | force
   re-read providers.nous
   why=="401" and failed chain != disk chain -> ErrChainReplaced, no token, no POST
   why=="401" and chain marker missing with changed token -> ErrChainUnknown, no POST
-  witness cannot vouch for authority chain marker (legacy writer) -> ErrChainUnknown, no POST
   high-water epoch > disk epoch     -> refuse (backup restore), runbook
+  witness cannot vouch for authority chain marker (legacy writer) -> ErrChainUnknown, no POST
   quarantine names this grant       -> ErrTerminal, never POST (login clears)
   journal for another credential     -> discard, it describes a session that is gone
   journal sent, later disk epoch     -> discard: an accepted refresh rotates, so it never was
@@ -408,3 +408,12 @@ witness sees a different chain, lets one attempt through, the portal answers `in
 witness survives. The runbook therefore says: never restore a `.bak` that predates the first Keryx
 write; re-sign-in instead. Closing that last window needs a fact the file does not carry, so it is a
 drill item, not a unit test.
+
+Two chain-marker assumptions are worth naming. An older-binary rotation is indistinguishable from
+an older-binary login: either can write the witness without a chain id, so after a mixed
+downgrade/upgrade any refresh refuses with `ErrChainUnknown` until a login from this build writes
+both markers. The refusal is fail-closed; the cost is availability until that login. Second, the
+defense assumes a Hermes re-login rebuilds `providers.nous` from its whitelist and drops the unknown
+`credential_chain` field (consistent with the credential table above). If a Hermes version preserves
+the field on a fresh login, an old 401 could again look same-chain; verify that source before
+claiming coexistence across a Hermes login.

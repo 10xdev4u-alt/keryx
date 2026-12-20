@@ -933,16 +933,16 @@ func TestHighWaterNeverMovesBackwards(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := testRefresher(filepath.Join(dir, "auth.json"), state, "http://127.0.0.1:1")
-	if err := r.recordHighWater(Credential{RefreshToken: "chain-a", Epoch: 6}); err != nil {
+	if err := r.recordHighWater(Credential{RefreshToken: "chain-a", Epoch: 6}, true); err != nil {
 		t.Fatal(err)
 	}
 	assertHighWater(t, state, 9)
-	if err := r.recordHighWater(Credential{RefreshToken: "chain-a", Epoch: 11}); err != nil {
+	if err := r.recordHighWater(Credential{RefreshToken: "chain-a", Epoch: 11}, true); err != nil {
 		t.Fatal(err)
 	}
 	assertHighWater(t, state, 11)
 	// A different chain replaces the witness rather than being refused by it.
-	if err := r.recordHighWater(Credential{RefreshToken: "chain-b", Epoch: 1}); err != nil {
+	if err := r.recordHighWater(Credential{RefreshToken: "chain-b", Epoch: 1}, true); err != nil {
 		t.Fatal(err)
 	}
 	assertHighWater(t, state, 1)

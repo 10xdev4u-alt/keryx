@@ -80,7 +80,7 @@ func ReadWitness(stateDir string) (Witness, bool, error) {
 // recordHighWater keeps a chain's witness monotonic and replaces it when the
 // chain changes. A late journal replay must not lower a witness a newer apply
 // raised; a re-login's first apply must not be refused by the old chain's.
-func (r *Refresher) recordHighWater(c Credential) error {
+func (r *Refresher) recordHighWater(c Credential, healChain bool) error {
 	fp := Fingerprint(c.RefreshToken)
 	next := highWater{Epoch: c.Epoch, Fingerprint: fp, ChainID: c.ChainID}
 	if data, err := os.ReadFile(r.highWaterPath()); err == nil {
@@ -91,9 +91,11 @@ func (r *Refresher) recordHighWater(c Credential) error {
 		// Same chain: only move forward. A different chain, including a legacy
 		// file written before fingerprints existed, replaces the witness. A
 		// same-chain witness written before chain markers is healed with the
-		// higher epoch and the chain marker attached.
+		// higher epoch and the chain marker only when healChain is true: the
+		// Replay repair path passes false so evidence of an epoch cannot
+		// launder a legacy writer's chainless witness into a chain voucher.
 		if hw.Fingerprint == fp && hw.Epoch >= c.Epoch {
-			if c.ChainID == "" || hw.ChainID == c.ChainID {
+			if c.ChainID == "" || hw.ChainID == c.ChainID || !healChain {
 				return nil
 			}
 			next.Epoch = hw.Epoch
