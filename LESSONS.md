@@ -63,3 +63,7 @@ delete it if it has one.
   POSTs, so a `--drill` and `--portal-url` that it did not use made the documented command fail and
   invited someone to relax the flags on `refresh` — enforced by `validateStore` and
   `TestDrillRefusals` ("boot does not take a portal").
+- **A kill mid-write leaves a second complete authority in a temp** — because a SIGKILL between fsync
+  and rename skipped the deferred cleanup, leaving `.keryx-*` in `~/.hermes` holding the new token
+  forever — enforced by the named writer identity plus sweep in `temp.go`, by
+  `TestSweepKeepsALiveWritersTempAndRemovesADeadWritersTemp`, and by drill row 4's no-temp assertion.

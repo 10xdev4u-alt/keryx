@@ -220,9 +220,22 @@ func renderAuthority(path string, data []byte, c Credential, forceActive bool) (
 // writeFileAtomic writes data to a temp file in the same directory, fsyncs it,
 // renames it over path, and fsyncs the directory. The directory fsync is the
 // step that makes the rename durable across a power cut.
+//
+// Before creating the temp it sweeps stale temps for this target. All writers
+// hold the target's writer lock across create→rename (auth.json, its .bak and
+// witness under WithAuthLock; the journal's callers hold the same lock), and
+// the temp name also carries the writer's identity, so the sweep removes only
+// a temp whose writer is provably dead. The sweep is best-effort hygiene: a
+// directory that cannot be listed or a temp that cannot be removed must not
+// block the credential write.
+// sweepBeforeWrite is sweepStaleTemps; tests swap it to prove a sweep failure
+// is hygiene and never blocks a credential write.
+var sweepBeforeWrite = sweepStaleTemps
+
 func writeFileAtomic(path string, data []byte) error {
 	dir := filepath.Dir(path)
-	f, err := os.CreateTemp(dir, ".keryx-*")
+	_ = sweepBeforeWrite(path)
+	f, err := os.CreateTemp(dir, tempPattern(path))
 	if err != nil {
 		return err
 	}
