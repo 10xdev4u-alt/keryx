@@ -26,6 +26,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -87,6 +88,7 @@ func ParseMode(s string) (Mode, bool) {
 // beside a live credential and its output ends up in issue comments.
 type State struct {
 	Posts              int    `json:"posts"`
+	Upstream           int    `json:"upstream"`
 	Mode               string `json:"mode"`
 	AccessFingerprint  string `json:"access_fp"`
 	RefreshFingerprint string `json:"refresh_fp"`
@@ -98,14 +100,15 @@ type State struct {
 // Use New for an in-process test, NewPortal for a server you run yourself
 // (the drill's stubd), so the same state machine is behind both.
 type Portal struct {
-	mu      sync.Mutex
-	mode    Mode
-	access  string
-	refresh string
-	spent   map[string]bool
-	revoked bool
-	posts   int
-	seq     int
+	mu       sync.Mutex
+	mode     Mode
+	access   string
+	refresh  string
+	spent    map[string]bool
+	revoked  bool
+	posts    int
+	upstream int
+	seq      int
 
 	// The device flow: one code per request, approved after devicePending polls
 	// answer authorization_pending. A login test that never sees a pending answer
@@ -214,6 +217,14 @@ func (p *Portal) Posts() int {
 	return p.posts
 }
 
+// UpstreamRequests is how many requests the stub answered as the inference
+// endpoint, including ones refused with 401.
+func (p *Portal) UpstreamRequests() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.upstream
+}
+
 // Tokens returns the currently valid pair. It is for in-process tests that drive
 // the stub directly; the HTTP surface reports fingerprints instead.
 func (p *Portal) Tokens() (access, refresh string) {
@@ -236,6 +247,7 @@ func (p *Portal) State() State {
 	defer p.mu.Unlock()
 	return State{
 		Posts:              p.posts,
+		Upstream:           p.upstream,
 		Mode:               modeName(p.mode),
 		AccessFingerprint:  cred.Fingerprint(p.access),
 		RefreshFingerprint: cred.Fingerprint(p.refresh),
@@ -283,7 +295,9 @@ func (p *Portal) Release() {
 }
 
 // ServeHTTP routes the paths the stub answers: the token endpoint, the state
-// snapshot, the mode switch, the release gate, and a 404 for everything else.
+// snapshot, the mode switch, the release gate, the four inference routes a
+// drilled daemon forwards to its loopback upstream, and a 404 for everything
+// else.
 func (p *Portal) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
 	case "/api/oauth/token":
@@ -309,8 +323,49 @@ func (p *Portal) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.Release()
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(p.State())
+	case "/v1/models", "/v1/chat/completions", "/v1/completions", "/v1/embeddings":
+		p.serveInference(w, r)
 	default:
 		http.NotFound(w, r)
+	}
+}
+
+// serveInference is the stub's inference half, so `keryx serve --drill
+// --portal-url <stub>` can point both its upstream and its portal at one
+// loopback process. It accepts only the access token the stub currently holds;
+// any other bearer gets the 401 that drives the proxy's refresh path. Requests
+// are counted in State.Upstream alongside the token endpoint's Posts.
+func (p *Portal) serveInference(w http.ResponseWriter, r *http.Request) {
+	wantMethod := http.MethodPost
+	if r.URL.Path == "/v1/models" {
+		wantMethod = http.MethodGet
+	}
+	if r.Method != wantMethod {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, 1<<20))
+
+	p.mu.Lock()
+	p.upstream++
+	valid := !p.revoked && r.Header.Get("Authorization") == "Bearer "+p.access
+	p.mu.Unlock()
+
+	w.Header().Set("Content-Type", "application/json")
+	if !valid {
+		w.WriteHeader(http.StatusUnauthorized)
+		fmt.Fprint(w, `{"error":{"message":"invalid access token","type":"authentication_error"}}`)
+		return
+	}
+	switch r.URL.Path {
+	case "/v1/models":
+		fmt.Fprint(w, `{"object":"list","data":[{"id":"drill-model","object":"model","owned_by":"drill"}]}`)
+	case "/v1/chat/completions":
+		fmt.Fprint(w, `{"id":"drill-completion","object":"chat.completion","model":"drill-model","choices":[{"index":0,"message":{"role":"assistant","content":"drill"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)
+	case "/v1/completions":
+		fmt.Fprint(w, `{"id":"drill-completion","object":"text_completion","model":"drill-model","choices":[{"index":0,"text":"drill","finish_reason":"stop"}]}`)
+	case "/v1/embeddings":
+		fmt.Fprint(w, `{"object":"list","data":[{"object":"embedding","embedding":[0.1],"index":0}],"model":"drill-model","usage":{"prompt_tokens":1,"total_tokens":1}}`)
 	}
 }
 
