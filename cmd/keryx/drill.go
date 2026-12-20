@@ -21,12 +21,9 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
 
 	"github.com/10xdev4u-alt/keryx/internal/cred"
 )
@@ -92,11 +89,11 @@ func runDrillRefresh(args []string, out, errOut io.Writer) int {
 		fmt.Fprintln(errOut, "keryx drill refresh: --portal-url is required")
 		return 4
 	}
-	if err := loopbackURL(*portalURL); err != nil {
+	if err := cred.ValidatePortalURL(*portalURL, true); err != nil {
 		fmt.Fprintf(errOut, "keryx drill refresh: %v\n", err)
 		return 4
 	}
-	root, stateDir, authPath, code := drillPaths(errOut)
+	root, stateDir, authPath, code := drillPaths("drill", errOut)
 	if code != 0 {
 		return code
 	}
@@ -117,7 +114,7 @@ func runDrillBoot(args []string, out, errOut io.Writer) int {
 	if err := fs.Parse(args); err != nil {
 		return 4
 	}
-	root, stateDir, authPath, code := drillPaths(errOut)
+	root, stateDir, authPath, code := drillPaths("drill", errOut)
 	if code != 0 {
 		return code
 	}
@@ -137,30 +134,30 @@ func runDrillBoot(args []string, out, errOut io.Writer) int {
 // The state check keeps a journal from outliving the run; the authority check
 // keeps an easy paste (the right KERYX_STATE_DIR, the real HOME) from replacing
 // the live credential while every other refusal stays green.
-func drillPaths(errOut io.Writer) (root, stateDir, authPath string, code int) {
+func drillPaths(command string, errOut io.Writer) (root, stateDir, authPath string, code int) {
 	stateDir = os.Getenv("KERYX_STATE_DIR")
 	if stateDir == "" {
-		fmt.Fprintln(errOut, "keryx drill: KERYX_STATE_DIR must be set; it is where the journal lives")
+		fmt.Fprintf(errOut, "keryx %s: KERYX_STATE_DIR must be set; it is where the journal lives\n", command)
 		return "", "", "", 4
 	}
 	root, err := drillRoot(stateDir)
 	if err != nil {
-		fmt.Fprintf(errOut, "keryx drill: %v\n", err)
+		fmt.Fprintf(errOut, "keryx %s: %v\n", command, err)
 		return "", "", "", 4
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
-		fmt.Fprintf(errOut, "keryx drill: %v\n", err)
+		fmt.Fprintf(errOut, "keryx %s: %v\n", command, err)
 		return "", "", "", 4
 	}
 	authPath = filepath.Join(home, ".hermes", "auth.json")
 	if err := checkThrowaway("HOME (the authority's directory)", filepath.Dir(authPath), root); err != nil {
-		fmt.Fprintf(errOut, "keryx drill: %v\n", err)
-		fmt.Fprintf(errOut, "keryx drill: set HOME to a directory inside %s; docs/runbook/drill.md shows the sandbox\n", root)
+		fmt.Fprintf(errOut, "keryx %s: %v\n", command, err)
+		fmt.Fprintf(errOut, "keryx %s: set HOME to a directory inside %s; docs/runbook/drill.md shows the sandbox\n", command, root)
 		return "", "", "", 4
 	}
 	if _, err := os.Stat(filepath.Dir(authPath)); err != nil {
-		fmt.Fprintf(errOut, "keryx drill: %v\nkeryx drill: create %s and put the seed authority in it\n", err, filepath.Dir(authPath))
+		fmt.Fprintf(errOut, "keryx %s: %v\nkeryx %s: create %s and put the seed authority in it\n", command, err, command, filepath.Dir(authPath))
 		return "", "", "", 4
 	}
 	// The directory can be inside the root while auth.json itself is a link out
@@ -168,21 +165,21 @@ func drillPaths(errOut io.Writer) (root, stateDir, authPath string, code int) {
 	// would be the live credential and the drill would report a rotation of it.
 	realAuth, err := cred.Resolve(authPath)
 	if err != nil {
-		fmt.Fprintf(errOut, "keryx drill: %v\n", err)
+		fmt.Fprintf(errOut, "keryx %s: %v\n", command, err)
 		return "", "", "", 4
 	}
 	if !cred.Within(root, realAuth) {
-		fmt.Fprintf(errOut, "keryx drill: %s resolves to %s, outside the drill root %s; the authority must be a file in the sandbox\n", authPath, realAuth, root)
+		fmt.Fprintf(errOut, "keryx %s: %s resolves to %s, outside the drill root %s; the authority must be a file in the sandbox\n", command, authPath, realAuth, root)
 		return "", "", "", 4
 	}
 	// After the checks, so a refusal leaves nothing behind: a directory created
 	// before the refusal is a directory exit 4 did not mean to make.
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
-		fmt.Fprintf(errOut, "keryx drill: %v\n", err)
+		fmt.Fprintf(errOut, "keryx %s: %v\n", command, err)
 		return "", "", "", 4
 	}
 	if err := checkJournalChain(authPath, stateDir); err != nil {
-		fmt.Fprintf(errOut, "keryx drill: %v\n", err)
+		fmt.Fprintf(errOut, "keryx %s: %v\n", command, err)
 		return "", "", "", 4
 	}
 	return root, stateDir, authPath, 0
@@ -330,39 +327,6 @@ func report(command string, r *cred.Refresher, outcome cred.Outcome, err error, 
 		}
 	}
 	return drillExit(err)
-}
-
-// loopbackURL refuses anything that is not a loopback HTTP endpoint. The drill's
-// stub is on loopback and the real portal is not, so this is the guard that
-// keeps a drill from redeeming the real token (PLAN.md §9).
-func loopbackURL(raw string) error {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return fmt.Errorf("--portal-url %q is not a URL: %v", raw, err)
-	}
-	if u.Scheme != "http" && u.Scheme != "https" {
-		return fmt.Errorf("--portal-url %q is not http or https", raw)
-	}
-	if !loopbackHost(u) {
-		return fmt.Errorf("--portal-url %q is not loopback; a drill must not reach the real portal", raw)
-	}
-	return nil
-}
-
-// loopbackHost reports whether the URL names this machine. One predicate,
-// because a login refuses loopback without --drill and a drill requires it; two
-// spellings would disagree.
-//
-// The spellings are the ones a resolver treats as local: "localhost" in any
-// case and with a trailing dot, a loopback IP, and the unspecified address
-// (dialling 0.0.0.0 or :: reaches this machine).
-func loopbackHost(u *url.URL) bool {
-	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
-	if host == "localhost" {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && (ip.IsLoopback() || ip.IsUnspecified())
 }
 
 func snapshot(command string, r *cred.Refresher, outcome cred.Outcome, err error) drillSnapshot {

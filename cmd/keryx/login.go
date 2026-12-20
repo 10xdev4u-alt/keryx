@@ -61,41 +61,20 @@ func runLogin(args []string, in io.Reader, out, errOut io.Writer) int {
 		return 4
 	}
 
-	portal := defaultPortalURL
-	if *portalURL != "" {
-		portal = *portalURL
+	portal, resolveErr := cred.ResolvePortalURL(*portalURL, defaultPortalURL, *drill)
+	if resolveErr != nil {
+		fmt.Fprintf(errOut, "keryx login: %v\n", resolveErr)
+		return 4
 	}
 	var authPath, stateDir string
 	if *drill {
-		if *portalURL == "" {
-			fmt.Fprintln(errOut, "keryx login: --drill requires --portal-url, so a drill cannot reach the real portal by omission")
-			return 4
-		}
-		if err := loopbackURL(portal); err != nil {
-			fmt.Fprintf(errOut, "keryx login: %v\n", err)
-			return 4
-		}
-		root, dir, path, code := drillPaths(errOut)
+		root, dir, path, code := drillPaths("login", errOut)
 		if code != 0 {
 			return code
 		}
 		cred.EnableDrillSeam(root)
 		authPath, stateDir = path, dir
 	} else {
-		if *portalURL != "" {
-			if err := httpsURL(portal); err != nil {
-				fmt.Fprintf(errOut, "keryx login: %v\n", err)
-				fmt.Fprintln(errOut, "keryx login: a non-loopback portal must be https; a loopback one is a --drill")
-				return 4
-			}
-			// https://localhost passes the scheme check and reaches a server on
-			// this machine, which would write the real authority from a stub. The
-			// usage text already says loopback needs --drill; enforce it.
-			if u, err := url.Parse(portal); err == nil && loopbackHost(u) {
-				fmt.Fprintf(errOut, "keryx login: --portal-url %q is loopback; a loopback portal is a --drill\n", portal)
-				return 4
-			}
-		}
 		home, err := os.UserHomeDir()
 		if err != nil {
 			fmt.Fprintf(errOut, "keryx login: %v\n", err)
@@ -255,19 +234,6 @@ func loginFailure(err error, timeout time.Duration, errOut io.Writer) int {
 // command, not in internal/cred: the package that owns the credential must be
 // runnable against a stub without naming production.
 const defaultPortalURL = "https://portal.nousresearch.com"
-
-// httpsURL refuses anything but https, so a mistyped --portal-url cannot send a
-// token to a plaintext host.
-func httpsURL(raw string) error {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return fmt.Errorf("--portal-url %q is not a URL: %v", raw, err)
-	}
-	if u.Scheme != "https" || u.Host == "" {
-		return fmt.Errorf("--portal-url %q must be an absolute https URL", raw)
-	}
-	return nil
-}
 
 // hasGraphicalSession reports whether opening a browser could reach a display.
 // Headless Linux and a session over ssh have neither variable; a login there
