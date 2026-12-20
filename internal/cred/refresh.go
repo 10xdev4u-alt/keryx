@@ -276,9 +276,10 @@ func (r *Refresher) Replay() (Outcome, error) {
 //
 //   - sent: the POST may have been received. Report unknown and keep the file,
 //     because deleting it is exactly the "re-post and revoke" mistake;
-//   - answered, non-200: classify and remove. The classification is what the
-//     caller needs, and keeping the file would make a rejection outlive the
-//     sign-in that fixed it;
+//   - answered, non-200: classify. A terminal refusal records quarantine and
+//     removes the journal; a challenge (428 / challenge_required) keeps the
+//     answered journal as the durable CHALLENGE state; other rejections remove
+//     the file so they do not outlive the sign-in that fixed them;
 //   - answered, 200: apply at most once. If the authority already carries the
 //     answer's epoch, the write happened before a crash and only the unlink was
 //     lost.

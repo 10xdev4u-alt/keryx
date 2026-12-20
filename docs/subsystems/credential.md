@@ -79,7 +79,8 @@ refresh(why):                          # why = ticker | 401 | force
   journal sent, later disk epoch     -> discard: an accepted refresh rotates, so it never was
   journal sent, same credential      -> unresolved: never POST (re-login changes the token)
   journal answered 200, same epoch+1 -> already applied: repair witness, unlink, no POST
-  journal answered else              -> classify, unlink, return (never outlive a re-login)
+  journal answered else              -> classify; challenge keeps the journal as CHALLENGE;
+                                         other non-200 unlinks (never outlive a re-login)
   disk_rt_fp != rt_fp_seen           -> adopt peer's rotation
   why=="ticker" and >10m left        -> return, nothing stale
   why=="401" and a fresh different access token is on disk -> retry, no refresh
@@ -335,8 +336,9 @@ stub.
 ## Failure vocabulary
 
 `terminal` = `invalid_grant`, `invalid_token`, `refresh_token_reused`, or 401/403 without
-`x-vercel-mitigated`. Everything else is transient, except a **challenge**: a 428 or an explicit
-`challenge_required` error is `ErrChallenge`, the plan's kill criterion. It is neither retryable nor a
+`x-vercel-mitigated`. Everything else is transient, except a **challenge**: a 428 status or a
+`challenge_required` error code on a non-5xx answer is `ErrChallenge`, the plan's kill criterion. A
+5xx status is classified retryable before its body is read. `ErrChallenge` is neither retryable nor a
 dead grant: the answered journal is kept as the durable `CHALLENGE` state (status reports it and no
 later refresh or replay POSTs again) until a human acts, and boot exits 2 naming the browser
 challenge.
