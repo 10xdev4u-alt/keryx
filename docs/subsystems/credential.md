@@ -59,12 +59,15 @@ witness write fails, the chainless witness sits at the journal's epoch with the 
 fingerprint and an answered 200 journal carrying the matching chain id. `journalVouchesLegacyRepair`
 recognizes exactly that partial-apply shape and lets `resolveJournalLocked` repair the witness to the
 authority's chain and retire the journal without another POST (in both `Refresh` and `Replay`).
-Older writers do not write `credential_chain` into the journal, so their chainless witnesses stay
-refused; ticker, force and 401 refreshes refuse without POSTing or healing until a login from this
-build writes both markers. A current login also writes the chain id into the witness, so the normal
-upgrade path stamps both files together. `Replay` demands the same vouch after `refuseRestore` and
-before resolving any journal, so boot refuses (serve exits 2) instead of applying a legacy binary's
-journal onto a chainless witness.
+because the vouch requires the witness and journal fingerprints to equal the authority's, a partial
+apply whose 200 answer rotated the refresh token (the authority fingerprint differs from the
+witness/journal) is not auto-repaired: `Refresh` and `Replay` return `ErrChainUnknown` with zero
+POSTs until a human runs `keryx login`. Older writers do not write `credential_chain` into the
+journal, so their chainless witnesses stay refused; ticker, force and 401 refreshes refuse without
+POSTing or healing until a login from this build writes both markers. A current login also writes
+the chain id into the witness, so the normal upgrade path stamps both files together. `Replay`
+demands the same vouch after `refuseRestore` and before resolving any journal, so boot refuses
+(serve exits 2) instead of applying a legacy binary's journal onto a chainless witness.
 
 ## Atomic writes and the stale-temp sweep
 

@@ -276,6 +276,7 @@ not burn the restart budget, which is why `RestartPreventExitStatus=2` exists in
   without a chain id is refused with `ErrChainUnknown`, including after a peer rotates that
   replacement grant (fingerprint inequality is never evidence). The only chainless-witness repair
   accepted is an answered 200 journal from this build carrying the matching chain id at the exact
-  partial-apply shape (chainless witness at the journal's epoch, authority at epoch+1), in both
-  `Refresh` and `Replay`.
+  partial-apply shape (chainless witness at the journal's epoch, authority at epoch+1, unchanged
+  refresh-token fingerprint), in both `Refresh` and `Replay`; a rotated partial apply stays
+  `ErrChainUnknown` until `keryx login`.
 - `-race` clean while a server is starting, serving, and shutting down.

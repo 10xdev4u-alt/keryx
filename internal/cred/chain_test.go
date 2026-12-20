@@ -609,6 +609,168 @@ func TestJournalRepairRequiresExactPartialApplyShape(t *testing.T) {
 	}
 }
 
+// TestJournalRepairRejectsMismatchedChain: the validated partial-apply repair
+// requires the journal's chain id to equal the authority's. A chainless witness
+// beside a journal naming another chain is refused, not treated as evidence.
+func TestJournalRepairRejectsMismatchedChain(t *testing.T) {
+	sandboxHome(t)
+	now := testNow()
+	dir := t.TempDir()
+	state := filepath.Join(dir, "state")
+	auth := filepath.Join(dir, "auth.json")
+	chain := "chain-authority"
+	doc := fmt.Sprintf(`{
+  "version": 3,
+  "active_provider": "nous",
+  "providers": {"nous": {
+    "access_token": "new-access",
+    "refresh_token": "legacy-refresh",
+    "token_type": "Bearer",
+    "scope": "inference:invoke",
+    "expires_at": %q,
+    "credential_epoch": 4,
+    "credential_chain": %q
+  }}
+}`, now.Add(time.Hour).UTC().Format(time.RFC3339), chain)
+	if err := os.WriteFile(auth, []byte(doc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	seedWitness(t, state, highWater{Epoch: 3, Fingerprint: Fingerprint("legacy-refresh")})
+	if err := WriteJournal(JournalPath(state), Journal{
+		Phase:              PhaseAnswered,
+		Epoch:              3,
+		SentAt:             now,
+		AnsweredAt:         now,
+		RefreshFingerprint: Fingerprint("legacy-refresh"),
+		Status:             200,
+		Body:               tokenAnswer("new-access", "", 3600),
+		ChainID:            "chain-journal-other",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	portal := newPortal(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Error("POSTed on a mismatched journal chain")
+	})
+	r := testRefresher(auth, state, portal.srv.URL)
+	if _, _, err := r.Refresh(context.Background(), WhyTicker, TokenHandle{}); !errors.Is(err, ErrChainUnknown) {
+		t.Fatalf("Refresh err = %v, want ErrChainUnknown", err)
+	}
+	if outcome, err := r.Replay(); !errors.Is(err, ErrChainUnknown) || outcome != OutcomeNone {
+		t.Fatalf("Replay = %q, %v; want none/ErrChainUnknown", outcome, err)
+	}
+	if hw := readWitness(t, state); hw.Epoch != 3 || hw.ChainID != "" {
+		t.Fatalf("witness = %+v, want epoch 3 chainless untouched", hw)
+	}
+	if _, ok, err := ReadJournal(JournalPath(state)); !ok || err != nil {
+		t.Fatalf("journal ok=%v err=%v, want kept", ok, err)
+	}
+}
+
+// TestJournalNamingAnotherChainCannotApply: a journal whose fingerprint matches
+// the authority but whose chain id names a different login must not be applied
+// even when the witness vouches for the authority's chain; applying it would
+// silently rewrite the authority's chain marker.
+func TestJournalNamingAnotherChainCannotApply(t *testing.T) {
+	sandboxHome(t)
+	now := testNow()
+	dir := t.TempDir()
+	state := filepath.Join(dir, "state")
+	auth := writeAuth(t, dir, "old-access", "old-refresh", now.Add(time.Hour), 3)
+	chain := testChainID("old-refresh")
+	seedWitness(t, state, highWater{Epoch: 3, Fingerprint: Fingerprint("old-refresh"), ChainID: chain})
+	if err := WriteJournal(JournalPath(state), Journal{
+		Phase:              PhaseAnswered,
+		Epoch:              3,
+		SentAt:             now,
+		AnsweredAt:         now,
+		RefreshFingerprint: Fingerprint("old-refresh"),
+		Status:             200,
+		Body:               tokenAnswer("new-access", "old-refresh", 3600),
+		ChainID:            "chain-other-login",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	beforeAuth, err := os.ReadFile(auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	portal := newPortal(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Error("POSTed instead of refusing a mismatched journal chain")
+	})
+	r := testRefresher(auth, state, portal.srv.URL)
+	if _, _, err := r.Refresh(context.Background(), WhyForce, TokenHandle{}); !errors.Is(err, ErrChainUnknown) {
+		t.Fatalf("Refresh err = %v, want ErrChainUnknown", err)
+	}
+	if outcome, err := r.Replay(); !errors.Is(err, ErrChainUnknown) || outcome != OutcomeNone {
+		t.Fatalf("Replay = %q, %v; want none/ErrChainUnknown", outcome, err)
+	}
+	afterAuth, err := os.ReadFile(auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(afterAuth) != string(beforeAuth) {
+		t.Fatal("a journal naming another chain rewrote the authority")
+	}
+	if hw := readWitness(t, state); hw.ChainID != chain || hw.Epoch != 3 {
+		t.Fatalf("witness = %+v, want chain %q epoch 3 untouched", hw, chain)
+	}
+	if _, ok, err := ReadJournal(JournalPath(state)); !ok || err != nil {
+		t.Fatalf("journal ok=%v err=%v, want kept", ok, err)
+	}
+	if portal.posts.Load() != 0 {
+		t.Fatalf("POSTs = %d, want 0", portal.posts.Load())
+	}
+}
+
+// TestLegacyJournalApplyKeepsJournalChain: a legacy authority (no marker)
+// applying a journal that carries credential_chain must adopt that chain id in
+// both the authority and the witness rather than minting a fresh one, so a
+// later partial-apply repair can still validate.
+func TestLegacyJournalApplyKeepsJournalChain(t *testing.T) {
+	sandboxHome(t)
+	now := testNow()
+	dir := t.TempDir()
+	state := filepath.Join(dir, "state")
+	if err := writeAuthNoEpoch(t, dir, "old-access", "old-refresh", now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	auth := filepath.Join(dir, "auth.json")
+	const chain = "chain-from-journal"
+	if err := WriteJournal(JournalPath(state), Journal{
+		Phase:              PhaseAnswered,
+		Epoch:              0,
+		SentAt:             now,
+		AnsweredAt:         now,
+		RefreshFingerprint: Fingerprint("old-refresh"),
+		Status:             200,
+		Body:               tokenAnswer("new-access", "old-refresh", 3600),
+		ChainID:            chain,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	portal := newPortal(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Error("POSTed instead of replaying the journal")
+	})
+	r := testRefresher(auth, state, portal.srv.URL)
+	outcome, err := r.Replay()
+	if err != nil || outcome != OutcomeRefreshed {
+		t.Fatalf("Replay = %q, %v; want refreshed", outcome, err)
+	}
+	disk, err := Read(auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if disk.ChainID != chain || disk.AccessToken != "new-access" {
+		t.Fatalf("authority = %+v, want chain %q and new access token", disk, chain)
+	}
+	if hw := readWitness(t, state); hw.ChainID != chain {
+		t.Fatalf("witness chain = %q, want %q", hw.ChainID, chain)
+	}
+	if portal.posts.Load() != 0 {
+		t.Fatalf("POSTs = %d, want 0", portal.posts.Load())
+	}
+}
+
 // TestPeerRotationOverLegacyWitnessIsRefused: fingerprint inequality is not
 // proof of the failed login's chain. An older login preserves the marker and
 // leaves a chainless witness for its new refresh token; a peer rotation of that
@@ -658,6 +820,11 @@ func TestPeerRotationOverLegacyWitnessIsRefused(t *testing.T) {
 // validate a repair: Refresh (and Replay) retire the journal and stamp the
 // witness with the authority's chain without another POST. A legacy journal
 // without the field is not accepted as evidence.
+//
+// Only the non-rotating shape is auto-repaired: the witness and journal
+// fingerprints must match the authority's. A rotated answer (authority carry
+// a new refresh token while the witness/journal still name the old one) stays
+// ErrChainUnknown until keryx login.
 func TestPartialLegacyRefreshJournalRepair(t *testing.T) {
 	for _, via := range []string{"refresh", "replay"} {
 		t.Run(via, func(t *testing.T) {
