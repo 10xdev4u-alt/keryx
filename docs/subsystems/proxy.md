@@ -65,7 +65,9 @@ same request once only if it gets a different token from the same login chain. T
 whether a peer already rotated the same chain (nothing is redeemed) or a refresh is needed; a login
 that replaced the grant in the meantime is not an answer to the old 401, and the credential refuses
 with `ErrChainReplaced` (or `ErrChainUnknown` when a legacy marker cannot prove the chain). The proxy
-also refuses a returned handle whose chain differs from a known failed chain or is missing.
+also refuses a returned handle whose chain differs from a known failed chain or is missing when the
+failed handle named a chain; when both chains are empty (legacy fixtures) it still retries a rotated
+token.
 
 If the credential returns the same token, no token, an error, a different chain, or the retry is
 refused again, the portal's answer goes to the client unchanged. The first 401 body is closed without

@@ -1568,7 +1568,7 @@ func TestEpochBoundary(t *testing.T) {
 	dir := t.TempDir()
 	state := filepath.Join(dir, "state")
 	auth := writeAuth(t, dir, "old-access", "old-refresh", testNow().Add(time.Hour), 8)
-	witness := fmt.Sprintf(`{"epoch":9,"refresh_fingerprint":%q}`+"\n", Fingerprint("old-refresh"))
+	witness := fmt.Sprintf(`{"epoch":9,"refresh_fingerprint":%q,"credential_chain":%q}`+"\n", Fingerprint("old-refresh"), testChainID("old-refresh"))
 	if err := os.MkdirAll(state, 0o700); err != nil {
 		t.Fatal(err)
 	}

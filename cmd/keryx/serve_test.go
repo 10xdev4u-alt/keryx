@@ -1266,6 +1266,7 @@ func TestServeRefreshesAtThePortalAndRetries(t *testing.T) {
 // the new token, and zero token POSTs even when the new grant is near expiry
 // and the old code would have redeemed it.
 func TestServe401DoesNotRetryAfterALoginReplacesTheGrant(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	for _, tc := range []struct {
 		name    string
 		expires time.Duration
@@ -1367,6 +1368,7 @@ func TestServe401DoesNotRetryAfterALoginReplacesTheGrant(t *testing.T) {
 // the chain marker (as Hermes's in-place refresh does) between the admitted
 // request and its 401 still adopts the peer's token and retries without a POST.
 func TestServe401RetriesWithPeerRotationOnTheSameChain(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	upstream := &fakePortal{status: http.StatusUnauthorized}
 	entered := make(chan struct{})
 	hold := make(chan struct{})

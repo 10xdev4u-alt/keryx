@@ -269,6 +269,9 @@ not burn the restart budget, which is why `RestartPreventExitStatus=2` exists in
   is already quarantined at boot exits 2; an unreadable quarantine also exits 2; an access-token
   read of a quarantined grant reports the terminal refusal, and a login re-admits the new grant.
 - A login that replaces the grant between a request's token read and its 401 causes no retry and
-  zero POSTs (fresh or near-expiry replacement); a same-chain peer rotation between the read and the
-  401 still retries with the peer's token and zero POSTs.
+  zero POSTs (fresh or near-expiry replacement). A same-chain peer rotation between the read and the
+  401 still retries with the peer's token and zero POSTs when the peer token is more than the 120 s
+  freshness floor from expiry; inside the floor the credential may redeem the peer's refresh token
+  instead (still same-chain). A legacy login that kept the chain marker while rewriting the witness
+  without a chain id is refused with `ErrChainUnknown`.
 - `-race` clean while a server is starting, serving, and shutting down.

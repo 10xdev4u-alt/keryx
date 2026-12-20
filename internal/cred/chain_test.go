@@ -17,6 +17,7 @@ import (
 // old 401 must not be replayed under B or redeem B's refresh token even when B
 // is freshly renewed or nearly expired.
 func Test401AfterLoginReplacesGrantDoesNotRetryOrPost(t *testing.T) {
+	sandboxHome(t)
 	for _, tc := range []struct {
 		name    string
 		seconds int
@@ -79,6 +80,7 @@ func Test401AfterLoginReplacesGrantDoesNotRetryOrPost(t *testing.T) {
 // login chain keeps the chain marker, so both the stale-access-token path and
 // the locked adopt path still hand the newer token to the retry without a POST.
 func Test401PeerRotationSameChainAdoptsAndRetries(t *testing.T) {
+	sandboxHome(t)
 	t.Run("newer disk token", func(t *testing.T) {
 		dir := t.TempDir()
 		auth := writeAuth(t, dir, "old-access", "old-refresh", testNow().Add(time.Hour), 3)
@@ -136,12 +138,23 @@ func Test401PeerRotationSameChainAdoptsAndRetries(t *testing.T) {
 		})
 		r := testRefresher(auth, filepath.Join(dir, "state"), portal.srv.URL)
 
-		peerHolds := make(chan struct{})
+		started := make(chan struct{})
+		readOld := make(chan struct{})
+		oldHook := refreshAfterRead
+		refreshAfterRead = func() {
+			refreshAfterRead = func() {}
+			close(readOld)
+		}
+		t.Cleanup(func() { refreshAfterRead = oldHook })
+
 		peerDone := make(chan struct{})
 		go func() {
 			_ = WithAuthLock(auth, 2*time.Second, func() error {
-				close(peerHolds)
-				time.Sleep(60 * time.Millisecond)
+				close(started)
+				// Wait until Refresh has read the pre-lock credential, so the
+				// peer write lands between the two reads deterministically
+				// instead of relying on a sleep.
+				<-readOld
 				if err := Write(auth, Credential{
 					AccessToken:  "peer-access",
 					RefreshToken: "peer-refresh",
@@ -157,7 +170,7 @@ func Test401PeerRotationSameChainAdoptsAndRetries(t *testing.T) {
 			close(peerDone)
 		}()
 
-		<-peerHolds
+		<-started
 		got, outcome, err := r.Refresh(context.Background(), Why401, old.Handle())
 		<-peerDone
 		if err != nil {
@@ -176,6 +189,7 @@ func Test401PeerRotationSameChainAdoptsAndRetries(t *testing.T) {
 // markers on both sides a changed access token could be a peer rotation or a
 // new login. The retry fails closed: no token, no POST.
 func Test401WithUnknownChainRefusesAChangedToken(t *testing.T) {
+	sandboxHome(t)
 	for _, tc := range []struct {
 		name      string
 		authority func(t *testing.T, dir string) string
@@ -247,6 +261,7 @@ func Test401WithUnknownChainRefusesAChangedToken(t *testing.T) {
 // the credential itself and may be refreshed. That refresh mints the chain id
 // the next request will carry.
 func Test401WithUnknownChainSameTokenHealsWithANewChain(t *testing.T) {
+	sandboxHome(t)
 	dir := t.TempDir()
 	if err := writeAuthNoEpoch(t, dir, "old-access", "old-refresh", testNow().Add(time.Hour)); err != nil {
 		t.Fatal(err)
@@ -288,6 +303,7 @@ func Test401WithUnknownChainSameTokenHealsWithANewChain(t *testing.T) {
 // TestRefreshPreservesChainAcrossRotations: one login chain keeps its identity
 // through redeem/apply rotations, while tokens and epoch move forward.
 func TestRefreshPreservesChainAcrossRotations(t *testing.T) {
+	sandboxHome(t)
 	dir := t.TempDir()
 	state := filepath.Join(dir, "state")
 	auth := writeAuth(t, dir, "old-access", "old-refresh", testNow().Add(time.Hour), 3)
@@ -325,6 +341,7 @@ func TestRefreshPreservesChainAcrossRotations(t *testing.T) {
 // TestStoreLoginMintsANewChain: every login starts a new chain, even when the
 // authority already had one, and the chain is stored atomically with tokens.
 func TestStoreLoginMintsANewChain(t *testing.T) {
+	sandboxHome(t)
 	dir := t.TempDir()
 	state := filepath.Join(dir, "state")
 	auth := filepath.Join(dir, "auth.json")
@@ -368,10 +385,141 @@ func TestStoreLoginMintsANewChain(t *testing.T) {
 	}
 }
 
+// TestLegacyLoginPreservingChainMarkerIsRefused: an older keryx login does
+// not know providers.nous.credential_chain, so Write preserves the previous
+// chain id while the login advances the epoch and rewrites the witness for its
+// new refresh token without a chain id. The upgraded daemon must not accept a
+// 401 from the previous login as a same-chain rotation, and a ticker must not
+// heal the witness and launder that state before the 401 arrives.
+func TestLegacyLoginPreservingChainMarkerIsRefused(t *testing.T) {
+	sandboxHome(t)
+	now := testNow()
+	dir := t.TempDir()
+	state := filepath.Join(dir, "state")
+	auth := filepath.Join(dir, "auth.json")
+
+	stored, err := StoreLogin(auth, state, Credential{
+		AccessToken:  "old-access",
+		RefreshToken: "old-refresh",
+		ExpiresAt:    now.Add(time.Hour),
+	}, 0, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldHandle := stored.Handle()
+
+	// What the older login binary leaves: same credential_chain field (unknown
+	// to it, preserved by Write), new tokens, higher epoch, and a witness for
+	// the new refresh token with no chain id.
+	if err := Write(auth, Credential{
+		AccessToken:  "legacy-login-access",
+		RefreshToken: "legacy-login-refresh",
+		TokenType:    "Bearer",
+		Scope:        "inference:invoke",
+		ExpiresAt:    now.Add(time.Hour),
+		Epoch:        2,
+		ChainID:      stored.ChainID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	seedWitness(t, state, highWater{Epoch: 2, Fingerprint: Fingerprint("legacy-login-refresh")})
+	beforeAuth, err := os.ReadFile(auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeWitness := readWitness(t, state)
+
+	portal := newPortal(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Error("POSTed for a legacy login that kept the old chain marker")
+		fmt.Fprint(w, tokenAnswer("should-not-exist", "should-not-exist", 3600))
+	})
+	r := testRefresher(auth, state, portal.srv.URL)
+
+	if _, _, err := r.Refresh(context.Background(), Why401, oldHandle); !errors.Is(err, ErrChainUnknown) {
+		t.Fatalf("401 after legacy login err = %v, want ErrChainUnknown", err)
+	}
+	if _, _, err := r.Refresh(context.Background(), WhyForce, TokenHandle{}); !errors.Is(err, ErrChainUnknown) {
+		t.Fatalf("ticker after legacy login err = %v, want ErrChainUnknown", err)
+	}
+	if portal.posts.Load() != 0 {
+		t.Fatalf("POSTs = %d, want 0", portal.posts.Load())
+	}
+	afterAuth, err := os.ReadFile(auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(afterAuth) != string(beforeAuth) {
+		t.Fatal("refusing a legacy-writer chain changed the authority")
+	}
+	if got := readWitness(t, state); got != beforeWitness {
+		t.Fatalf("refusing a legacy-writer chain healed the witness: %+v, want %+v", got, beforeWitness)
+	}
+
+	// A login from this build mints a new chain and witness; the old 401 is
+	// then rejected as a different chain, and refreshes work again.
+	replacement, err := StoreLogin(auth, state, Credential{
+		AccessToken:  "new-access",
+		RefreshToken: "new-refresh",
+		ExpiresAt:    now.Add(time.Hour),
+	}, 0, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if replacement.ChainID == stored.ChainID {
+		t.Fatalf("replacement chain = %q, want a new chain", replacement.ChainID)
+	}
+	if got := readWitness(t, state); got.ChainID != replacement.ChainID {
+		t.Fatalf("witness after login chain = %q, want %q", got.ChainID, replacement.ChainID)
+	}
+	if _, _, err := r.Refresh(context.Background(), Why401, oldHandle); !errors.Is(err, ErrChainReplaced) {
+		t.Fatalf("old 401 after new login err = %v, want ErrChainReplaced", err)
+	}
+}
+
+// TestPeerRotationOverLegacyWitnessStillRetries: a pre-marker witness for an
+// older refresh token is not evidence of a legacy login; a peer rotation that
+// changed the refresh token without touching the witness still adopts.
+func TestPeerRotationOverLegacyWitnessStillRetries(t *testing.T) {
+	sandboxHome(t)
+	now := testNow()
+	dir := t.TempDir()
+	state := filepath.Join(dir, "state")
+	auth := writeAuth(t, dir, "old-access", "old-refresh", now.Add(time.Hour), 1)
+	chain := testChainID("old-refresh")
+	seedWitness(t, state, highWater{Epoch: 1, Fingerprint: Fingerprint("old-refresh")})
+	if err := Write(auth, Credential{
+		AccessToken:  "peer-access",
+		RefreshToken: "peer-refresh",
+		TokenType:    "Bearer",
+		Scope:        "inference:invoke",
+		ExpiresAt:    now.Add(time.Hour),
+		Epoch:        2,
+		ChainID:      chain,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	portal := newPortal(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Error("POSTed over a same-chain peer rotation with an older legacy witness")
+		fmt.Fprint(w, tokenAnswer("should-not-exist", "should-not-exist", 3600))
+	})
+	r := testRefresher(auth, state, portal.srv.URL)
+	got, outcome, err := r.Refresh(context.Background(), Why401, TokenHandle{Token: "old-access", ChainID: chain})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outcome != OutcomeDiskToken || got.AccessToken != "peer-access" {
+		t.Fatalf("outcome=%q cred=%q, want disk_token with the peer token", outcome, got.AccessToken)
+	}
+	if portal.posts.Load() != 0 {
+		t.Fatalf("POSTs = %d, want 0", portal.posts.Load())
+	}
+}
+
 // TestCredentialChainParsing pins the legacy/malformed marker rules: absent is
 // an unknown legacy chain that still serves, while a present but malformed
 // marker is unknown state and refuses to guess.
 func TestCredentialChainParsing(t *testing.T) {
+	sandboxHome(t)
 	base := `{"providers":{"nous":{"access_token":"a","refresh_token":"r","expires_at":"2026-12-15T21:31:04Z"%s}}}`
 	c, err := Read(writeTemp(t, fmt.Sprintf(base, "")))
 	if err != nil || c.ChainID != "" {

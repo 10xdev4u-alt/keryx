@@ -47,6 +47,17 @@ either side with a changed token is `ErrChainUnknown` with the same refusal. Tha
 request admitted under login 1 from replaying, or spending a refresh token, under login 2 stored
 while it was in flight; a peer rotation of the same chain still matches and still adopts or redeems.
 
+The witness also carries `credential_chain` and must vouch for the authority's marker. An older
+keryx login preserves `providers.nous.credential_chain` (it does not know the field) while advancing
+the epoch and rewriting the witness for its new refresh token without a chain id, so the authority
+still looks same-chain. `verifyChainWitness` refuses every refresh with `ErrChainUnknown` when the
+authority has a chain id and a witness exists that neither names the same chain nor is an older
+pre-marker witness for a different refresh token (a Hermes rotation that did not touch the
+witness). A witness that names the current refresh token without a matching chain id is a legacy
+writer's record: ticker, force and 401 refreshes all refuse without POSTing or healing the witness
+until a login from this build writes both markers. A current login also writes the chain id into
+the witness, so the normal upgrade path stamps both files together.
+
 ## Atomic writes and the stale-temp sweep
 
 Every write of the authority, its `.bak`, the journal and the witness goes through
@@ -95,6 +106,7 @@ refresh(why):                          # why = ticker | 401 | force
   re-read providers.nous
   why=="401" and failed chain != disk chain -> ErrChainReplaced, no token, no POST
   why=="401" and chain marker missing with changed token -> ErrChainUnknown, no POST
+  witness cannot vouch for authority chain marker (legacy writer) -> ErrChainUnknown, no POST
   high-water epoch > disk epoch     -> refuse (backup restore), runbook
   quarantine names this grant       -> ErrTerminal, never POST (login clears)
   journal for another credential     -> discard, it describes a session that is gone
@@ -360,8 +372,10 @@ stub.
   otherwise unprovable writer's temp is never swept; a sweep failure never blocks a write.
 - A login replacing the grant between a token read and its 401 causes no retry and zero POSTs,
   fresh or near expiry; a peer rotation of the same chain still adopts and retries; a missing chain
-  marker blocks a changed token and heals on a same-token refresh; every rotation preserves the
-  chain id and every `StoreLogin` mints a new one.
+  marker blocks a changed token and heals on a same-token refresh; a legacy login that preserved
+  the authority's chain marker but rewrote the witness without a chain id is refused without POST;
+  every rotation preserves the chain id and every `StoreLogin` mints a new one and writes it to both
+  authority and witness.
 
 ## Failure vocabulary
 

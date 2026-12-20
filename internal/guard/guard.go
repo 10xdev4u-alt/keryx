@@ -43,7 +43,7 @@ const (
 // failure the kernel will not produce on demand (a no-op flock, a replaced
 // inode, an armed drill seam). Assigning one from production code turns the boot
 // proof into a no-op that no test would notice.
-var seamNames = []string{"flock", "stillSameFile", "drillBlock", "drillRoot", "statusAfterRead"}
+var seamNames = []string{"flock", "stillSameFile", "drillBlock", "drillRoot", "statusAfterRead", "refreshAfterRead"}
 
 // seamOwners is the one production assignment each seam may have: the setter
 // the drill command calls after its path checks, in the file that declares it.

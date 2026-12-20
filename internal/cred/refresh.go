@@ -170,6 +170,11 @@ type Refresher struct {
 //
 // Lock contention with another process is ErrLocked, which the command maps to
 // exit 5: a second owner is a stop, never a retry.
+// refreshAfterRead is a test seam for the race between the pre-lock read and a
+// peer's write under the lock. Production leaves it a no-op; tests replace it
+// to close a handshake without sleeping.
+var refreshAfterRead = func() {}
+
 func (r *Refresher) Refresh(ctx context.Context, why Why, failed TokenHandle) (Credential, Outcome, error) {
 	if err := r.validate(); err != nil {
 		return Credential{}, OutcomeNone, err
@@ -181,6 +186,7 @@ func (r *Refresher) Refresh(ctx context.Context, why Why, failed TokenHandle) (C
 	if err != nil {
 		return Credential{}, OutcomeNone, err
 	}
+	refreshAfterRead()
 
 	var (
 		out     Credential
@@ -199,6 +205,9 @@ func (r *Refresher) Refresh(ctx context.Context, why Why, failed TokenHandle) (C
 		}
 		if err := r.refuseRestore(disk); err != nil {
 			return err
+		}
+		if err := r.verifyChainWitness(disk); err != nil {
+			return bindGrant(err, disk)
 		}
 		// A terminal refusal is durable: do not resolve journals or POST for a
 		// grant the portal already rejected until a new login replaces it.
@@ -270,6 +279,38 @@ func checkFailedChain(why Why, failed TokenHandle, disk Credential) error {
 		return nil
 	}
 	return fmt.Errorf("%w: the authority carries a different access token without a comparable chain marker", ErrChainUnknown)
+}
+
+// verifyChainWitness closes the mixed-version hole in the chain marker: an
+// older keryx login preserves providers.nous.credential_chain because it does
+// not know the field, advances the epoch, and rewrites the witness for its new
+// refresh token without a chain id. The authority still carries the previous
+// chain id, so without this check a 401 from the previous login would look
+// same-chain and retry under the new grant. When the authority carries a chain
+// id and the witness exists, the witness must either name the same chain or be
+// an older pre-marker witness for a different refresh token (a peer rotation
+// Hermes wrote without touching the witness). A witness that names the current
+// refresh token without a matching chain id is a legacy writer's record:
+// refuse every refresh until a new login writes both markers.
+func (r *Refresher) verifyChainWitness(c Credential) error {
+	if c.ChainID == "" {
+		return nil
+	}
+	hw, hasWitness, err := r.readWitness()
+	if err != nil {
+		return err
+	}
+	if !hasWitness {
+		return nil
+	}
+	if hw.ChainID == c.ChainID {
+		return nil
+	}
+	if hw.ChainID == "" && hw.Fingerprint != Fingerprint(c.RefreshToken) {
+		// Pre-marker witness, rotated by a peer that did not touch it.
+		return nil
+	}
+	return fmt.Errorf("%w: the authority chain marker is not vouched by the witness (a pre-chain or different writer touched this credential); run keryx login with this build", ErrChainUnknown)
 }
 
 // Replay resolves a journal left by a crash at boot. It never POSTs.

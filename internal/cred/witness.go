@@ -47,6 +47,11 @@ var ErrWitnessUnreadable = errors.New("credential witness is unreadable")
 type highWater struct {
 	Epoch       int64  `json:"epoch"`
 	Fingerprint string `json:"refresh_fingerprint,omitempty"`
+	// ChainID binds the witness to the credential_chain that wrote it. Empty
+	// means a pre-#55 witness or a legacy writer; verifyChainWitness refuses
+	// a changed token when such a witness names the current authority's refresh
+	// token (an older keryx login rewrote the witness without the marker).
+	ChainID string `json:"credential_chain,omitempty"`
 }
 
 // Witness is a read-only view of the high-water record: the epoch and
@@ -54,6 +59,7 @@ type highWater struct {
 type Witness struct {
 	Epoch       int64
 	Fingerprint string
+	ChainID     string
 }
 
 // ReadWitness returns the witness for stateDir. ok is false when there is no
@@ -68,7 +74,7 @@ func ReadWitness(stateDir string) (Witness, bool, error) {
 	if err != nil || !ok {
 		return Witness{}, ok, err
 	}
-	return Witness{Epoch: hw.Epoch, Fingerprint: hw.Fingerprint}, true, nil
+	return Witness{Epoch: hw.Epoch, Fingerprint: hw.Fingerprint, ChainID: hw.ChainID}, true, nil
 }
 
 // recordHighWater keeps a chain's witness monotonic and replaces it when the
@@ -76,20 +82,26 @@ func ReadWitness(stateDir string) (Witness, bool, error) {
 // raised; a re-login's first apply must not be refused by the old chain's.
 func (r *Refresher) recordHighWater(c Credential) error {
 	fp := Fingerprint(c.RefreshToken)
+	next := highWater{Epoch: c.Epoch, Fingerprint: fp, ChainID: c.ChainID}
 	if data, err := os.ReadFile(r.highWaterPath()); err == nil {
 		var hw highWater
 		if err := json.Unmarshal(data, &hw); err != nil {
 			return fmt.Errorf("high-water epoch is not JSON: %v", err)
 		}
 		// Same chain: only move forward. A different chain, including a legacy
-		// file written before fingerprints existed, replaces the witness.
+		// file written before fingerprints existed, replaces the witness. A
+		// same-chain witness written before chain markers is healed with the
+		// higher epoch and the chain marker attached.
 		if hw.Fingerprint == fp && hw.Epoch >= c.Epoch {
-			return nil
+			if c.ChainID == "" || hw.ChainID == c.ChainID {
+				return nil
+			}
+			next.Epoch = hw.Epoch
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	data, err := json.Marshal(highWater{Epoch: c.Epoch, Fingerprint: fp})
+	data, err := json.Marshal(next)
 	if err != nil {
 		return err
 	}
@@ -127,7 +139,7 @@ func readWitnessFile(stateDir string) (highWater, bool, error) {
 // it exists to repair — the same chain already recorded at a higher epoch — is
 // exactly the one recordHighWater's monotonic rule would keep.
 func (r *Refresher) replaceWitness(c Credential) error {
-	data, err := json.Marshal(highWater{Epoch: c.Epoch, Fingerprint: Fingerprint(c.RefreshToken)})
+	data, err := json.Marshal(highWater{Epoch: c.Epoch, Fingerprint: Fingerprint(c.RefreshToken), ChainID: c.ChainID})
 	if err != nil {
 		return err
 	}
