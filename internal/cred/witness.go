@@ -42,6 +42,24 @@ type highWater struct {
 	Fingerprint string `json:"refresh_fingerprint,omitempty"`
 }
 
+// Witness is a read-only view of the high-water record: the epoch and
+// refresh-token fingerprint of the chain this state directory last applied.
+type Witness struct {
+	Epoch       int64
+	Fingerprint string
+}
+
+// ReadWitness returns the witness for stateDir. ok is false when there is no
+// witness; bytes that cannot be read or parsed are ErrWitnessUnreadable.
+func ReadWitness(stateDir string) (Witness, bool, error) {
+	r := &Refresher{StateDir: stateDir}
+	hw, ok, err := r.readWitness()
+	if err != nil || !ok {
+		return Witness{}, ok, err
+	}
+	return Witness{Epoch: hw.Epoch, Fingerprint: hw.Fingerprint}, true, nil
+}
+
 // recordHighWater keeps a chain's witness monotonic and replaces it when the
 // chain changes. A late journal replay must not lower a witness a newer apply
 // raised; a re-login's first apply must not be refused by the old chain's.

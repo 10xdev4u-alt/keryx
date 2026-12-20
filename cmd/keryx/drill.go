@@ -214,6 +214,23 @@ func checkJournalChain(authPath, stateDir string) error {
 	if cred.Fingerprint(c.RefreshToken) == j.RefreshFingerprint {
 		return nil
 	}
+	// The witness records the chain this state directory applied last. It can
+	// say a journal belongs to this directory even when the authority has moved
+	// to a newer chain: the journal names the witness's chain. A journal that
+	// matches neither the authority nor the witness is a wrong pair of HOME and
+	// KERYX_STATE_DIR even when its epoch is behind the authority's.
+	witness, hasWitness, werr := cred.ReadWitness(stateDir)
+	if werr == nil && hasWitness && witness.Fingerprint != "" {
+		if j.RefreshFingerprint == witness.Fingerprint {
+			return nil
+		}
+		return fmt.Errorf(
+			"the journal in %s is for refresh chain %s at epoch %s, the authority is %s at epoch %s, and the state witness is %s at epoch %d; HOME and KERYX_STATE_DIR name different drills",
+			stateDir, j.RefreshFingerprint, epochString(true, j.Epoch), cred.Fingerprint(c.RefreshToken), epochString(c.EpochSet, c.Epoch), witness.Fingerprint, witness.Epoch)
+	}
+	// No usable witness is no extra evidence: keep the epoch rule. A journal
+	// behind the authority's epoch is one rotation old and belongs to the state
+	// the authority already carries.
 	if c.EpochSet && c.Epoch > j.Epoch {
 		return nil
 	}

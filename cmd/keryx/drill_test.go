@@ -452,6 +452,119 @@ func TestDrillRefusesAJournalForAnotherChain(t *testing.T) {
 	}
 }
 
+// seedWitnessFile writes the witness format the daemon reads for stateDir.
+func seedWitnessFile(t *testing.T, stateDir string, epoch int64, fp string) {
+	t.Helper()
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	doc := fmt.Sprintf(`{"epoch":%d,"refresh_fingerprint":%q}`+"\n", epoch, fp)
+	if err := os.WriteFile(filepath.Join(stateDir, "credential-epoch"), []byte(doc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestCheckJournalChainUsesTheWitness pins the discriminator table: a witness
+// naming the journal's chain makes a behind-the-authority journal legitimate,
+// while a witness naming a different chain makes it a wrong HOME/state pair
+// even when its epoch is behind. Without a usable witness the old epoch rule
+// still applies.
+func TestCheckJournalChainUsesTheWitness(t *testing.T) {
+	const authRefresh, journalRefresh, otherRefresh = "auth-refresh", "journal-refresh", "other-refresh"
+	authFP := cred.Fingerprint(authRefresh)
+	journalFP := cred.Fingerprint(journalRefresh)
+	otherFP := cred.Fingerprint(otherRefresh)
+	type witnessCase struct {
+		set     bool
+		epoch   int64
+		fp      string
+		corrupt bool
+	}
+	cases := []struct {
+		name         string
+		journalFP    string
+		journalEpoch int64
+		authEpoch    int64
+		witness      witnessCase
+		wantErr      bool
+	}{
+		{"authority chain", authFP, 0, 3, witnessCase{set: true, epoch: 3, fp: authFP}, false},
+		{"foreign behind, no witness", journalFP, 0, 3, witnessCase{}, false},
+		{"foreign behind, witness names authority", journalFP, 0, 3, witnessCase{set: true, epoch: 3, fp: authFP}, true},
+		{"foreign behind, witness names journal chain", journalFP, 0, 3, witnessCase{set: true, epoch: 1, fp: journalFP}, false},
+		{"foreign behind, witness names another", journalFP, 0, 3, witnessCase{set: true, epoch: 2, fp: otherFP}, true},
+		{"foreign ahead, no witness", journalFP, 5, 3, witnessCase{}, true},
+		{"foreign ahead, witness names journal chain", journalFP, 5, 3, witnessCase{set: true, epoch: 1, fp: journalFP}, false},
+		{"legacy witness without fingerprint", journalFP, 0, 3, witnessCase{set: true, epoch: 3, fp: ""}, false},
+		{"unreadable witness falls back to epoch rule", journalFP, 0, 3, witnessCase{set: true, corrupt: true}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			home, state := drillHome(t, "auth-access", authRefresh)
+			seedAuthority(t, home, "auth-access", authRefresh, tc.authEpoch)
+			if tc.witness.set {
+				if tc.witness.corrupt {
+					if err := os.MkdirAll(state, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(state, "credential-epoch"), []byte("not json"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					seedWitnessFile(t, state, tc.witness.epoch, tc.witness.fp)
+				}
+			}
+			if err := cred.WriteJournal(cred.JournalPath(state), cred.Journal{
+				Phase:              cred.PhaseSent,
+				Epoch:              tc.journalEpoch,
+				SentAt:             time.Now(),
+				RefreshFingerprint: tc.journalFP,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			err := checkJournalChain(authPath(home), state)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("checkJournalChain returned nil, want refusal")
+				}
+				for _, want := range []string{tc.journalFP, authFP} {
+					if !strings.Contains(err.Error(), want) {
+						t.Fatalf("refusal %q does not name chain %s", err, want)
+					}
+				}
+			} else if err != nil {
+				t.Fatalf("checkJournalChain = %v, want allowed", err)
+			}
+		})
+	}
+}
+
+// TestDrillRefusesAForeignJournalBehindTheAuthorityEpoch: the witness names the
+// authority's chain, so a behind-the-authority journal for another chain is a
+// wrong HOME/KERYX_STATE_DIR pair, refused and left on disk.
+func TestDrillRefusesAForeignJournalBehindTheAuthorityEpoch(t *testing.T) {
+	home, state := drillHome(t, "old-access", "old-refresh")
+	seedAuthority(t, home, "new-access", "new-refresh", 3)
+	seedWitnessFile(t, state, 3, cred.Fingerprint("new-refresh"))
+	writeSent(t, state, "old-refresh")
+
+	code, _, errOut := runDrillOut(t, "boot")
+	if code != 4 {
+		t.Fatalf("exit = %d, want 4 for a foreign journal behind the authority: %q", code, errOut)
+	}
+	if !strings.Contains(errOut, "different drills") {
+		t.Fatalf("the refusal did not explain the mismatch: %q", errOut)
+	}
+	for _, want := range []string{cred.Fingerprint("old-refresh"), cred.Fingerprint("new-refresh")} {
+		if !strings.Contains(errOut, want) {
+			t.Fatalf("the refusal did not name both chains (%s missing): %q", want, errOut)
+		}
+	}
+	if _, err := os.Stat(cred.JournalPath(state)); err != nil {
+		t.Fatalf("the refusal removed the foreign journal: %v", err)
+	}
+}
+
 // TestDrillReportsACorruptJournal: the file exists and blocks everything, so the
 // snapshot must not say "none".
 func TestDrillReportsACorruptJournal(t *testing.T) {
