@@ -2377,6 +2377,13 @@ func TestServeDrillPointsUpstreamAndPortalAtTheStub(t *testing.T) {
 	t.Setenv("http_proxy", "http://127.0.0.1:1")
 	t.Setenv("NO_PROXY", "")
 	t.Setenv("no_proxy", "")
+	// Premise: the dead proxy must block a stock client from the 0.0.0.0 stub,
+	// or the drill-client assertions below could not tell them apart.
+	stock := &http.Client{Timeout: 500 * time.Millisecond}
+	if resp, err := stock.Get(stubURL + "/drill/state"); err == nil {
+		resp.Body.Close()
+		t.Fatal("stock client reached the stub despite HTTP_PROXY; the dead-proxy test premise is invalid")
+	}
 
 	opt, err := serveWiring(home, "127.0.0.1:0", stubURL, true)
 	if err != nil {

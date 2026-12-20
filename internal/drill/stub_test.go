@@ -342,6 +342,18 @@ func TestStubAnswersInferenceForTheCurrentAccessToken(t *testing.T) {
 	if status, b := get(newAccess, "/v1/models"); status != http.StatusOK {
 		t.Fatalf("rotated access: status = %d body = %s, want 200", status, b)
 	}
+
+	// Reusing the spent refresh token revokes the whole chain; the current
+	// access token is refused too, even though the bearer header still matches.
+	if status, _ := post(t, s, refresh); status != http.StatusBadRequest {
+		t.Fatalf("reuse refresh status = %d, want the stub's 400", status)
+	}
+	if !s.Revoked() {
+		t.Fatal("reuse did not mark the chain revoked")
+	}
+	if status, b := get(newAccess, "/v1/models"); status != http.StatusUnauthorized {
+		t.Fatalf("current access after revocation: status = %d body = %s, want 401", status, b)
+	}
 }
 
 func TestModeSwitch(t *testing.T) {

@@ -105,7 +105,8 @@ runs beside a live credential and its output ends up in issues.
 ```
 
 `posts` counts every POST that reached the token endpoint, including rejected ones. `upstream` counts
-inference-route requests the stub answered, including the `401`s. A drill asserts on these numbers,
+inference-route requests the stub handled for a known route and method, including the `401`s;
+requests rejected as `404` or `405` return before the counter. A drill asserts on these numbers,
 not on a log line, but `posts` is not the signal that the rotation happened: the counter moves when the
 request is received, before the mode is consulted. A row that must kill after the rotation waits for
 `refresh_fp` to change. The fingerprints are `cred.Fingerprint` of the pair the stub holds, so a drill

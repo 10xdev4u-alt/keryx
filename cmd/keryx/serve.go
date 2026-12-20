@@ -117,13 +117,12 @@ func runServeContext(ctx context.Context, args []string, out, errOut io.Writer) 
 		return 4
 	}
 	if *drill {
-		root, stateDir, authPath, code := drillPaths("serve", errOut)
+		root, _, _, code := drillPaths("serve", errOut)
 		if code != 0 {
 			return code
 		}
 		cred.EnableDrillSeam(root)
 		defer cred.EnableDrillSeam("")
-		opt.authPath, opt.stateDir = authPath, stateDir
 	}
 	opt.out = out
 	opt.errOut = errOut
