@@ -145,8 +145,8 @@ func TestRenderUsesSnapshotClock(t *testing.T) {
 	unknown.Reason = cred.ReasonJournalSent
 	unknown.JournalPhase = cred.JournalPhaseSent
 	got = RenderText(unknown, Options{Version: "0.4.0"})
-	if !strings.Contains(got, "serving the token on disk until 12:42Z. Do not re-login before then.") {
-		t.Fatalf("UNKNOWN does not name the safe deadline:\n%s", got)
+	if !strings.Contains(got, "serving the token on disk until 12:42:18Z. Do not re-login before then.") {
+		t.Fatalf("UNKNOWN does not name the exact safe deadline with seconds:\n%s", got)
 	}
 }
 
@@ -174,6 +174,18 @@ func TestRenderCredentialAndExpiredBranches(t *testing.T) {
 		t.Fatalf("zero remaining does not print the expired branch:\n%s", got)
 	}
 
+	// Sub saturates at time.Duration's minimum for a year-0001 expiry; the
+	// magnitude must still render positive (not "expired -16s ago").
+	yearOne := baseSnapshot(now)
+	yearOne.AccessExpiresAt = time.Time{}
+	got = RenderText(yearOne, Options{Version: "0.4.0"})
+	if !strings.Contains(got, "expired 2562047h 47m 16s ago (at 00:00:00Z)") {
+		t.Fatalf("saturated minimum duration renders wrong:\n%s", got)
+	}
+	if strings.Contains(got, "expired -") {
+		t.Fatalf("saturated minimum duration rendered negative:\n%s", got)
+	}
+
 	expiredSent := baseSnapshot(now)
 	expiredSent.State = cred.StateUnknown
 	expiredSent.Reason = cred.ReasonJournalSent
@@ -182,6 +194,45 @@ func TestRenderCredentialAndExpiredBranches(t *testing.T) {
 	got = RenderText(expiredSent, Options{Version: "0.4.0"})
 	if !strings.Contains(got, "the token on disk has expired; run `keryx login`") {
 		t.Fatalf("UNKNOWN with expired token does not print the expired action:\n%s", got)
+	}
+}
+
+func TestRenderUnknownReasonsAndUnreadPresences(t *testing.T) {
+	now := goldenNow()
+	cases := []struct {
+		name   string
+		reason cred.StatusReason
+		action string
+	}{
+		{"journal unreplayable", cred.ReasonJournalUnreplayable, "the refresh journal cannot be applied; inspect it and do not refresh"},
+		{"state changing", cred.ReasonStateChanging, "the credential is being rewritten; retry in a moment and do not log in"},
+		{"lock unverifiable", cred.ReasonLockUnverifiable, "the credential lock cannot be checked; inspect auth.lock and retry"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := baseSnapshot(now)
+			s.State = cred.StateUnknown
+			s.Reason = tc.reason
+			if tc.reason == cred.ReasonStateChanging || tc.reason == cred.ReasonLockUnverifiable {
+				s.Authority = cred.PresenceUnknown
+				s.JournalPhase = cred.JournalPhaseUnknown
+				s.Witness = cred.PresenceUnknown
+			}
+			got := RenderText(s, Options{Version: "0.4.0"})
+			if !strings.Contains(got, tc.action) {
+				t.Fatalf("action missing %q:\n%s", tc.action, got)
+			}
+			if strings.Contains(got, "keryx login`") {
+				t.Fatalf("an unstable snapshot must not recommend logging in:\n%s", got)
+			}
+			if tc.reason == cred.ReasonStateChanging || tc.reason == cred.ReasonLockUnverifiable {
+				for _, want := range []string{"credential  unknown", "journal     unknown", "witness     unknown"} {
+					if !strings.Contains(got, want) {
+						t.Fatalf("unread snapshot missing %q:\n%s", want, got)
+					}
+				}
+			}
+		})
 	}
 }
 
@@ -315,6 +366,9 @@ func TestStatusImportsNoRefresh(t *testing.T) {
 		{path: "strings.go"},
 		{path: "status.go"},
 		{path: filepath.Join("..", "cred", "status.go"), readOnly: true},
+		{path: filepath.Join("..", "cred", "status_lock.go"), readOnly: true},
+		{path: filepath.Join("..", "cred", "status_lock_unix.go"), readOnly: true},
+		{path: filepath.Join("..", "cred", "status_lock_stub.go"), readOnly: true},
 		{path: filepath.Join("..", "..", "cmd", "keryx", "status.go"), readOnly: true},
 	}
 	entries, err := os.ReadDir(".")

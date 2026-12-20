@@ -83,10 +83,15 @@ func accessText(s cred.StatusSnapshot) string {
 }
 
 func durationText(d time.Duration) string {
+	// Take the magnitude in uint64: time.Duration's minimum value has no
+	// positive int64 counterpart, so -d would overflow back to negative and
+	// render a year-0001 expiry as a negative age. Two's-complement negation
+	// in uint64 is exact for every duration.
+	u := uint64(d)
 	if d < 0 {
-		d = -d
+		u = ^u + 1
 	}
-	secs := int64(d / time.Second)
+	secs := u / uint64(time.Second)
 	h := secs / 3600
 	m := (secs % 3600) / 60
 	s := secs % 60
@@ -117,6 +122,8 @@ func credentialText(s cred.StatusSnapshot) string {
 		return t(keyCredentialNoEpoch, scope)
 	case cred.PresenceAbsent:
 		return t(keyCredentialAbsent)
+	case cred.PresenceUnknown:
+		return t(keyCredentialUnknown)
 	default:
 		return t(keyCredentialUnreadable)
 	}
@@ -130,6 +137,8 @@ func journalText(s cred.StatusSnapshot) string {
 		return t(keyJournalSent)
 	case cred.JournalPhaseAnswered:
 		return t(keyJournalAnswered, s.JournalStatus)
+	case cred.JournalPhaseUnknown:
+		return t(keyJournalUnknown)
 	default:
 		return t(keyJournalCorrupt)
 	}
@@ -141,6 +150,8 @@ func witnessText(s cred.StatusSnapshot) string {
 		return t(keyWitnessEpoch, s.WitnessEpoch)
 	case cred.PresenceUnreadable:
 		return t(keyWitnessUnreadable)
+	case cred.PresenceUnknown:
+		return t(keyWitnessUnknown)
 	default:
 		return t(keyWitnessAbsent)
 	}
@@ -169,7 +180,10 @@ func unknownActionText(s cred.StatusSnapshot) string {
 	switch s.Reason {
 	case cred.ReasonJournalSent:
 		if s.HasAccessToken && s.AccessExpiresAt.After(s.CheckedAt) {
-			deadline := s.AccessExpiresAt.UTC().Format(t(keyMinuteClock))
+			// Print seconds: "until HH:MM" truncates an expiry of 12:42:18 to
+			// 12:42 and tells the operator it is safe to re-login 18 seconds
+			// before the token actually expires.
+			deadline := s.AccessExpiresAt.UTC().Format(t(keyClock))
 			return t(keyActionUnknownSent, deadline)
 		}
 		return t(keyActionUnknownExpired)
@@ -183,6 +197,12 @@ func unknownActionText(s cred.StatusSnapshot) string {
 		return t(keyActionUnknownQuarantine)
 	case cred.ReasonJournalCorrupt:
 		return t(keyActionUnknownJournal)
+	case cred.ReasonJournalUnreplayable:
+		return t(keyActionUnknownUnreplayable)
+	case cred.ReasonStateChanging:
+		return t(keyActionUnknownStateChanging)
+	case cred.ReasonLockUnverifiable:
+		return t(keyActionUnknownLock)
 	default:
 		return t(keyActionUnknownOther)
 	}

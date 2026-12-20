@@ -61,7 +61,10 @@ func runStatus(args []string, out, errOut io.Writer) int {
 			return 4
 		}
 	} else {
-		fmt.Fprint(out, ui.RenderText(snap, ui.Options{Version: version}))
+		if _, err := fmt.Fprint(out, ui.RenderText(snap, ui.Options{Version: version})); err != nil {
+			fmt.Fprintf(errOut, "keryx status: %v\n", err)
+			return 4
+		}
 	}
 	return statusExit(snap)
 }

@@ -2,6 +2,7 @@ package cred
 
 import (
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -294,6 +295,7 @@ func TestJournalPhaseAndStaleOrSupersededJournals(t *testing.T) {
 				AnsweredAt:         now,
 				RefreshFingerprint: refreshFP,
 				Status:             200,
+				Body:               `{"access_token":"new-access"}`,
 			})
 		})
 		if snap.JournalPhase != JournalPhaseAnswered || snap.JournalStatus != 200 || snap.State != StateOK {
@@ -405,14 +407,95 @@ func TestChallengeFromDurableAnsweredChallengeJournal(t *testing.T) {
 	if snap.State != StateOK {
 		t.Fatalf("superseded 428 journal: State = %q, want OK", snap.State)
 	}
-	snap = makeSnap(t, answered(7, 428, Fingerprint("other-refresh")))
+	staleOther := answered(7, 428, Fingerprint("other-refresh"))
+	snap = makeSnap(t, staleOther)
 	if snap.State != StateOK {
 		t.Fatalf("stale 428 journal for another chain: State = %q, want OK", snap.State)
 	}
-	snap = makeSnap(t, answered(7, 200, refreshFP))
+	valid200 := answered(7, 200, refreshFP)
+	valid200.Body = `{"access_token":"new-access"}`
+	snap = makeSnap(t, valid200)
 	if snap.State != StateOK {
-		t.Fatalf("answered 200: State = %q, want OK", snap.State)
+		t.Fatalf("answered 200 with a valid body: State = %q, want OK", snap.State)
 	}
+}
+
+func TestStatusValidatesUnapplied200Journal(t *testing.T) {
+	now := testNow()
+	refreshFP := Fingerprint("refresh-secret")
+	makeSnap := func(t *testing.T, j Journal) StatusSnapshot {
+		t.Helper()
+		dir := t.TempDir()
+		auth := writeAuth(t, dir, "access", "refresh-secret", now.Add(time.Hour), 7)
+		state := filepath.Join(dir, "state")
+		writeStatusWitness(t, state, 7, refreshFP)
+		writeStatusJournal(t, state, j)
+		return ReadStatus(auth, state, now)
+	}
+	answered := func(epoch int64, body string) Journal {
+		return Journal{
+			Phase:              PhaseAnswered,
+			Epoch:              epoch,
+			SentAt:             now,
+			AnsweredAt:         now,
+			RefreshFingerprint: refreshFP,
+			Status:             200,
+			Body:               body,
+		}
+	}
+
+	for name, body := range map[string]string{
+		"empty object":   `{}`,
+		"no access":      `{"refresh_token":"new-refresh"}`,
+		"not json":       `<html>ok</html>`,
+		"truncated json": `{"access_token":`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			snap := makeSnap(t, answered(7, body))
+			if snap.State != StateUnknown || snap.Reason != ReasonJournalUnreplayable {
+				t.Fatalf("snapshot = %+v, want UNKNOWN journal_unreplayable", snap)
+			}
+			if snap.JournalPhase != JournalPhaseAnswered || snap.JournalStatus != 200 {
+				t.Fatalf("journal phase/status = %q/%d, want answered/200", snap.JournalPhase, snap.JournalStatus)
+			}
+		})
+	}
+
+	t.Run("valid unapplied 200 stays healthy", func(t *testing.T) {
+		snap := makeSnap(t, answered(7, `{"access_token":"new-access"}`))
+		if snap.State != StateOK {
+			t.Fatalf("snapshot = %+v, want OK", snap)
+		}
+	})
+
+	t.Run("superseded 200 ignores its body", func(t *testing.T) {
+		snap := makeSnap(t, answered(6, `{}`))
+		if snap.State != StateOK {
+			t.Fatalf("snapshot = %+v, want OK for a journal the authority superseded", snap)
+		}
+	})
+
+	t.Run("stale other-chain 200 ignores its body", func(t *testing.T) {
+		j := answered(7, `{}`)
+		j.RefreshFingerprint = Fingerprint("other-refresh")
+		snap := makeSnap(t, j)
+		if snap.State != StateOK {
+			t.Fatalf("snapshot = %+v, want OK for another chain's journal", snap)
+		}
+	})
+
+	t.Run("exhausted epoch journal is unreplayable", func(t *testing.T) {
+		dir := t.TempDir()
+		auth := writeAuth(t, dir, "access", "refresh-secret", now.Add(time.Hour), math.MaxInt64)
+		state := filepath.Join(dir, "state")
+		writeStatusWitness(t, state, math.MaxInt64, refreshFP)
+		j := answered(math.MaxInt64, `{"access_token":"new-access"}`)
+		writeStatusJournal(t, state, j)
+		snap := ReadStatus(auth, state, now)
+		if snap.State != StateUnknown || snap.Reason != ReasonJournalUnreplayable {
+			t.Fatalf("snapshot = %+v, want UNKNOWN journal_unreplayable for max epoch", snap)
+		}
+	})
 }
 
 func TestRegressedFromWitnessAndEpochlessRestore(t *testing.T) {

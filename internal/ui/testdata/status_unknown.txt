@@ -4,4 +4,4 @@ access      valid 42m 18s (until 12:42:18Z)
 credential  providers.nous · epoch 7 · scope inference:invoke
 journal     sent
 witness     epoch 7
-action      serving the token on disk until 12:42Z. Do not re-login before then.
+action      serving the token on disk until 12:42:18Z. Do not re-login before then.

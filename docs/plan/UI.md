@@ -45,15 +45,13 @@ keryx 0.4.0 · nous portal · free tier
 state       OK
 access      valid 42m 18s (until 21:31:04Z)
 credential  providers.nous · epoch 7 · scope inference:invoke
-journal     none
-witness     epoch 7
-action      none
+refreshed   22m ago · last attempt ok · journal clean
+endpoint    http://127.0.0.1:8686/v1
+upstream    inference-api.nousresearch.com · 50 rpm · 500k tpm
+today       1204 requests · 3 errors · 429 x2 · p50 840ms
 ```
 
-Twelve lines maximum (the shipped status is seven). `access` is the line people actually read;
-`endpoint`, `upstream` and `today` counters join the snapshot when serve exposes them, and `watch`
-(#16) owns the 80×24 screen that renders them. The snapshot itself carries no raw strings or tokens —
-only enums, flags, counts, timestamps and durations.
+Twelve lines maximum. `access` and `endpoint` are the two lines people actually read.
 
 ## `keryx watch` (one screen, 1 Hz, zero dependencies)
 

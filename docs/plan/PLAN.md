@@ -113,7 +113,7 @@ internal/drill/stubd/main.go   the stub as a process, for the shell drills
 ```
 
 Rules that keep it small: no interfaces with one implementation, no config file, no cache layer, no
-metrics, no web UI, no `doctor` subcommand (checks fold into `status --json`).
+metrics, no web UI, no `doctor` subcommand (checks fold into `status --json --drill`).
 
 Budget honestly: `login` alone is 250-350 lines with recovery, `refresh`+journal ~300,
 proxy+gating ~350, tests ~800. **~1 600 lines of code, ~800 of tests.** A week of hands-on work is
@@ -275,16 +275,14 @@ GET      /health            disk state only — no network, no refresh
 ```
 keryx [serve] [--addr 127.0.0.1:8686]
 keryx login [--no-browser] [--paste] [--timeout 15m]
-keryx status [--json]               # disk-only; never redeems
+keryx status [--json] [--drill]      # disk-only; never redeems
 keryx version
 ```
 
 - Exit `0` ok; `2` credentials absent or terminally quarantined; `3` already running; `4` misuse
   (non-loopback bind, drill without a safe state dir, no working `flock`); `5` lock contended or
-  refresh in flight in another process — **restartable**, not a human page. `keryx status` is
-  read-only and takes no lock: it exits `0` for `ok`/`expiring`, `2` for every state a human must
-  look at (absent, `unknown`, `quarantined`, `regressed`, `challenge`), and `4` for misuse. Transient
-  upstream trouble never exits — it serves 503 and retries in-process.
+  refresh in flight in another process — **restartable**, not a human page. Transient upstream
+  trouble never exits — it serves 503 and retries in-process.
 - Unit: `Restart=on-failure`, `RestartSec=5`, `RestartPreventExitStatus=2`. Exit 2 must not burn the
   restart budget and leave OpenCode on a closed port forever; the watchdog handles notification.
   Exit 5 must restart: another owner is refreshing, and it will be finished in seconds.
@@ -313,8 +311,8 @@ the moment the runbook's first question is "what is my state".
 Runbook, no Hermes required:
 
 ```bash
-# 0. what is my state?
-keryx status --json          # read state, reason, journal_phase, access_expires_at
+# 0. what is my state, and is this a drill?
+keryx status --json          # read portal_base_url, drill, journal_phase, access_expires_at
 # 1. who else could redeem a token? (the invariant this design rests on)
 grep -rn 'oauth/token' ~/.local/bin ~/.config/systemd/user
 ss -ltnp 'sport = :8645 or sport = :8686'

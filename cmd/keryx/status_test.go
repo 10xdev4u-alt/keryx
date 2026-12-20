@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -316,6 +317,26 @@ func TestStatusRejectsMisuse(t *testing.T) {
 		var errOut bytes.Buffer
 		if code := run(args, strings.NewReader(""), &bytes.Buffer{}, &errOut); code != 4 {
 			t.Errorf("%v: exit = %d, want 4 (stderr %q)", args, code, errOut.String())
+		}
+	}
+}
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("write failed") }
+
+func TestStatusOutputErrorsReturnFour(t *testing.T) {
+	_, _, auth := statusSandbox(t)
+	writeStatusAuthorityCmd(t, auth, "access-secret", "refresh-secret", time.Now().Add(time.Hour), 7)
+
+	for _, args := range [][]string{{"status"}, {"status", "--json"}} {
+		var errOut bytes.Buffer
+		code := run(args, strings.NewReader(""), failingWriter{}, &errOut)
+		if code != 4 {
+			t.Errorf("%v on failing stdout: exit = %d, want 4 (stderr %q)", args, code, errOut.String())
+		}
+		if !strings.Contains(errOut.String(), "write failed") {
+			t.Errorf("%v stderr = %q, want the write error named", args, errOut.String())
 		}
 	}
 }

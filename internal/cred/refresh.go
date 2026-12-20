@@ -778,6 +778,9 @@ func portalCode(code string) string {
 // A 200 without access_token is unknown, not retryable: the portal rotated
 // something and the answer did not carry it, so the next action is a human, not
 // another POST.
+//
+// It is pure: no I/O, logging, network, clock or writes. ReadStatus validates
+// an unapplied 200 journal with it, so keep it side-effect free.
 func parseTokenResponse(body []byte, current Credential, now time.Time) (Credential, error) {
 	var raw struct {
 		AccessToken  string          `json:"access_token"`
