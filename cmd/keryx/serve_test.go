@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/10xdev4u-alt/keryx/internal/cred"
+	"github.com/10xdev4u-alt/keryx/internal/drill"
 )
 
 // hit is one request a fake portal saw. It records the bearer and the refresh
@@ -1246,9 +1247,12 @@ func TestServeRefusesToStartWithoutAPortal(t *testing.T) {
 // swapping the portal for the inference host in the one wiring line production
 // uses would leave the suite green. Assert that boundary directly.
 func TestProductionWiringPinsTheTwoHosts(t *testing.T) {
-	opt, err := serveWiring("/home/example", "127.0.0.1:8686")
+	opt, err := serveWiring("/home/example", "127.0.0.1:8686", "", false)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if opt.drill {
+		t.Fatal("production wiring marked itself as a drill")
 	}
 	if got := opt.upstream.String(); got != defaultInferenceURL {
 		t.Fatalf("upstream = %q, want the inference host %q", got, defaultInferenceURL)
@@ -1264,6 +1268,81 @@ func TestProductionWiringPinsTheTwoHosts(t *testing.T) {
 	}
 	if want := cred.StateDir("/home/example"); opt.stateDir != want {
 		t.Fatalf("stateDir = %q, want %q", opt.stateDir, want)
+	}
+}
+
+// TestServeWiringRefusesAPortalOverrideWithoutDrill: production has no
+// operator-chosen destination at all. The example default is refused too: the
+// rule is no override, not "no unusual override".
+func TestServeWiringRefusesAPortalOverrideWithoutDrill(t *testing.T) {
+	for _, raw := range []string{
+		"https://portal.nousresearch.com",
+		"https://portal.example",
+		"http://portal.example",
+		"http://127.0.0.1:8687",
+		"https://localhost:8687",
+	} {
+		t.Run(raw, func(t *testing.T) {
+			_, err := serveWiring("/home/example", "127.0.0.1:8686", raw, false)
+			if err == nil {
+				t.Fatalf("serveWiring accepted --portal-url %q without --drill", raw)
+			}
+			if !strings.Contains(err.Error(), "--drill") {
+				t.Fatalf("error = %q, want it to say --drill is required", err)
+			}
+		})
+	}
+}
+
+// TestServeDrillWiringPointsBothAtTheStub: under --drill one loopback URL is
+// both the refresh portal and the inference upstream, and only a loopback http
+// or https destination is accepted.
+func TestServeDrillWiringPointsBothAtTheStub(t *testing.T) {
+	for _, raw := range []string{
+		"http://127.0.0.1:8687",
+		"https://localhost:8687",
+		"http://LOCALHOST.:8687",
+		"http://[::1]:8687",
+		"http://0.0.0.0:8687",
+	} {
+		t.Run("accept "+raw, func(t *testing.T) {
+			t.Setenv("KERYX_STATE_DIR", "")
+			opt, err := serveWiring("/home/example", "127.0.0.1:8686", raw, true)
+			if err != nil {
+				t.Fatalf("serveWiring(%q, drill) = %v, want the loopback stub", raw, err)
+			}
+			if !opt.drill {
+				t.Fatal("drill wiring did not mark the options as a drill")
+			}
+			if got := opt.upstream.String(); got != raw {
+				t.Fatalf("upstream = %q, want the stub %q", got, raw)
+			}
+			if got := opt.portal.String(); got != raw {
+				t.Fatalf("portal = %q, want the stub %q", got, raw)
+			}
+			if opt.authPath != filepath.Join("/home/example", ".hermes", "auth.json") {
+				t.Fatalf("authPath = %q, want the sandbox authority", opt.authPath)
+			}
+			if want := cred.StateDir("/home/example"); opt.stateDir != want {
+				t.Fatalf("stateDir = %q, want %q", opt.stateDir, want)
+			}
+		})
+	}
+
+	for _, raw := range []string{
+		"",
+		"https://portal.nousresearch.com",
+		"http://portal.example",
+		"http://10.0.0.5:8687",
+		"ftp://127.0.0.1:8687",
+		"http://user:pass@127.0.0.1:8687",
+		"http://127.0.0.1:8687?x=1",
+	} {
+		t.Run("refuse "+raw, func(t *testing.T) {
+			if _, err := serveWiring("/home/example", "127.0.0.1:8686", raw, true); err == nil {
+				t.Fatalf("serveWiring(%q, drill) succeeded, want a refusal", raw)
+			}
+		})
 	}
 }
 
@@ -2276,6 +2355,339 @@ func TestTickerRefreshIsWaitedForOnStop(t *testing.T) {
 	if _, ok, err := cred.ReadJournal(cred.JournalPath(state)); err != nil || ok {
 		t.Fatalf("journal ok=%v err=%v, want the answer applied and unlinked", ok, err)
 	}
+}
+
+// TestServeDrillPointsUpstreamAndPortalAtTheStub drives the real serve flag
+// path against one loopback stub that answers both the token endpoint and the
+// inference routes. The authority carries a stale access token so the first
+// forwarded request is refused 401, one refresh lands on the stub's token
+// endpoint, and the retry carries the rotated token back to the same stub.
+// Destinations are asserted before the daemon starts, so a wiring regression
+// fails without a packet reaching a compiled-in host.
+func TestServeDrillPointsUpstreamAndPortalAtTheStub(t *testing.T) {
+	portal := drill.New()
+	defer portal.Close()
+	access, refresh := portal.Tokens()
+	home, state := drillHome(t, access, refresh)
+
+	// The unspecified loopback spelling is the one Go's ProxyFromEnvironment
+	// does not exempt, so a dead proxy proves the drill clients ignore it.
+	stubURL := strings.Replace(portal.URL(), "127.0.0.1", "0.0.0.0", 1)
+	t.Setenv("HTTP_PROXY", "http://127.0.0.1:1")
+	t.Setenv("http_proxy", "http://127.0.0.1:1")
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+	// Premise: the dead proxy must block a stock client from the 0.0.0.0 stub,
+	// or the drill-client assertions below could not tell them apart.
+	stock := &http.Client{Timeout: 500 * time.Millisecond}
+	if resp, err := stock.Get(stubURL + "/drill/state"); err == nil {
+		resp.Body.Close()
+		t.Fatal("stock client reached the stub despite HTTP_PROXY; the dead-proxy test premise is invalid")
+	}
+
+	opt, err := serveWiring(home, "127.0.0.1:0", stubURL, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !opt.drill {
+		t.Fatal("serve drill wiring did not select the drill clients")
+	}
+	if got := opt.upstream.String(); got != stubURL {
+		t.Fatalf("upstream = %q, want the stub %q (compiled-in default is %q)", got, stubURL, defaultInferenceURL)
+	}
+	if got := opt.portal.String(); got != stubURL {
+		t.Fatalf("portal = %q, want the stub %q (compiled-in default is %q)", got, stubURL, defaultPortalURL)
+	}
+	if opt.authPath != authPath(home) || opt.stateDir != state {
+		t.Fatalf("drill paths = (%q, %q), want the sandbox (%q, %q)", opt.authPath, opt.stateDir, authPath(home), state)
+	}
+
+	// Stale bearer while the stub still holds the seed: 401 -> refresh -> retry.
+	rewriteAuthority(t, authPath(home), "stale-access", refresh, time.Now().Add(time.Hour))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	out, errOut := &syncBuffer{}, &syncBuffer{}
+	done := make(chan int, 1)
+	go func() {
+		done <- runServeContext(ctx, []string{"--addr", "127.0.0.1:0", "--drill", "--portal-url", stubURL}, out, errOut)
+	}()
+	joined := false
+	t.Cleanup(func() {
+		cancel()
+		if joined {
+			return
+		}
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Errorf("serve did not stop during cleanup:\n%s", errOut.String())
+		}
+	})
+
+	var servedAddr string
+	deadline := time.Now().Add(10 * time.Second)
+	for servedAddr == "" {
+		select {
+		case code := <-done:
+			joined = true
+			t.Fatalf("serve exited %d before it was ready:\n%s", code, errOut.String())
+		default:
+		}
+		if line := out.String(); strings.Contains(line, "keryx: serving http://") {
+			rest := line[strings.Index(line, "keryx: serving http://")+len("keryx: serving http://"):]
+			if i := strings.IndexAny(rest, " \n"); i > 0 {
+				servedAddr = rest[:i]
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("serve never printed its serving line:\n%s\n%s", out.String(), errOut.String())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	resp := do(t, servedAddr, "GET", "/v1/models", "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200 from the stub: %s", resp.StatusCode, readAll(t, resp.Body))
+	}
+	if body := readAll(t, resp.Body); !strings.Contains(body, "drill-model") {
+		t.Fatalf("body = %q, want the stub's inference answer", body)
+	}
+
+	st := portal.State()
+	if st.Posts != 1 {
+		t.Fatalf("token POSTs at the stub = %d, want 1 refresh", st.Posts)
+	}
+	if st.Upstream != 2 {
+		t.Fatalf("upstream requests at the stub = %d, want the refused bearer and the retry", st.Upstream)
+	}
+	if st.Revoked {
+		t.Fatal("the stub chain was revoked")
+	}
+	newAccess, newRefresh := portal.Tokens()
+	if newAccess == access || newRefresh == refresh {
+		t.Fatalf("the stub did not rotate: access %q, refresh %q", newAccess, newRefresh)
+	}
+	if st.RefreshFingerprint != cred.Fingerprint(newRefresh) {
+		t.Fatalf("state refresh_fp = %q, want the stub's rotated token", st.RefreshFingerprint)
+	}
+	stored, err := cred.Read(authPath(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.AccessToken != newAccess || stored.RefreshToken != newRefresh {
+		t.Fatalf("authority = (%q, %q), want the stub's rotated pair (%q, %q)", stored.AccessToken, stored.RefreshToken, newAccess, newRefresh)
+	}
+	if stored.Epoch != 1 {
+		t.Fatalf("authority epoch = %d, want 1", stored.Epoch)
+	}
+	if _, ok, err := cred.ReadJournal(cred.JournalPath(state)); err != nil || ok {
+		t.Fatalf("journal ok=%v err=%v, want the refresh applied and unlinked", ok, err)
+	}
+
+	cancel()
+	select {
+	case code := <-done:
+		joined = true
+		if code != 0 {
+			t.Fatalf("serve exit = %d, want 0:\n%s", code, errOut.String())
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("serve did not stop")
+	}
+	if log := out.String(); strings.Contains(log, defaultInferenceURL) || strings.Contains(log, defaultPortalURL) {
+		t.Fatalf("serve output names a compiled-in host: %q", log)
+	}
+}
+
+// TestServeRefusesAPortalURLWithoutDrill: --portal-url outside --drill is how a
+// refresh token could be sent to a host nobody vetted, so it is misuse even
+// when the URL is the default, https, or loopback. The refusal must come before
+// the state directory, owner claim, authority lock, or listener exist. The
+// configured port is held, so a regression that got as far as binding would
+// exit 3 instead of hanging the test.
+func TestServeRefusesAPortalURLWithoutDrill(t *testing.T) {
+	for _, raw := range []string{
+		"https://portal.nousresearch.com",
+		"https://portal.example",
+		"http://portal.example",
+		"http://127.0.0.1:8687",
+		"https://localhost:8687",
+		"ftp://127.0.0.1:8687",
+	} {
+		t.Run(raw, func(t *testing.T) {
+			home := isolateHome(t)
+			auth := filepath.Join(home, ".hermes", "auth.json")
+			writeAuthority(t, auth, "tok-a", "rt-a", time.Now().Add(time.Hour))
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ln.Close()
+
+			var out, errOut bytes.Buffer
+			code := runServe([]string{"--addr", ln.Addr().String(), "--portal-url", raw}, &out, &errOut)
+			if code != 4 {
+				t.Fatalf("exit = %d, want 4:\n%s", code, errOut.String())
+			}
+			if !strings.Contains(errOut.String(), "--drill") {
+				t.Fatalf("output = %q, want --drill named as the requirement", errOut.String())
+			}
+			if strings.Contains(out.String(), "serving") {
+				t.Fatalf("output = %q, want no serving line", out.String())
+			}
+			state := filepath.Join(home, ".local", "state", "keryx")
+			if _, err := os.Stat(state); !os.IsNotExist(err) {
+				t.Fatalf("refusal created or claimed state directory %s: %v", state, err)
+			}
+			if _, err := os.Stat(filepath.Join(home, ".hermes", "auth.lock")); !os.IsNotExist(err) {
+				t.Fatalf("refusal opened the authority lock: %v", err)
+			}
+		})
+	}
+}
+
+// TestServeDrillRefusals: under --drill the portal is required and must be a
+// loopback http or https base. Every case holds a port and a valid sandbox, so
+// a regression that served instead of refusing would exit 3 (or claim state)
+// rather than hang or reach the network.
+func TestServeDrillRefusals(t *testing.T) {
+	cases := []struct {
+		name   string
+		portal string
+		want   string
+	}{
+		{"missing portal", "", "--portal-url"},
+		{"real portal", "https://portal.nousresearch.com", "loopback"},
+		{"public http", "http://portal.example", "loopback"},
+		{"private address", "http://10.0.0.5:8687", "loopback"},
+		{"ftp", "ftp://127.0.0.1:8687", "http or https"},
+		{"userinfo", "http://user:pass@127.0.0.1:8687", "user info"},
+		{"query", "http://127.0.0.1:8687?x=1", "query"},
+		{"fragment", "http://127.0.0.1:8687#x", "fragment"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, state := drillHome(t, "seed-access", "seed-refresh")
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ln.Close()
+			args := []string{"--addr", ln.Addr().String(), "--drill"}
+			if tc.portal != "" {
+				args = append(args, "--portal-url", tc.portal)
+			}
+			var out, errOut bytes.Buffer
+			code := runServe(args, &out, &errOut)
+			if code != 4 {
+				t.Fatalf("exit = %d, want 4:\n%s", code, errOut.String())
+			}
+			if !strings.Contains(errOut.String(), tc.want) {
+				t.Fatalf("output = %q, want %q", errOut.String(), tc.want)
+			}
+			if strings.Contains(out.String(), "serving") {
+				t.Fatalf("output = %q, want no serving line", out.String())
+			}
+			if _, err := os.Stat(filepath.Join(state, "owner.lock")); !os.IsNotExist(err) {
+				t.Fatalf("a refused drill claimed the state directory: %v", err)
+			}
+		})
+	}
+}
+
+// TestServeDrillRefusesUnsafeSandbox: --drill uses the same throwaway check as
+// login and the drill commands. Without it a caller with KERYX_STATE_DIR in a
+// sandbox and HOME pointing at the real authority would serve and rotate the
+// live credential.
+func TestServeDrillRefusesUnsafeSandbox(t *testing.T) {
+	occupied := func(t *testing.T) string {
+		t.Helper()
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { ln.Close() })
+		return ln.Addr().String()
+	}
+	run := func(t *testing.T, addr string) (int, string) {
+		t.Helper()
+		var out, errOut bytes.Buffer
+		code := runServe([]string{"--addr", addr, "--drill", "--portal-url", "http://127.0.0.1:8687"}, &out, &errOut)
+		if strings.Contains(out.String(), "serving") {
+			t.Fatalf("a refused drill printed a serving line: %q", out.String())
+		}
+		return code, errOut.String()
+	}
+
+	t.Run("no state directory", func(t *testing.T) {
+		home := isolateHome(t)
+		writeAuthority(t, filepath.Join(home, ".hermes", "auth.json"), "tok-a", "rt-a", time.Now().Add(time.Hour))
+		code, errOut := run(t, occupied(t))
+		if code != 4 {
+			t.Fatalf("exit = %d, want 4: %s", code, errOut)
+		}
+		if !strings.Contains(errOut, "KERYX_STATE_DIR") {
+			t.Fatalf("output = %q, want KERYX_STATE_DIR named", errOut)
+		}
+		if _, err := os.Stat(filepath.Join(home, ".local", "state", "keryx")); !os.IsNotExist(err) {
+			t.Fatalf("refusal created state: %v", err)
+		}
+	})
+
+	t.Run("HOME outside the drill root", func(t *testing.T) {
+		root := t.TempDir()
+		state := filepath.Join(root, "state")
+		home := t.TempDir()
+		writeAuthority(t, filepath.Join(home, ".hermes", "auth.json"), "tok-a", "rt-a", time.Now().Add(time.Hour))
+		t.Setenv("HOME", home)
+		t.Setenv("KERYX_STATE_DIR", state)
+		t.Setenv("XDG_STATE_HOME", "")
+		code, errOut := run(t, occupied(t))
+		if code != 4 {
+			t.Fatalf("exit = %d, want 4: %s", code, errOut)
+		}
+		if !strings.Contains(errOut, "HOME") {
+			t.Fatalf("output = %q, want HOME named", errOut)
+		}
+		if _, err := os.Stat(state); !os.IsNotExist(err) {
+			t.Fatalf("refusal created state dir %s: %v", state, err)
+		}
+	})
+
+	t.Run("journal for another chain", func(t *testing.T) {
+		_, state := drillHome(t, "chain-a-access", "chain-a-refresh")
+		writeSent(t, state, "chain-b-refresh")
+		code, errOut := run(t, occupied(t))
+		if code != 4 {
+			t.Fatalf("exit = %d, want 4: %s", code, errOut)
+		}
+		if !strings.Contains(errOut, "different drills") {
+			t.Fatalf("output = %q, want the chain mismatch named", errOut)
+		}
+		if _, err := os.Stat(cred.JournalPath(state)); err != nil {
+			t.Fatalf("refusal removed the other chain's journal: %v", err)
+		}
+	})
+
+	t.Run("non-loopback addr creates nothing", func(t *testing.T) {
+		root := t.TempDir()
+		state := filepath.Join(root, "state")
+		home := filepath.Join(root, "home")
+		writeAuthority(t, filepath.Join(home, ".hermes", "auth.json"), "tok-a", "rt-a", time.Now().Add(time.Hour))
+		t.Setenv("HOME", home)
+		t.Setenv("KERYX_STATE_DIR", state)
+		t.Setenv("XDG_STATE_HOME", "")
+		code, errOut := run(t, "0.0.0.0:0")
+		if code != 4 {
+			t.Fatalf("exit = %d, want 4: %s", code, errOut)
+		}
+		if !strings.Contains(errOut, "--addr") {
+			t.Fatalf("output = %q, want --addr named", errOut)
+		}
+		if _, err := os.Stat(state); !os.IsNotExist(err) {
+			t.Fatalf("addr refusal created state dir %s: %v", state, err)
+		}
+	})
 }
 
 func TestRunServeRejectsAnUnknownFlagAndAStrayArgument(t *testing.T) {

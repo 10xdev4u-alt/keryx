@@ -266,7 +266,7 @@ func TestStateIsTheAssertionSurface(t *testing.T) {
 	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"posts", "mode", "access_fp", "refresh_fp", "revoked"} {
+	for _, key := range []string{"posts", "upstream", "mode", "access_fp", "refresh_fp", "revoked"} {
 		if _, ok := raw[key]; !ok {
 			t.Fatalf("state is missing %q: %v", key, raw)
 		}
@@ -275,8 +275,84 @@ func TestStateIsTheAssertionSurface(t *testing.T) {
 	if raw["access_fp"] != cred.Fingerprint(access) || raw["refresh_fp"] != cred.Fingerprint(now) {
 		t.Fatalf("state = %v, want the fingerprints of the current pair", raw)
 	}
-	if raw["posts"] != float64(1) || raw["revoked"] != false {
-		t.Fatalf("state = %v, want one post and an unburnt chain", raw)
+	if raw["posts"] != float64(1) || raw["revoked"] != false || raw["upstream"] != float64(0) {
+		t.Fatalf("state = %v, want one post, no upstream request and an unburnt chain", raw)
+	}
+}
+
+// TestStubAnswersInferenceForTheCurrentAccessToken is the serve drill's
+// upstream half: one loopback stub answers both the portal and the inference
+// routes, and only the access token it currently holds is accepted. A stale
+// bearer gets the 401 that drives the proxy into a refresh at the same stub.
+func TestStubAnswersInferenceForTheCurrentAccessToken(t *testing.T) {
+	s := New()
+	defer s.Close()
+	access, refresh := s.Tokens()
+
+	get := func(token, path string) (int, string) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodGet, s.URL()+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		return body(t, resp, err)
+	}
+	postInference := func(token, path, payload string) (int, string) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, s.URL()+path, strings.NewReader(payload))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		return body(t, resp, err)
+	}
+
+	if status, b := get(access, "/v1/models"); status != http.StatusOK || !strings.Contains(b, "drill-model") {
+		t.Fatalf("current access on /v1/models: status = %d body = %s, want 200 with the drill model", status, b)
+	}
+	if status, b := get("stale-access", "/v1/models"); status != http.StatusUnauthorized || !strings.Contains(b, "invalid access token") {
+		t.Fatalf("stale access on /v1/models: status = %d body = %s, want 401", status, b)
+	}
+	if status, b := postInference(access, "/v1/chat/completions", `{"model":"drill-model"}`); status != http.StatusOK || !strings.Contains(b, "drill-completion") {
+		t.Fatalf("current access on /v1/chat/completions: status = %d body = %s, want 200", status, b)
+	}
+	if got := s.UpstreamRequests(); got != 3 {
+		t.Fatalf("upstream requests = %d, want 3", got)
+	}
+	if got := s.State().Upstream; got != 3 {
+		t.Fatalf("state.upstream = %d, want 3", got)
+	}
+	if got := s.Posts(); got != 0 {
+		t.Fatalf("inference requests counted as token POSTs: posts = %d, want 0", got)
+	}
+
+	if status, b := post(t, s, refresh); status != http.StatusOK {
+		t.Fatalf("refresh: status = %d body = %s", status, b)
+	}
+	newAccess, _ := s.Tokens()
+	if status, _ := get(access, "/v1/models"); status != http.StatusUnauthorized {
+		t.Fatalf("spent access after rotation: status = %d, want 401", status)
+	}
+	if status, b := get(newAccess, "/v1/models"); status != http.StatusOK {
+		t.Fatalf("rotated access: status = %d body = %s, want 200", status, b)
+	}
+
+	// Reusing the spent refresh token revokes the whole chain; the current
+	// access token is refused too, even though the bearer header still matches.
+	if status, _ := post(t, s, refresh); status != http.StatusBadRequest {
+		t.Fatalf("reuse refresh status = %d, want the stub's 400", status)
+	}
+	if !s.Revoked() {
+		t.Fatal("reuse did not mark the chain revoked")
+	}
+	if status, b := get(newAccess, "/v1/models"); status != http.StatusUnauthorized {
+		t.Fatalf("current access after revocation: status = %d body = %s, want 401", status, b)
 	}
 }
 

@@ -9,15 +9,44 @@ Claim: [ADR 0007](../adr/0007-owner-claim-is-flock.md).
 stateful — the claim, the journal replay, the token read, the refresh — and the handler in
 `internal/proxy` owns none of it. The handler is the same value the tests drive; serve only binds it.
 
+`keryx serve --drill --portal-url http://127.0.0.1:8687` is the stub-portal form. It needs the same
+throwaway sandbox as the drill commands and points both its inference upstream and its refresh portal
+at that one loopback stub.
+
 `keryx` with no arguments still prints usage. The plan's `[serve]` default is deliberately not taken:
 a bare `keryx` in a terminal must not start a daemon that holds the claim and the port. The unit names
 the subcommand.
+
+## Flags and destinations
+
+| Invocation | Inference upstream | Refresh portal | Requirements |
+|---|---|---|---|
+| `keryx serve [--addr …]` | `defaultInferenceURL` | `defaultPortalURL` | none; both hosts are the compiled-in pair |
+| `keryx serve --drill --portal-url URL [--addr …]` | `URL` | `URL` | `URL` is loopback http/https and the sandbox checks pass |
+
+Without `--drill`, `--portal-url` is refused with exit 4 before anything is bound, created, claimed or
+locked — including for loopback, plaintext, https and the compiled-in portal URL itself. There is no
+operator-chosen destination in production: an override is how a refresh token reaches a host nobody
+vetted, and the default pair is the only pair `serveWiring` can produce outside `--drill`.
+
+Under `--drill`, `--portal-url` is required (omission would otherwise leave production's real portal as
+the default), must pass the shared `cred.ResolvePortalURL`/`cred.ValidatePortalURL` rule — http or
+https, a loopback host in any spelling login's drill guard accepts, no userinfo, query or fragment —
+and the authority and state directory must pass the same throwaway checks as `keryx drill` and
+`keryx login --drill`: `KERYX_STATE_DIR` is a directory inside one directory of its own under the temp
+dir, `HOME` is inside that same parent, neither the authority nor the state directory resolves out of
+it by a symlink, and any existing journal belongs to this authority's chain. A destination or sandbox
+refusal leaves no state directory behind. The command arms `cred.EnableDrillSeam(root)` only after those checks pass, so
+`KERYX_DRILL_PAUSE` can park the drilled daemon inside its sandbox; production serve never arms it.
+The drill uses `proxy.NewDrillClient` and `cred.NewDrillClient`, so an exported proxy cannot receive
+the stub's traffic. One stub serves both roles: its inference routes answer only the current access
+token and return `401` for a stale bearer, which is what drives the refresh path.
 
 ## Boot order
 
 | # | Step | Failure |
 |---|---|---|
-| 1 | `--addr` names a loopback host | exit 4; nothing is created, claimed, or replayed |
+| 1 | flag validation: `--addr` names a loopback host; `--portal-url` is refused without `--drill`; `--drill` requires a loopback `--portal-url` and a throwaway sandbox | exit 4; nothing is created, claimed, locked or bound |
 | 2 | claim `<state-dir>/owner.lock` | exit 3 when another keryx holds it |
 | 3 | read the authority once | exit 2, `run keryx login` |
 | 4 | `cred.ProveExclusion` on `auth.lock` | exit 4 for a filesystem without working `flock`; exit 5 while a peer refreshes |
@@ -27,9 +56,11 @@ the subcommand.
 | 8 | build the handler with the **bound** address | exit 4 |
 | 9 | serve until SIGINT/SIGTERM | exit 0 |
 
-The address check comes first so a daemon told to listen on `0.0.0.0` never creates a state directory
-on its way to refusing. The single read comes before the replay so a fresh machine gets "run `keryx
-login`" rather than an error about a lock inside a directory that does not exist yet.
+The address and destination checks come first so a daemon told to listen on `0.0.0.0`, given a portal
+URL outside `--drill`, or handed a sandbox that is not throwaway never creates a state directory, takes
+a lock, or opens a socket on its way to refusing. The single read comes before the replay so a fresh
+machine gets "run `keryx login`" rather than an error about a lock inside a directory that does not
+exist yet.
 
 An unreadable witness (`cred.ErrWitnessUnreadable`) refuses startup: serve does not open the port
 and exits 2, naming the witness and `docs/runbook/login.md`. This is deliberately distinct from a
@@ -75,13 +106,15 @@ The quarantine check is unconditional: it stops serving a quarantined grant imme
 access token is still unexpired, because an unexpired bearer would otherwise let requests reach the
 401 path and re-POST the rejected grant. A login replaces the grant and clears the quarantine.
 
-Refresh POSTs go to the credential portal, not the inference upstream. `serve` sets
+Refresh POSTs go to the credential portal, not the inference upstream. In production `serve` sets
 `Refresher.PortalURL` from `defaultPortalURL` in `cmd/keryx/login.go`
-(`https://portal.nousresearch.com`); the proxy forwards traffic to `defaultInferenceURL`
+(`https://portal.nousresearch.com`) and the proxy forwards traffic to `defaultInferenceURL`
 (`https://inference-api.nousresearch.com`). The refresh token is a secret for the portal and must
 never reach the inference host. `serve` refuses with exit 4 when `serveOptions.portal` is nil,
-because a refresh would have nowhere safe to POST. The tests inject separate upstream and token
-endpoints and assert the upstream sees zero refresh POSTs.
+because a refresh would have nowhere safe to POST. Under `--drill` both fields are the validated
+loopback stub URL, so the same two-role separation is exercised against one test process. The tests
+inject separate upstream and token endpoints and assert the upstream sees zero refresh POSTs; the
+drill test points both at the stub and asserts the stub sees the forwarded request and the refresh.
 
 `Refresh` is the 401 half. It hands the refresher a context detached from the client with
 `context.WithoutCancel`, because a disconnect must cancel the answer, never a POST that may already
@@ -174,7 +207,7 @@ client that opens a connection and stalls the request line.
 | `0` | stopped by a signal |
 | `2` | no credential, an unreadable authority, an unreadable credential witness, an unreadable quarantine, a quarantined grant, a terminal refusal, an epoch regression, or a journal a human must resolve |
 | `3` | another keryx owns the state directory, or the port is already in use |
-| `4` | a non-loopback `--addr`, a filesystem without working `flock`, a missing portal URL, or a failed bind |
+| `4` | a non-loopback `--addr`, a `--portal-url` without `--drill`, an unsafe drill portal or sandbox, a filesystem without working `flock`, a missing portal URL, or a failed bind |
 | `5` | the authority lock was contended at boot, or the listener failed after it started |
 
 Exit 3 and 5 are restartable; the unit's `Restart=on-failure` handles 5 without a human. Exit 2 must
@@ -183,8 +216,9 @@ not burn the restart budget, which is why `RestartPreventExitStatus=2` exists in
 ## What is not here
 
 - `/health` and the status surfaces (M4).
-- A stub-portal drill (`--drill`, #54). The tests drive `serve` directly with a temp authority and an
-  `httptest` upstream, so no flag exists that could point a bearer token at a host nobody vetted.
+- An upstream or portal override outside `--drill`. Production's two hosts stay compiled in; the
+  drill's single loopback stub is the only way either destination changes, and only inside the
+  throwaway sandbox.
 
 ## Tests that define the subsystem
 
@@ -201,11 +235,20 @@ not burn the restart budget, which is why `RestartPreventExitStatus=2` exists in
   same epoch stays `503`; a journal for another chain does not block, and a journal ahead of the
   authority is reported as a restore refusal.
 - The production wiring `serveWiring` names the credential portal and the inference upstream
-  separately, so a swap in the one line a real invocation uses fails a test.
+  separately, so a swap in the one line a real invocation uses fails a test; the same wiring refuses
+  every `--portal-url` override without `--drill`.
+- `serve --drill --portal-url <loopback stub>` points both upstream and portal at the stub, forwards a
+  request there, refreshes once at the stub after a 401, rotates the authority, and ignores an exported
+  proxy; no traffic targets a compiled-in host.
+- `--portal-url` without `--drill` exits 4 before the state directory, owner claim, authority lock or
+  listener exist, for loopback, plaintext and public URLs alike; `--drill` refuses a missing,
+  non-loopback or malformed destination and a sandbox that is not throwaway.
 - A refresh POST lands on the token endpoint and never on the inference upstream; the tests inject
   separate upstream and token endpoints and assert the upstream sees zero refresh POSTs.
 - An unreadable credential witness refuses startup with exit 2 and no listener.
 - Stop waits for an in-flight refresh and leaves `auth.json` refreshed with no journal left behind.
+- The crash-drill script stops a drilled serve during the refresh it is waiting on and proves the
+  successor's boot resolves the answered journal with no second POST.
 - Portal error text is not echoed in logged refusal messages; only a closed-set classification
   reaches the error.
 - A credential inside the ten-minute window is refreshed by the ticker before any request; a fresh

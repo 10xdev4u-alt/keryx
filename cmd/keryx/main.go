@@ -21,6 +21,7 @@ usage:
   keryx version
   keryx login   [--no-browser] [--paste] [--timeout 15m]
   keryx serve   [--addr 127.0.0.1:8686]
+  keryx serve   --drill --portal-url URL [--addr 127.0.0.1:8686]
   keryx status  [--json] [--drill]
   keryx watch
   keryx drill   refresh --drill --portal-url URL [--json]
