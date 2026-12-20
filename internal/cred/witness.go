@@ -19,8 +19,15 @@ import (
 	"path/filepath"
 )
 
+// WitnessPath is where the high-water witness lives for one state directory.
+// The login writes it, the refresher reads it, and the status snapshot reads it
+// through this one path.
+func WitnessPath(stateDir string) string {
+	return filepath.Join(stateDir, "credential-epoch")
+}
+
 func (r *Refresher) highWaterPath() string {
-	return filepath.Join(r.StateDir, "credential-epoch")
+	return WitnessPath(r.StateDir)
 }
 
 // ErrWitnessUnreadable means a witness file exists but cannot be read or parsed.
@@ -93,16 +100,24 @@ func (r *Refresher) recordHighWater(c Credential) error {
 // cannot be read is ErrWitnessUnreadable: the caller must not guess what an epoch
 // it could not parse would have said.
 func (r *Refresher) readWitness() (highWater, bool, error) {
-	data, err := os.ReadFile(r.highWaterPath())
+	return readWitnessFile(r.StateDir)
+}
+
+// readWitnessFile is the read-only witness read shared by the refresher and the
+// status snapshot. An absent file is not an error; a file that exists and cannot
+// be read or parsed is ErrWitnessUnreadable.
+func readWitnessFile(stateDir string) (highWater, bool, error) {
+	path := WitnessPath(stateDir)
+	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return highWater{}, false, nil
 	}
 	if err != nil {
-		return highWater{}, false, fmt.Errorf("%w: read %s: %v", ErrWitnessUnreadable, r.highWaterPath(), err)
+		return highWater{}, false, fmt.Errorf("%w: read %s: %v", ErrWitnessUnreadable, path, err)
 	}
 	var hw highWater
 	if err := json.Unmarshal(data, &hw); err != nil {
-		return highWater{}, false, fmt.Errorf("%w: %s is not JSON: %v", ErrWitnessUnreadable, r.highWaterPath(), err)
+		return highWater{}, false, fmt.Errorf("%w: %s is not JSON: %v", ErrWitnessUnreadable, path, err)
 	}
 	return hw, true, nil
 }

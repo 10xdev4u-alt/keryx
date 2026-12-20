@@ -1,0 +1,15 @@
+{
+  "state": "REGRESSED",
+  "authority": "present",
+  "epoch": 7,
+  "epoch_set": true,
+  "has_access_token": true,
+  "has_refresh_token": true,
+  "scope_present": true,
+  "scope_ok": true,
+  "access_expires_at": "2026-12-16T12:42:18Z",
+  "journal_phase": "none",
+  "witness": "present",
+  "witness_epoch": 8,
+  "checked_at": "2026-12-16T12:00:00Z"
+}

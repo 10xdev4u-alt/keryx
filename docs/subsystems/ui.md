@@ -22,15 +22,49 @@ write.
 of what to do, and — where it matters — the **forbidden** action. `UNKNOWN` outranks `EXPIRING`
 because the journal, not the clock, decides.
 
+## Status snapshot and rendering
+
+`keryx status [--json]` builds one `cred.StatusSnapshot` (`internal/cred/status.go`) by reading
+`~/.hermes/auth.json`, `refresh-inflight.json`, `credential-epoch` and `credential-quarantine.json`
+from disk. It takes no lock, writes nothing and never calls the refresher. The snapshot has no
+`[]byte` and no arbitrary-string field: enums, booleans, counts, timestamps and durations only, so no
+token, body, header or fingerprint can reach a rendered surface.
+
+Precedence follows the refresher, so status cannot call a state healthy that `Refresh` or `Replay`
+would refuse: absent or unreadable authority is `UNKNOWN` (`reason` names which); unreadable witness
+is `UNKNOWN`; an authority epoch below the witness (or an epochless authority carrying the witnessed
+refresh chain) is `REGRESSED`; unreadable quarantine is `UNKNOWN`; a quarantine for the current
+refresh chain is `QUARANTINED`; unreadable journal is `UNKNOWN`; a matching journal ahead of the
+authority is `REGRESSED`; a matching answered journal with status 428 is `CHALLENGE`; a matching
+`sent` journal at or past the authority's epoch is `UNKNOWN` (outranking `EXPIRING`); otherwise
+`exp - now < 10m` is `EXPIRING` and anything else is `OK`. A journal for another chain, or one a
+later authority epoch superseded, is still printed as the journal phase but does not set the state;
+the refresher would discard it rather than refuse. A 428 is durable today only as an answered
+journal; the refresh classification stays as #35 left it, and the snapshot reads what the journal
+carries.
+
+`internal/ui/status.go` renders the grep-friendly text (seven lines, never more than twelve) and the
+JSON from that same snapshot; `RenderText` and `RenderJSON` read no clock, no file and no
+environment. Every visible string is a key in `internal/ui/strings.go`; `TestEveryUIVisibleStringIsAKey`
+scans the UI sources for literals that bypass the table. `keryx status --json` emits `state`,
+`reason`, `authority`, `epoch`, `epoch_set`, `witness`, `witness_epoch`, `has_access_token`,
+`has_refresh_token`, `scope_present`, `scope_ok`, `access_expires_at`, `journal_phase`
+(`none`|`sent`|`answered`|`corrupt`), `journal_status` and `checked_at`. Golden text and JSON for all
+six states are `internal/ui/testdata/status_*.{txt,json}`.
+
+Exit codes: `0` for `OK` or `EXPIRING`; `2` for every state a human must look at (`UNKNOWN` including
+absent, `QUARANTINED`, `REGRESSED`, `CHALLENGE`); `4` for misuse. Read-only status takes no lock, so
+the lock-contention codes do not apply.
+
 ## Rules
 
 | Rule | Enforcement |
 |---|---|
-| No surface may refresh | `invariants_test.go`: UI packages must not import `cred.Refresh` or contain `oauth/token` |
-| No body, prompt, token, or header in a UI string | the snapshot struct has no `[]byte` or arbitrary-string field; only counts, durations, enums |
-| Every visible string is a key in `ui/strings.go` | test scans the UI sources for literals and fails on an unknown one |
-| Color is never the only signal | golden render with `NO_COLOR=1` |
-| 80×24 | golden render of all six states at 80×24 |
+| No surface may refresh | `TestStatusImportsNoRefresh`: it runs the guard and scans `<internal/ui>` plus `internal/cred/status.go` for network, refresh and write imports/calls and for `oauth/token` |
+| No body, prompt, token, or header in a UI string | the snapshot struct has no `[]byte` or arbitrary-string field; only counts, durations, enums; `TestStatusSnapshotHasNoRawStringsOrBytes` checks the struct and a fixture with tokens |
+| Every visible string is a key in `ui/strings.go` | `TestEveryUIVisibleStringIsAKey` parses the UI sources and fails on an unknown literal |
+| Color is never the only signal | no ANSI escape in the status text; golden renders run with `NO_COLOR=1` |
+| 80×24 | golden render of all six states at 80×24 (`watch`, #16) |
 | A count says what it counts | "since this process started", never a percentage of a window we do not own |
 
 ## The sign-in page

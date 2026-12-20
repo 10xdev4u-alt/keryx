@@ -1,0 +1,7 @@
+keryx 0.4.0 · nous portal · free tier
+state       CHALLENGE
+access      valid 42m 18s (until 12:42:18Z)
+credential  providers.nous · epoch 7 · scope inference:invoke
+journal     answered 428
+witness     epoch 7
+action      the portal wants a browser challenge; this is a kill criterion — stop

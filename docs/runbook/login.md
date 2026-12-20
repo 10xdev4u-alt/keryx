@@ -93,7 +93,10 @@ expiry, and that is safe to paste into an issue.
 
 ## After it succeeds
 
-`keryx status` is the surface for this, and it lands in M4. Until then, read the file:
+`keryx status --json` is the surface for this: it reads the authority, journal, witness and
+quarantine without locking or refreshing, and `keryx status` prints the same snapshot as text. Read
+`state`, `epoch`, `journal_phase` and `access_expires_at` from the JSON. Until a surface is
+available, the files themselves say the same thing:
 
 ```sh
 jq '.providers.nous | {credential_epoch, expires_at, scope,
