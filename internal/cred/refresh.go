@@ -328,6 +328,9 @@ func (r *Refresher) resolveJournalLocked(disk Credential, atBoot bool) (Credenti
 	// disk.Epoch because the equivalent j.Epoch+1 overflows to a negative and
 	// would call an unapplied answer "already applied".
 	if j.Epoch < disk.Epoch {
+		// A witness write that failed after the authority rename reaches this
+		// branch with the authority ahead of the witness; repairing the witness
+		// here before retiring the journal is tracked as #60.
 		if err := RemoveJournal(path); err != nil {
 			return Credential{}, "", false, err
 		}

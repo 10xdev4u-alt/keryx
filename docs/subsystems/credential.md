@@ -42,10 +42,11 @@ second guarantee that does not depend on the lock: on Linux the writer identity 
 (`/proc/sys/kernel/random/boot_id`), the PID-namespace inode (`/proc/self/ns/pid`), the time-namespace
 inode (`/proc/self/ns/time`, whose offset shifts field 22) and the process start time
 (`/proc/<pid>/stat` field 22). A temp is removed only when its writer belongs to a different boot, is
-a zombie, names a pid whose current process has a different start time (pid reuse), or has no
-`/proc` entry **and** `kill(pid, 0)` answers `ESRCH` (a missing `/proc` entry alone can be `hidepid`
-or a missing procfs). A foreign PID or time namespace, an unreadable stat, or a name without the full
-boot+namespace token is unknown and keeps the file. Other Unix platforms fall back to process
+a zombie, names a pid whose current process has a different start time (pid reuse), or has no `/proc`
+entry **and** `kill(pid, 0)` answers `ESRCH` (a missing `/proc` entry alone can be `hidepid` or a
+missing procfs). The time- and PID-namespace tokens require Linux 5.6+ (`/proc/self/ns/time`); on
+older kernels the identity is unusable and every temp is kept. A foreign PID or time namespace, an
+unreadable stat, or a name without the full boot+namespace token is unknown and keeps the file. Other Unix platforms fall back to process
 existence (`kill(pid, 0)`): a gone pid is dead, while zombies and pid reuse can only delay cleanup,
 never delete a live writer's temp. Windows uses the process creation time and keeps a temp it cannot
 inspect; platforms with no liveness primitive keep every temp. An unrecognised `.keryx-*` name —
