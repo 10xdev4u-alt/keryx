@@ -97,7 +97,7 @@ func TestPausePointsStopWhereTheRunbookSays(t *testing.T) {
 			}
 			defer func() { drillBlock = restoreDrillBlock() }()
 
-			if _, _, err := r.Refresh(context.Background(), WhyForce, ""); err != nil {
+			if _, _, err := r.Refresh(context.Background(), WhyForce, TokenHandle{}); err != nil {
 				t.Fatalf("refresh: %v", err)
 			}
 			if stopped != 1 {
@@ -277,7 +277,7 @@ func TestAnsweredPauseOnlyFiresForA200(t *testing.T) {
 			drillBlock = func() { fired++ }
 			defer func() { drillBlock = restoreDrillBlock() }()
 
-			if _, _, err := r.Refresh(context.Background(), WhyForce, ""); err == nil {
+			if _, _, err := r.Refresh(context.Background(), WhyForce, TokenHandle{}); err == nil {
 				t.Fatalf("a %d refresh succeeded", status)
 			}
 			if fired != 0 {

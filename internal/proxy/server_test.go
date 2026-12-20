@@ -22,11 +22,11 @@ type tokenStub struct {
 	err   error
 }
 
-func (t tokenStub) AccessToken(context.Context) (string, error) {
+func (t tokenStub) AccessToken(context.Context) (Token, error) {
 	if t.err != nil {
-		return "", t.err
+		return Token{}, t.err
 	}
-	return t.token, nil
+	return Token{Value: t.token}, nil
 }
 
 // seen is one request as the stub upstream received it.

@@ -16,7 +16,7 @@ is the derivation.
 
 | Path | Role | Written by |
 |---|---|---|
-| `~/.hermes/auth.json` → `providers.nous` | **the authority**: access token, refresh token, expiry, scope, `obtained_at`, `expires_in`, `credential_epoch` | keryx only, atomically |
+| `~/.hermes/auth.json` → `providers.nous` | **the authority**: access token, refresh token, expiry, scope, `obtained_at`, `expires_in`, `credential_epoch`, `credential_chain` | keryx only, atomically |
 | `~/.hermes/auth.json.bak` | previous **valid** authority, renamed into place before each write | keryx, same write |
 | `~/.hermes/auth.lock` | the file Hermes also locks (`auth_path.with_suffix(".lock")`, `auth.py:729`); `flock(LOCK_EX)` held across the POST | keryx, Hermes |
 | `~/.hermes/auth.json` → `credential_pool.nous[0]` | **derived** row, re-seeded from the authority on every start | keryx best-effort |
@@ -26,6 +26,26 @@ is the derivation.
 | `~/.hermes/shared/nous_auth.json` | stale mirror. **Never read, never write.** Its one reader redeems what it reads | nobody |
 
 The journal sits outside `~/.hermes` because Hermes repair paths may rewrite that tree.
+
+## Login chain identity
+
+`providers.nous.credential_chain` is the opaque identity of one login chain. `StoreLogin` mints a
+fresh random value on every login and writes it atomically with the tokens; `Refresh` preserves it
+through a redeem and through a peer rotation it adopts, so every generation of one login shares a
+chain and a new login never does. Hermes's in-place refresh mutates `providers.nous` and keeps the
+unknown field; a Hermes re-login rebuilds the entry from its whitelist and drops it. A missing marker
+is a legacy or Hermes-relogin file: it still serves, and a 401 for the exact same access token can
+still refresh (that rotation mints a chain id), but a changed token with no comparable marker is
+`ErrChainUnknown` and is neither adopted nor POSTed. A present but malformed marker is `ErrUnknown`
+and the credential is not served. Hermes and keryx never parse token internals to infer a chain.
+
+The 401 path carries a `cred.TokenHandle` (access token plus chain id) from `AccessToken` to
+`cred.Refresher.Refresh`. Under `auth.lock`, `Refresh` checks the failed handle's chain against the
+authority before resolving a journal, adopting a peer rotation, returning the disk token or
+redeeming. A different chain is `ErrChainReplaced` with no token and no POST; a missing marker on
+either side with a changed token is `ErrChainUnknown` with the same refusal. That is what stops a
+request admitted under login 1 from replaying, or spending a refresh token, under login 2 stored
+while it was in flight; a peer rotation of the same chain still matches and still adopts or redeems.
 
 ## Atomic writes and the stale-temp sweep
 
@@ -73,6 +93,8 @@ by hand once no keryx process is running; `ls ~/.hermes/.keryx-*` lists it (see
 refresh(why):                          # why = ticker | 401 | force
   lock auth.lock, fail closed          # contention -> exit 5, never POST
   re-read providers.nous
+  why=="401" and failed chain != disk chain -> ErrChainReplaced, no token, no POST
+  why=="401" and chain marker missing with changed token -> ErrChainUnknown, no POST
   high-water epoch > disk epoch     -> refuse (backup restore), runbook
   quarantine names this grant       -> ErrTerminal, never POST (login clears)
   journal for another credential     -> discard, it describes a session that is gone
@@ -83,7 +105,7 @@ refresh(why):                          # why = ticker | 401 | force
                                          other non-200 unlinks (never outlive a re-login)
   disk_rt_fp != rt_fp_seen           -> adopt peer's rotation
   why=="ticker" and >10m left        -> return, nothing stale
-  why=="401" and a fresh different access token is on disk -> retry, no refresh
+  why=="401" and a fresh different access token on the same chain -> retry, no refresh
   journal{sent} durable     -> POST, 10 s connect / 75 s total
   200                       -> journal{answered,200,body,mitigated} durable -> apply -> epoch+=1
   timeout                   -> stay "sent": unknown; serve if unexpired; never re-POST
@@ -241,10 +263,12 @@ readers resolve differently. A grant whose `scope` is present and does not inclu
 stored, not refused: a valid refresh token renews it on the next tick, and refusing would turn a
 clock skew into a second login.
 
-**Store.** Under `auth.lock`, so a login and a refresh cannot interleave. An existing authority is the
-next epoch. An absent one is `Create`, and a file that exists but carries no `providers.nous` — only
-another provider, say — is `Insert`, which preserves the other providers and sets
-`active_provider: nous`, which is what the boot contract reads. Both write epoch 1, or the witness's
+**Store.** Under `auth.lock`, so a login and a refresh cannot interleave. Every successful store
+mints a new random `credential_chain` and writes it in the same authority write as the tokens, even
+the same-refresh-token witness repair below: a 401 admitted under the old login must not replay
+under this one. An existing authority is the next epoch. An absent one is `Create`, and a file that
+exists but carries no `providers.nous` — only another provider, say — is `Insert`, which preserves
+the other providers and sets `active_provider: nous`, which is what the boot contract reads. Both write epoch 1, or the witness's
 next epoch when the witness already names this chain's refresh token: for a matching, continuable
 witness the repair continues the counter instead of lowering it and re-admitting this chain's older
 snapshots. `Create` makes the directory `0700`. An unreadable one is `ErrUnknown` and is **not**
@@ -334,6 +358,10 @@ stub.
   is unchanged; a grant change clears the local skip.
 - A dead writer's authority temp is swept before the next temp; a live, foreign-namespace, or
   otherwise unprovable writer's temp is never swept; a sweep failure never blocks a write.
+- A login replacing the grant between a token read and its 401 causes no retry and zero POSTs,
+  fresh or near expiry; a peer rotation of the same chain still adopts and retries; a missing chain
+  marker blocks a changed token and heals on a same-token refresh; every rotation preserves the
+  chain id and every `StoreLogin` mints a new one.
 
 ## Failure vocabulary
 
@@ -352,6 +380,7 @@ Read the stale mirror. Mint a token from `/api/anonymous/token` (the account is 
 never will be). Retry a terminal code. Refresh on a status read. Treat a missing file as an empty
 credential. Write when the authority does not parse. Treat a reset or timeout as "not sent". Send a
 drill refresh to a portal that is not loopback, or from a state directory that is not throwaway.
+Replay a 401 under a different login chain, or adopt a changed token whose chain is unknown.
 
 ## Open window, stated honestly
 

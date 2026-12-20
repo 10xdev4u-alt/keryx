@@ -239,13 +239,25 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 	}
 }
 
+// serveChainID is the chain marker the fixtures give an authority for one
+// refresh token: rewriting with the same token stays one chain, while a new
+// fixture token models a new login.
+func serveChainID(refresh string) string {
+	return "serve-" + cred.Fingerprint(refresh)
+}
+
 // writeAuthority writes the smallest valid authority. expires_at is RFC 3339,
 // which is what cred.Parse requires.
 func writeAuthority(t *testing.T, path, access, refresh string, expires time.Time) {
 	t.Helper()
+	writeAuthorityWithChain(t, path, access, refresh, expires, serveChainID(refresh))
+}
+
+func writeAuthorityWithChain(t *testing.T, path, access, refresh string, expires time.Time, chain string) {
+	t.Helper()
 	doc := fmt.Sprintf(
-		`{"providers":{"nous":{"access_token":%q,"refresh_token":%q,"token_type":"Bearer","scope":"inference:invoke","expires_at":%q}}}`,
-		access, refresh, expires.UTC().Format(time.RFC3339))
+		`{"providers":{"nous":{"access_token":%q,"refresh_token":%q,"token_type":"Bearer","scope":"inference:invoke","expires_at":%q,"credential_chain":%q}}}`,
+		access, refresh, expires.UTC().Format(time.RFC3339), chain)
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -259,8 +271,8 @@ func writeAuthority(t *testing.T, path, access, refresh string, expires time.Tim
 func writeAuthorityAtEpoch(t *testing.T, path, access, refresh string, expires time.Time, epoch int64) {
 	t.Helper()
 	doc := fmt.Sprintf(
-		`{"providers":{"nous":{"access_token":%q,"refresh_token":%q,"token_type":"Bearer","scope":"inference:invoke","expires_at":%q,"credential_epoch":%d}}}`,
-		access, refresh, expires.UTC().Format(time.RFC3339), epoch)
+		`{"providers":{"nous":{"access_token":%q,"refresh_token":%q,"token_type":"Bearer","scope":"inference:invoke","expires_at":%q,"credential_epoch":%d,"credential_chain":%q}}}`,
+		access, refresh, expires.UTC().Format(time.RFC3339), epoch, serveChainID(refresh))
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -270,11 +282,17 @@ func writeAuthorityAtEpoch(t *testing.T, path, access, refresh string, expires t
 }
 
 // rewriteAuthority replaces the file atomically, the way a peer's store does,
-// so a serving read sees one document or the other and never half of each.
+// so a serving read sees one document or the other and never half of each. A
+// peer rotation preserves the current credential_chain; when the current file
+// has no marker (legacy) the fixture chain is written.
 func rewriteAuthority(t *testing.T, path, access, refresh string, expires time.Time) {
 	t.Helper()
+	chain := serveChainID(refresh)
+	if c, err := cred.Read(path); err == nil && c.ChainID != "" {
+		chain = c.ChainID
+	}
 	tmp := path + ".tmp"
-	writeAuthority(t, tmp, access, refresh, expires)
+	writeAuthorityWithChain(t, tmp, access, refresh, expires, chain)
 	if err := os.Rename(tmp, path); err != nil {
 		t.Fatal(err)
 	}
@@ -582,8 +600,8 @@ func TestAnExpiredTokenWhoseSentJournalTheAuthorityOutranIsServed(t *testing.T) 
 	if err != nil {
 		t.Fatalf("a journal the authority outran forbade the token: %v", err)
 	}
-	if token != "tok-a" {
-		t.Fatalf("token = %q, want the disk token", token)
+	if token.Value != "tok-a" || token.Chain == "" {
+		t.Fatalf("token = %+v, want the disk token with its chain", token)
 	}
 }
 
@@ -627,8 +645,8 @@ func TestAnExpiredTokenWithASentJournalForAnotherChainIsServed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("a journal for another chain forbade the new credential: %v", err)
 	}
-	if token != "tok-a" {
-		t.Fatalf("token = %q, want the disk token", token)
+	if token.Value != "tok-a" || token.Chain == "" {
+		t.Fatalf("token = %+v, want the disk token with its chain", token)
 	}
 }
 
@@ -712,12 +730,16 @@ func TestServeRefreshSurvivesClientDisconnect(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // the client hung up before the credential was asked
 
-	token, err := source.Refresh(ctx, "tok-a")
+	failed, err := source.AccessToken(context.Background())
+	if err != nil {
+		t.Fatalf("AccessToken: %v", err)
+	}
+	token, err := source.Refresh(ctx, failed)
 	if err != nil {
 		t.Fatalf("a client disconnect cancelled the refresh: %v", err)
 	}
-	if token != "tok-refreshed" {
-		t.Fatalf("token = %q, want the refreshed one", token)
+	if token.Value != "tok-refreshed" || token.Chain != failed.Chain {
+		t.Fatalf("token = %+v, want the refreshed one on the same chain %q", token, failed.Chain)
 	}
 	stored, err := cred.Read(auth)
 	if err != nil {
@@ -1237,6 +1259,201 @@ func TestServeRefreshesAtThePortalAndRetries(t *testing.T) {
 	}
 }
 
+// TestServe401DoesNotRetryAfterALoginReplacesTheGrant is #55 end to end: the
+// request is admitted with tok-a from one login, keryx login stores a new grant
+// while the upstream is answering, and the old 401 reaches retry401. The proxy
+// must forward that original 401 untouched: no second upstream request under
+// the new token, and zero token POSTs even when the new grant is near expiry
+// and the old code would have redeemed it.
+func TestServe401DoesNotRetryAfterALoginReplacesTheGrant(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		expires time.Duration
+	}{
+		{"fresh replacement", time.Hour},
+		{"near-expiry replacement", time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := &fakePortal{status: http.StatusUnauthorized}
+			entered := make(chan struct{})
+			hold := make(chan struct{})
+			var release sync.Once
+			unblock := func() { release.Do(func() { close(hold) }) }
+			upstream.entered = entered
+			upstream.hold = hold
+			upstreamSrv := httptest.NewServer(upstream)
+			defer upstreamSrv.Close()
+			token, tokenURL := newTokenEndpoint(t)
+
+			dir := t.TempDir()
+			auth := filepath.Join(dir, ".hermes", "auth.json")
+			state := filepath.Join(dir, "state")
+			writeAuthority(t, auth, "tok-a", "rt-a", time.Now().Add(time.Hour))
+
+			s := startServe(t, serveOptions{
+				addr: "127.0.0.1:0", upstream: mustURL(t, upstreamSrv.URL), portal: tokenURL,
+				authPath: auth, stateDir: state,
+			})
+			defer s.stop(t)
+			defer unblock()
+
+			type result struct {
+				status int
+				body   string
+			}
+			done := make(chan result, 1)
+			go func() {
+				client := &http.Client{Timeout: 10 * time.Second}
+				resp, err := client.Get("http://" + s.addr + "/v1/models")
+				if err != nil {
+					done <- result{status: -1, body: err.Error()}
+					return
+				}
+				defer resp.Body.Close()
+				done <- result{status: resp.StatusCode, body: readAll(t, resp.Body)}
+			}()
+
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the upstream never received the admitted request")
+			}
+			// The request is admitted with tok-a; replace the login before the
+			// 401 goes back through retry401 -> Refresh.
+			stored, err := cred.StoreLogin(auth, state, cred.Credential{
+				AccessToken:  "tok-b",
+				RefreshToken: "rt-b",
+				ExpiresAt:    time.Now().Add(tc.expires),
+			}, 0, time.Now())
+			if err != nil {
+				t.Fatalf("StoreLogin: %v", err)
+			}
+			unblock()
+
+			var got result
+			select {
+			case got = <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the client request never finished")
+			}
+			if got.status != http.StatusUnauthorized {
+				t.Fatalf("status = %d, want the original 401: %s", got.status, got.body)
+			}
+			seen := upstream.seen()
+			if len(seen) != 1 {
+				t.Fatalf("the upstream saw %d requests, want 1: the old request was replayed under the new login (%+v)", len(seen), seen)
+			}
+			if seen[0].auth != "Bearer tok-a" {
+				t.Fatalf("first authorization = %q, want the old login's token", seen[0].auth)
+			}
+			if n := token.refreshPosts(); n != 0 {
+				t.Fatalf("the token endpoint saw %d POSTs, want 0: the old 401 redeemed the new login's grant", n)
+			}
+			if n := upstream.refreshPosts(); n != 0 {
+				t.Fatalf("the inference host saw %d refresh POSTs, want 0", n)
+			}
+			disk, err := cred.Read(auth)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if disk.AccessToken != "tok-b" || disk.RefreshToken != "rt-b" || disk.ChainID != stored.ChainID {
+				t.Fatalf("authority = %+v, want the replacement login untouched", disk)
+			}
+		})
+	}
+}
+
+// TestServe401RetriesWithPeerRotationOnTheSameChain: a peer rotation that keeps
+// the chain marker (as Hermes's in-place refresh does) between the admitted
+// request and its 401 still adopts the peer's token and retries without a POST.
+func TestServe401RetriesWithPeerRotationOnTheSameChain(t *testing.T) {
+	upstream := &fakePortal{status: http.StatusUnauthorized}
+	entered := make(chan struct{})
+	hold := make(chan struct{})
+	var release sync.Once
+	unblock := func() { release.Do(func() { close(hold) }) }
+	upstream.entered = entered
+	upstream.hold = hold
+	upstreamSrv := httptest.NewServer(upstream)
+	defer upstreamSrv.Close()
+	token, tokenURL := newTokenEndpoint(t)
+
+	dir := t.TempDir()
+	auth := filepath.Join(dir, ".hermes", "auth.json")
+	state := filepath.Join(dir, "state")
+	writeAuthority(t, auth, "tok-a", "rt-a", time.Now().Add(time.Hour))
+
+	s := startServe(t, serveOptions{
+		addr: "127.0.0.1:0", upstream: mustURL(t, upstreamSrv.URL), portal: tokenURL,
+		authPath: auth, stateDir: state,
+	})
+	defer s.stop(t)
+	defer unblock()
+
+	type result struct {
+		status int
+		body   string
+	}
+	done := make(chan result, 1)
+	go func() {
+		client := &http.Client{Timeout: 10 * time.Second}
+		resp, err := client.Get("http://" + s.addr + "/v1/models")
+		if err != nil {
+			done <- result{status: -1, body: err.Error()}
+			return
+		}
+		defer resp.Body.Close()
+		done <- result{status: resp.StatusCode, body: readAll(t, resp.Body)}
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the upstream never received the admitted request")
+	}
+	// The peer rotates the same login chain while the request is in flight. Its
+	// write does not name the chain id, like Hermes, and must preserve it.
+	if err := cred.Write(auth, cred.Credential{
+		AccessToken:  "tok-peer",
+		RefreshToken: "rt-peer",
+		TokenType:    "Bearer",
+		Scope:        "inference:invoke",
+		ExpiresAt:    time.Now().Add(time.Hour),
+		Epoch:        1,
+	}); err != nil {
+		t.Fatalf("peer rotation: %v", err)
+	}
+	rotated, err := cred.Read(auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rotated.ChainID != serveChainID("rt-a") {
+		t.Fatalf("peer rotation chain = %q, want %q preserved", rotated.ChainID, serveChainID("rt-a"))
+	}
+	upstream.setStatus(http.StatusOK, "")
+	unblock()
+
+	var got result
+	select {
+	case got = <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the client request never finished")
+	}
+	if got.status != http.StatusOK {
+		t.Fatalf("status = %d, want 200 after the same-chain retry: %s", got.status, got.body)
+	}
+	seen := upstream.seen()
+	if len(seen) != 2 {
+		t.Fatalf("the upstream saw %d requests, want the refused one and the retry", len(seen))
+	}
+	if seen[0].auth != "Bearer tok-a" || seen[1].auth != "Bearer tok-peer" {
+		t.Fatalf("authorizations = %q then %q, want tok-a then the peer's token", seen[0].auth, seen[1].auth)
+	}
+	if n := token.refreshPosts(); n != 0 {
+		t.Fatalf("the token endpoint saw %d POSTs, want 0: the peer rotation needed no refresh", n)
+	}
+}
+
 // TestRefreshesCloseRefusesNewWorkWhileWaitRuns: close and wait are separate so
 // shutdown can shut the gate when the stop is requested, before the connection
 // drain finishes. A refresh already counted is still waited for; a new one is
@@ -1632,15 +1849,19 @@ func TestAccessTokenRefusesAQuarantinedGrant(t *testing.T) {
 		authPath: auth, stateDir: state, now: time.Now,
 		refresher: &cred.Refresher{AuthPath: auth, StateDir: state, PortalURL: tokenURL.String()},
 	}
-	if _, err := source.Refresh(context.Background(), "tok-a"); !errors.Is(err, cred.ErrTerminal) {
+	failed, err := source.AccessToken(context.Background())
+	if err != nil {
+		t.Fatalf("AccessToken before refusal: %v", err)
+	}
+	if _, err := source.Refresh(context.Background(), failed); !errors.Is(err, cred.ErrTerminal) {
 		t.Fatalf("Refresh err = %v, want ErrTerminal", err)
 	}
 	if n := token.refreshPosts(); n != 1 {
 		t.Fatalf("token endpoint saw %d POSTs, want 1", n)
 	}
 	got, err := source.AccessToken(context.Background())
-	if got != "" || !errors.Is(err, cred.ErrTerminal) {
-		t.Fatalf("AccessToken = %q, %v; want the terminal quarantine refusal", got, err)
+	if got.Value != "" || !errors.Is(err, cred.ErrTerminal) {
+		t.Fatalf("AccessToken = %+v, %v; want the terminal quarantine refusal", got, err)
 	}
 	if n := token.refreshPosts(); n != 1 {
 		t.Fatalf("token endpoint saw %d POSTs after the quarantined access, want 1", n)
@@ -1656,8 +1877,8 @@ func TestAccessTokenRefusesAQuarantinedGrant(t *testing.T) {
 		t.Fatalf("StoreLogin: %v", err)
 	}
 	got, err = source.AccessToken(context.Background())
-	if err != nil || got != "tok-b" {
-		t.Fatalf("AccessToken after login = %q, %v; want tok-b", got, err)
+	if err != nil || got.Value != "tok-b" {
+		t.Fatalf("AccessToken after login = %+v, %v; want tok-b", got, err)
 	}
 	if n := token.refreshPosts(); n != 1 {
 		t.Fatalf("login caused a token POST: %d", n)

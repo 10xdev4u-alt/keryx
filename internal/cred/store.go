@@ -8,6 +8,8 @@
 package cred
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -45,6 +47,26 @@ type Credential struct {
 	// Absent is not the same as zero: a pre-keryx file has no epoch, and a
 	// journal cannot be older than the first epoch written.
 	EpochSet bool
+	// ChainID is the opaque identity of the login chain this credential belongs
+	// to. A refresh rotation keeps it; StoreLogin mints a new one. It lives in
+	// the authority so it is written atomically with the tokens it identifies.
+	// An empty ChainID is a legacy (or Hermes-relogin) file whose chain is
+	// unknown; callers fail closed when a 401 would otherwise adopt a changed
+	// token from it.
+	ChainID string
+}
+
+// TokenHandle is one access token together with the opaque identity of the login
+// chain it was read from. Serving builds it from the credential; the refresher
+// takes it back so a 401 is only recovered within the same chain.
+type TokenHandle struct {
+	Token   string
+	ChainID string
+}
+
+// Handle returns the access-token handle for c.
+func (c Credential) Handle() TokenHandle {
+	return TokenHandle{Token: c.AccessToken, ChainID: c.ChainID}
 }
 
 // Read loads the credential from path (normally ~/.hermes/auth.json).
@@ -144,7 +166,26 @@ func Parse(data []byte) (Credential, error) {
 		c.Epoch = *epoch
 		c.EpochSet = true
 	}
+	if raw, ok := nous["credential_chain"]; ok {
+		var chain string
+		if err := json.Unmarshal(raw, &chain); err != nil || chain == "" {
+			return Credential{}, unknownf("providers.nous.credential_chain is not a non-empty string")
+		}
+		c.ChainID = chain
+	}
 	return c, nil
+}
+
+// newChainID mints the opaque identity of one login chain. It is random rather
+// than derived from a token: a peer rotation changes the tokens but must keep
+// the chain, and a new login must start a different one, neither of which a
+// token hash can promise.
+func newChainID() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return "chain-" + hex.EncodeToString(b[:]), nil
 }
 
 // parseExpiry accepts both encodings Hermes has used or may use: an RFC 3339

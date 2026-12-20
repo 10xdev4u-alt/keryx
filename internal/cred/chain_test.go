@@ -1,0 +1,396 @@
+package cred
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+// Test401AfterLoginReplacesGrantDoesNotRetryOrPost is #55's scenario: a
+// request was admitted with token A from one login, keryx login stores a fresh
+// grant B while the request is in flight or its 401 is on the way back, and the
+// old 401 must not be replayed under B or redeem B's refresh token even when B
+// is freshly renewed or nearly expired.
+func Test401AfterLoginReplacesGrantDoesNotRetryOrPost(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		seconds int
+	}{
+		{"fresh replacement grant", int(time.Hour / time.Second)},
+		{"near-expiry replacement grant", 60},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			state := filepath.Join(dir, "state")
+			auth := writeAuth(t, dir, "old-access", "old-refresh", testNow().Add(time.Hour), 3)
+			old, err := Read(auth)
+			if err != nil {
+				t.Fatal(err)
+			}
+			failed := old.Handle()
+			if failed.Token != "old-access" || failed.ChainID != testChainID("old-refresh") {
+				t.Fatalf("handle = %+v, want the old token and chain", failed)
+			}
+
+			stored, err := StoreLogin(auth, state, Credential{
+				AccessToken:  "new-access",
+				RefreshToken: "new-refresh",
+				ExpiresAt:    testNow().Add(time.Duration(tc.seconds) * time.Second),
+			}, 0, testNow())
+			if err != nil {
+				t.Fatalf("StoreLogin: %v", err)
+			}
+			if stored.ChainID == "" || stored.ChainID == old.ChainID {
+				t.Fatalf("login chain = %q, want a new chain distinct from %q", stored.ChainID, old.ChainID)
+			}
+
+			portal := newPortal(t, func(w http.ResponseWriter, r *http.Request) {
+				t.Error("the old 401 redeemed the replacement login's grant")
+				fmt.Fprint(w, tokenAnswer("should-not-be-used", "should-not-be-used", 3600))
+			})
+			r := testRefresher(auth, state, portal.srv.URL)
+			got, outcome, err := r.Refresh(context.Background(), Why401, failed)
+			if !errors.Is(err, ErrChainReplaced) {
+				t.Fatalf("err = %v, want ErrChainReplaced", err)
+			}
+			if outcome != "" || got.AccessToken != "" {
+				t.Fatalf("outcome=%q cred=%q, want no outcome or token for the old request", outcome, got.AccessToken)
+			}
+			if portal.posts.Load() != 0 {
+				t.Fatalf("POSTs = %d, want 0: the old 401 spent the new login's token", portal.posts.Load())
+			}
+			disk, err := Read(auth)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if disk.AccessToken != "new-access" || disk.RefreshToken != "new-refresh" || disk.ChainID != stored.ChainID {
+				t.Fatalf("authority = %+v, want the replacement login untouched", disk)
+			}
+		})
+	}
+}
+
+// Test401PeerRotationSameChainAdoptsAndRetries: a peer rotation of the same
+// login chain keeps the chain marker, so both the stale-access-token path and
+// the locked adopt path still hand the newer token to the retry without a POST.
+func Test401PeerRotationSameChainAdoptsAndRetries(t *testing.T) {
+	t.Run("newer disk token", func(t *testing.T) {
+		dir := t.TempDir()
+		auth := writeAuth(t, dir, "old-access", "old-refresh", testNow().Add(time.Hour), 3)
+		old, err := Read(auth)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The peer's Write names no chain id on purpose: the field in the
+		// authority survives a writer that does not know it, as Hermes's
+		// in-place refresh does.
+		if err := Write(auth, Credential{
+			AccessToken:  "peer-access",
+			RefreshToken: "peer-refresh",
+			TokenType:    "Bearer",
+			Scope:        "inference:invoke",
+			ExpiresAt:    testNow().Add(time.Hour),
+			Epoch:        4,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		rotated, err := Read(auth)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rotated.ChainID != old.ChainID {
+			t.Fatalf("peer rotation chain = %q, want the same chain %q", rotated.ChainID, old.ChainID)
+		}
+		portal := newPortal(t, func(w http.ResponseWriter, r *http.Request) {
+			t.Error("POSTed over a peer rotation of the same chain")
+			fmt.Fprint(w, tokenAnswer("should-not-be-used", "should-not-be-used", 3600))
+		})
+		r := testRefresher(auth, filepath.Join(dir, "state"), portal.srv.URL)
+		got, outcome, err := r.Refresh(context.Background(), Why401, old.Handle())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if outcome != OutcomeDiskToken || got.AccessToken != "peer-access" {
+			t.Fatalf("outcome=%q cred=%q, want disk_token with the peer token", outcome, got.AccessToken)
+		}
+		if portal.posts.Load() != 0 {
+			t.Fatalf("POSTs = %d, want 0", portal.posts.Load())
+		}
+	})
+
+	t.Run("adopted under the lock", func(t *testing.T) {
+		dir := t.TempDir()
+		auth := writeAuth(t, dir, "old-access", "old-refresh", testNow().Add(time.Hour), 3)
+		old, err := Read(auth)
+		if err != nil {
+			t.Fatal(err)
+		}
+		portal := newPortal(t, func(w http.ResponseWriter, r *http.Request) {
+			t.Error("POSTed over a peer rotation of the same chain")
+			fmt.Fprint(w, tokenAnswer("should-not-be-used", "should-not-be-used", 3600))
+		})
+		r := testRefresher(auth, filepath.Join(dir, "state"), portal.srv.URL)
+
+		peerHolds := make(chan struct{})
+		peerDone := make(chan struct{})
+		go func() {
+			_ = WithAuthLock(auth, 2*time.Second, func() error {
+				close(peerHolds)
+				time.Sleep(60 * time.Millisecond)
+				if err := Write(auth, Credential{
+					AccessToken:  "peer-access",
+					RefreshToken: "peer-refresh",
+					TokenType:    "Bearer",
+					Scope:        "inference:invoke",
+					ExpiresAt:    testNow().Add(time.Hour),
+					Epoch:        4,
+				}); err != nil {
+					t.Error(err)
+				}
+				return nil
+			})
+			close(peerDone)
+		}()
+
+		<-peerHolds
+		got, outcome, err := r.Refresh(context.Background(), Why401, old.Handle())
+		<-peerDone
+		if err != nil {
+			t.Fatal(err)
+		}
+		if outcome != OutcomeAdopted || got.AccessToken != "peer-access" || got.ChainID != old.ChainID {
+			t.Fatalf("outcome=%q cred=%+v, want the peer's token on the same chain", outcome, got)
+		}
+		if portal.posts.Load() != 0 {
+			t.Fatalf("POSTs = %d, want 0", portal.posts.Load())
+		}
+	})
+}
+
+// Test401WithUnknownChainRefusesAChangedToken: without comparable chain
+// markers on both sides a changed access token could be a peer rotation or a
+// new login. The retry fails closed: no token, no POST.
+func Test401WithUnknownChainRefusesAChangedToken(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		authority func(t *testing.T, dir string) string
+		failed    TokenHandle
+	}{
+		{
+			name: "legacy authority and legacy handle",
+			authority: func(t *testing.T, dir string) string {
+				if err := writeAuthNoEpoch(t, dir, "disk-access", "old-refresh", testNow().Add(time.Hour)); err != nil {
+					t.Fatal(err)
+				}
+				return filepath.Join(dir, "auth.json")
+			},
+			failed: TokenHandle{Token: "expired-access"},
+		},
+		{
+			name: "handle has a chain, legacy authority does not",
+			authority: func(t *testing.T, dir string) string {
+				if err := writeAuthNoEpoch(t, dir, "disk-access", "old-refresh", testNow().Add(time.Hour)); err != nil {
+					t.Fatal(err)
+				}
+				return filepath.Join(dir, "auth.json")
+			},
+			failed: TokenHandle{Token: "expired-access", ChainID: "chain-old"},
+		},
+		{
+			name: "authority has a chain, legacy handle does not",
+			authority: func(t *testing.T, dir string) string {
+				return writeAuth(t, dir, "disk-access", "old-refresh", testNow().Add(time.Hour), 3)
+			},
+			failed: TokenHandle{Token: "expired-access"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			auth := tc.authority(t, dir)
+			before, err := os.ReadFile(auth)
+			if err != nil {
+				t.Fatal(err)
+			}
+			portal := newPortal(t, func(w http.ResponseWriter, r *http.Request) {
+				t.Error("POSTed when the chain identity was unknown")
+				fmt.Fprint(w, tokenAnswer("should-not-be-used", "should-not-be-used", 3600))
+			})
+			r := testRefresher(auth, filepath.Join(dir, "state"), portal.srv.URL)
+			got, outcome, err := r.Refresh(context.Background(), Why401, tc.failed)
+			if !errors.Is(err, ErrChainUnknown) {
+				t.Fatalf("err = %v, want ErrChainUnknown", err)
+			}
+			if outcome != "" || got.AccessToken != "" {
+				t.Fatalf("outcome=%q cred=%q, want no outcome or token", outcome, got.AccessToken)
+			}
+			if portal.posts.Load() != 0 {
+				t.Fatalf("POSTs = %d, want 0", portal.posts.Load())
+			}
+			after, err := os.ReadFile(auth)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(after) != string(before) {
+				t.Fatal("a refused unknown-chain 401 changed the authority")
+			}
+		})
+	}
+}
+
+// Test401WithUnknownChainSameTokenHealsWithANewChain: a legacy file has no
+// marker, but the exact same access token is still on disk, so the 401 is about
+// the credential itself and may be refreshed. That refresh mints the chain id
+// the next request will carry.
+func Test401WithUnknownChainSameTokenHealsWithANewChain(t *testing.T) {
+	dir := t.TempDir()
+	if err := writeAuthNoEpoch(t, dir, "old-access", "old-refresh", testNow().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	auth := filepath.Join(dir, "auth.json")
+	legacy, err := Read(auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if legacy.ChainID != "" {
+		t.Fatalf("legacy fixture chain = %q, want empty", legacy.ChainID)
+	}
+	portal := newPortal(t, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, tokenAnswer("new-access", "new-refresh", 3600))
+	})
+	r := testRefresher(auth, filepath.Join(dir, "state"), portal.srv.URL)
+	got, outcome, err := r.Refresh(context.Background(), Why401, legacy.Handle())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outcome != OutcomeRefreshed || got.AccessToken != "new-access" {
+		t.Fatalf("outcome=%q cred=%q, want a refresh of the same legacy credential", outcome, got.AccessToken)
+	}
+	if got.ChainID == "" {
+		t.Fatal("refreshed credential has no chain id to carry on the retry")
+	}
+	if portal.posts.Load() != 1 {
+		t.Fatalf("POSTs = %d, want 1", portal.posts.Load())
+	}
+	disk, err := Read(auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if disk.ChainID != got.ChainID {
+		t.Fatalf("authority chain = %q, want the returned chain %q", disk.ChainID, got.ChainID)
+	}
+}
+
+// TestRefreshPreservesChainAcrossRotations: one login chain keeps its identity
+// through redeem/apply rotations, while tokens and epoch move forward.
+func TestRefreshPreservesChainAcrossRotations(t *testing.T) {
+	dir := t.TempDir()
+	state := filepath.Join(dir, "state")
+	auth := writeAuth(t, dir, "old-access", "old-refresh", testNow().Add(time.Hour), 3)
+	chain := testChainID("old-refresh")
+	var posts int
+	portal := newPortal(t, func(w http.ResponseWriter, r *http.Request) {
+		posts++
+		fmt.Fprint(w, tokenAnswer(fmt.Sprintf("access-%d", posts), fmt.Sprintf("refresh-%d", posts), 3600))
+	})
+	r := testRefresher(auth, state, portal.srv.URL)
+	for i := 1; i <= 2; i++ {
+		got, outcome, err := r.Refresh(context.Background(), WhyForce, TokenHandle{})
+		if err != nil {
+			t.Fatalf("refresh %d: %v", i, err)
+		}
+		if outcome != OutcomeRefreshed || got.AccessToken != fmt.Sprintf("access-%d", i) {
+			t.Fatalf("refresh %d: outcome=%q access=%q", i, outcome, got.AccessToken)
+		}
+		if got.ChainID != chain {
+			t.Fatalf("refresh %d: chain = %q, want %q preserved across rotation", i, got.ChainID, chain)
+		}
+		disk, err := Read(auth)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if disk.ChainID != chain || disk.RefreshToken != fmt.Sprintf("refresh-%d", i) {
+			t.Fatalf("refresh %d: authority = %+v, want chain %q and rotated refresh token", i, disk, chain)
+		}
+	}
+	if portal.posts.Load() != 2 {
+		t.Fatalf("POSTs = %d, want 2", portal.posts.Load())
+	}
+}
+
+// TestStoreLoginMintsANewChain: every login starts a new chain, even when the
+// authority already had one, and the chain is stored atomically with tokens.
+func TestStoreLoginMintsANewChain(t *testing.T) {
+	dir := t.TempDir()
+	state := filepath.Join(dir, "state")
+	auth := filepath.Join(dir, "auth.json")
+
+	first, err := StoreLogin(auth, state, Credential{
+		AccessToken:  "access-1",
+		RefreshToken: "refresh-1",
+		ExpiresAt:    testNow().Add(time.Hour),
+	}, 0, testNow())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.ChainID == "" {
+		t.Fatal("first login stored no chain id")
+	}
+	disk, err := Read(auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if disk.ChainID != first.ChainID {
+		t.Fatalf("stored chain = %q, want the login's chain %q", disk.ChainID, first.ChainID)
+	}
+
+	second, err := StoreLogin(auth, state, Credential{
+		AccessToken:  "access-2",
+		RefreshToken: "refresh-2",
+		ExpiresAt:    testNow().Add(time.Hour),
+	}, 0, testNow())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.ChainID == "" || second.ChainID == first.ChainID {
+		t.Fatalf("second login chain = %q, want a different non-empty chain than %q", second.ChainID, first.ChainID)
+	}
+	disk, err = Read(auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if disk.ChainID != second.ChainID || disk.AccessToken != "access-2" {
+		t.Fatalf("authority = %+v, want the second login and its chain", disk)
+	}
+}
+
+// TestCredentialChainParsing pins the legacy/malformed marker rules: absent is
+// an unknown legacy chain that still serves, while a present but malformed
+// marker is unknown state and refuses to guess.
+func TestCredentialChainParsing(t *testing.T) {
+	base := `{"providers":{"nous":{"access_token":"a","refresh_token":"r","expires_at":"2026-12-15T21:31:04Z"%s}}}`
+	c, err := Read(writeTemp(t, fmt.Sprintf(base, "")))
+	if err != nil || c.ChainID != "" {
+		t.Fatalf("legacy read = %+v, %v; want empty chain and nil error", c, err)
+	}
+	c, err = Read(writeTemp(t, fmt.Sprintf(base, `,"credential_chain":"chain-a"`)))
+	if err != nil || c.ChainID != "chain-a" {
+		t.Fatalf("chain read = %+v, %v; want chain-a", c, err)
+	}
+	for name, field := range map[string]string{
+		"empty":      `,"credential_chain":""`,
+		"null":       `,"credential_chain":null`,
+		"number":     `,"credential_chain":7`,
+		"not string": `,"credential_chain":[]`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := Read(writeTemp(t, fmt.Sprintf(base, field))); !errors.Is(err, ErrUnknown) {
+				t.Fatalf("err = %v, want ErrUnknown for malformed chain marker", err)
+			}
+		})
+	}
+}

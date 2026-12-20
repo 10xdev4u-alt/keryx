@@ -94,7 +94,8 @@ The state directory is created `0700` by the claim. The authority stays where it
 `diskCredential` reads `providers.nous` on **every** request. That is deliberate: during the 30-day
 coexistence Hermes can rotate `auth.json`, and a cached access token would keep presenting the spent
 one until the next restart. The read is a few kilobytes at most, once per request, and the token it
-returns is exactly what the proxy forwards.
+returns is exactly what the proxy forwards. The returned `proxy.Token` also carries the authority's
+`credential_chain` so a 401 on this request can only be answered by the same login chain.
 
 A read failure is the proxy's `503 credential_unavailable`; the daemon log carries the reason, and the
 client body points at the runbook. An expired token is **not** refused here: the portal will answer
@@ -116,9 +117,13 @@ loopback stub URL, so the same two-role separation is exercised against one test
 inject separate upstream and token endpoints and assert the upstream sees zero refresh POSTs; the
 drill test points both at the stub and asserts the stub sees the forwarded request and the refresh.
 
-`Refresh` is the 401 half. It hands the refresher a context detached from the client with
+`Refresh` is the 401 half. It passes the failed `proxy.Token`'s value and chain to
+`cred.Refresher.Refresh` as a `cred.TokenHandle`, and hands it a context detached from the client with
 `context.WithoutCancel`, because a disconnect must cancel the answer, never a POST that may already
-have spent the token. The refresher's own bounds (30 s lock wait, 75 s POST) are the only deadline;
+have spent the token. A login that replaced the grant while the request was in flight makes the
+refresher return `ErrChainReplaced` or `ErrChainUnknown` before any journal or POST, so the proxy
+forwards the original 401 untouched; a peer rotation that preserved the chain still adopts or
+redeems and retries. The refresher's own bounds (30 s lock wait, 75 s POST) are the only deadline;
 detaching does not create an unbounded goroutine.
 
 ## Proactive refresh
@@ -263,4 +268,7 @@ not burn the restart budget, which is why `RestartPreventExitStatus=2` exists in
   contact or second POST, and a fresh boot refuses with exit 2 until a login clears it. A grant that
   is already quarantined at boot exits 2; an unreadable quarantine also exits 2; an access-token
   read of a quarantined grant reports the terminal refusal, and a login re-admits the new grant.
+- A login that replaces the grant between a request's token read and its 401 causes no retry and
+  zero POSTs (fresh or near-expiry replacement); a same-chain peer rotation between the read and the
+  401 still retries with the peer's token and zero POSTs.
 - `-race` clean while a server is starting, serving, and shutting down.

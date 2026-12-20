@@ -198,6 +198,12 @@ func renderAuthority(path string, data []byte, c Credential, forceActive bool) (
 		delete(nous, "agent_key_expires_in")
 	}
 	setInt(nous, "credential_epoch", c.Epoch)
+	// A rotation carries the chain id it read so every generation of one login
+	// shares it. An empty id leaves an existing field alone, which is how a
+	// peer or older writer that does not know the field preserves it.
+	if c.ChainID != "" {
+		setString(nous, "credential_chain", c.ChainID)
+	}
 
 	var err error
 	if providers, err = withValue(providers, "nous", nous); err != nil {

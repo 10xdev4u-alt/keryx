@@ -81,22 +81,29 @@ func (p *scriptedPortal) at(t *testing.T, i int) exchange {
 
 // rotatingStub is a credential that can hand back a newer token. calls counts
 // how often the proxy asked; next models the token a peer already wrote, or a
-// refresh this test made up.
+// refresh this test made up. failed records the handle the proxy passed so a
+// test can prove the chain traveled from AccessToken to Refresh.
 type rotatingStub struct {
-	token string
-	next  string
-	err   error
-	calls int
+	token     string
+	chain     string
+	next      string
+	nextChain string
+	err       error
+	calls     int
+	failed    []Token
 }
 
-func (r *rotatingStub) AccessToken(context.Context) (string, error) { return r.token, nil }
+func (r *rotatingStub) AccessToken(context.Context) (Token, error) {
+	return Token{Value: r.token, Chain: r.chain}, nil
+}
 
-func (r *rotatingStub) Refresh(context.Context, string) (string, error) {
+func (r *rotatingStub) Refresh(_ context.Context, failed Token) (Token, error) {
 	r.calls++
+	r.failed = append(r.failed, failed)
 	if r.err != nil {
-		return "", r.err
+		return Token{}, r.err
 	}
-	return r.next, nil
+	return Token{Value: r.next, Chain: r.nextChain}, nil
 }
 
 func newScriptedServer(t *testing.T, p *scriptedPortal, tokens AccessTokens, rotator TokenRotator) *Server {
@@ -281,10 +288,12 @@ type cancelOnRefresh struct {
 	cancel context.CancelFunc
 }
 
-func (c *cancelOnRefresh) AccessToken(context.Context) (string, error) { return "tok-old", nil }
-func (c *cancelOnRefresh) Refresh(context.Context, string) (string, error) {
+func (c *cancelOnRefresh) AccessToken(context.Context) (Token, error) {
+	return Token{Value: "tok-old"}, nil
+}
+func (c *cancelOnRefresh) Refresh(context.Context, Token) (Token, error) {
 	c.cancel()
-	return "", context.Canceled
+	return Token{}, context.Canceled
 }
 
 func Test401BodyIsClosedWhenTheClientLeavesDuringRefresh(t *testing.T) {
@@ -295,7 +304,7 @@ func Test401BodyIsClosedWhenTheClientLeavesDuringRefresh(t *testing.T) {
 	r := httptest.NewRequest("GET", "http://127.0.0.1:8686/v1/models", nil).WithContext(ctx)
 	s := &Server{rotator: &cancelOnRefresh{cancel: cancel}}
 
-	if got := s.retry401(httptest.NewRecorder(), r, nil, "tok-old", first); got != nil {
+	if got := s.retry401(httptest.NewRecorder(), r, nil, Token{Value: "tok-old"}, first); got != nil {
 		t.Fatal("a retry was attempted after the client left")
 	}
 	if !body.closed {
@@ -311,7 +320,7 @@ func Test401BodyIsClosedBeforeTheRetry(t *testing.T) {
 	body := &closeRecorder{}
 	first := &http.Response{StatusCode: http.StatusUnauthorized, Header: http.Header{}, Body: body}
 	r := httptest.NewRequest("POST", "http://127.0.0.1:8686/v1/chat/completions", strings.NewReader("x"))
-	got := s.retry401(httptest.NewRecorder(), r, []byte("x"), "tok-old", first)
+	got := s.retry401(httptest.NewRecorder(), r, []byte("x"), Token{Value: "tok-old"}, first)
 	if got == nil {
 		t.Fatal("no retry was attempted")
 	}
@@ -347,7 +356,7 @@ func Test401BodyIsNotDrainedBeforeARetry(t *testing.T) {
 	r := httptest.NewRequest("POST", "http://127.0.0.1:8686/v1/chat/completions", strings.NewReader("x"))
 
 	done := make(chan *http.Response, 1)
-	go func() { done <- s.retry401(httptest.NewRecorder(), r, []byte("x"), "tok-old", first) }()
+	go func() { done <- s.retry401(httptest.NewRecorder(), r, []byte("x"), Token{Value: "tok-old"}, first) }()
 	select {
 	case got := <-done:
 		if got == nil {
@@ -459,5 +468,71 @@ func Test401RetryLeavesTheBodyOutOfTheLog(t *testing.T) {
 		if strings.Contains(logged.String(), secret) {
 			t.Fatalf("the log contains %q: %s", secret, logged.String())
 		}
+	}
+}
+
+// Test401PassesTheFailedHandleToTheRotator: the opaque chain identity read by
+// AccessToken must arrive at Refresh with the failed token unchanged; the proxy
+// does not infer it from disk or drop it between the two interfaces.
+func Test401PassesTheFailedHandleToTheRotator(t *testing.T) {
+	p := newScriptedPortal(t, func(n int) (int, string) {
+		if n == 1 {
+			return http.StatusUnauthorized, `{"error":"token revoked"}`
+		}
+		return http.StatusOK, `{"ok":true}`
+	})
+	tokens := &rotatingStub{token: "tok-old", chain: "chain-a", next: "tok-new", nextChain: "chain-a"}
+	s := newScriptedServer(t, p, tokens, tokens)
+
+	w := do(s, request{method: "GET", target: "/v1/models"})
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", w.Code, w.Body.String())
+	}
+	if tokens.calls != 1 || len(tokens.failed) != 1 {
+		t.Fatalf("refresh calls = %d, failed handles = %d, want 1 each", tokens.calls, len(tokens.failed))
+	}
+	if got := tokens.failed[0]; got.Value != "tok-old" || got.Chain != "chain-a" {
+		t.Fatalf("failed handle = %+v, want tok-old on chain-a", got)
+	}
+	if p.count() != 2 {
+		t.Fatalf("the portal saw %d requests, want 2", p.count())
+	}
+}
+
+// Test401DifferentChainDoesNotRetry: even if a rotator returns a different
+// token, the proxy will not replay the old request under another login chain.
+// The original 401 reaches the client unchanged and no second request is sent.
+func Test401DifferentChainDoesNotRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		chain string
+	}{
+		{"another chain", "chain-b"},
+		{"missing chain fails closed", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newScriptedPortal(t, func(int) (int, string) {
+				return http.StatusUnauthorized, `{"error":"revoked"}`
+			})
+			tokens := &rotatingStub{
+				token: "tok-old", chain: "chain-a",
+				next: "tok-new", nextChain: tc.chain,
+			}
+			s := newScriptedServer(t, p, tokens, tokens)
+
+			w := do(s, request{method: "POST", target: "/v1/chat/completions", body: `{"model":"x"}`})
+			if w.Code != http.StatusUnauthorized {
+				t.Fatalf("status = %d, want the portal's 401", w.Code)
+			}
+			if got := w.Body.String(); got != `{"error":"revoked"}` {
+				t.Fatalf("body = %q, want the original 401", got)
+			}
+			if p.count() != 1 {
+				t.Fatalf("the portal saw %d requests, want 1: the old request was replayed under another chain", p.count())
+			}
+			if tokens.calls != 1 {
+				t.Fatalf("the credential was asked %d times, want 1", tokens.calls)
+			}
+		})
 	}
 }

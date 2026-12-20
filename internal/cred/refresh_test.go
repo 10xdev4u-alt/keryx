@@ -48,6 +48,13 @@ func assertWrittenFields(t *testing.T, path string, obtained time.Time, ttl int6
 
 func testNow() time.Time { return time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC) }
 
+// testChainID is the chain marker writeAuth gives the authority for a given
+// refresh token, so a fixture rewrite with the same token stays one chain and a
+// fixture with a different token models a different login.
+func testChainID(refresh string) string {
+	return "test-" + Fingerprint(refresh)
+}
+
 // writeAuth writes an authority with the fields this file cares about and keeps
 // the sibling provider and the derived pool row, so a test that clobbers either
 // fails here rather than in a later issue.
@@ -63,12 +70,13 @@ func writeAuth(t *testing.T, dir, access, refresh string, expires time.Time, epo
       "token_type": "Bearer",
       "scope": "inference:invoke",
       "expires_at": %q,
-      "credential_epoch": %d
+      "credential_epoch": %d,
+      "credential_chain": %q
     },
     "other": {"access_token": "must-survive"}
   },
   "credential_pool": {"nous": [{"access_token": "derived"}]}
-}`, access, refresh, expires.UTC().Format(time.RFC3339), epoch)
+}`, access, refresh, expires.UTC().Format(time.RFC3339), epoch, testChainID(refresh))
 	p := filepath.Join(dir, "auth.json")
 	if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
@@ -144,7 +152,7 @@ func TestFifty401sOnePost(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			results[i], outcomes[i], errs[i] = r.Refresh(context.Background(), Why401, "old-access")
+			results[i], outcomes[i], errs[i] = r.Refresh(context.Background(), Why401, TokenHandle{Token: "old-access", ChainID: testChainID("old-refresh")})
 		}()
 	}
 	wg.Wait()
@@ -201,7 +209,7 @@ func TestAdoptPeerRotation(t *testing.T) {
 	}()
 
 	<-peerHolds
-	got, outcome, err := r.Refresh(context.Background(), WhyTicker, "")
+	got, outcome, err := r.Refresh(context.Background(), WhyTicker, TokenHandle{})
 	<-peerDone
 	if err != nil {
 		t.Fatal(err)
@@ -230,7 +238,7 @@ func TestTimeoutLeavesUnknownAndNeverReposts(t *testing.T) {
 	r := testRefresher(auth, state, portal.srv.URL)
 	r.Timeout = 50 * time.Millisecond
 
-	if _, _, err := r.Refresh(context.Background(), WhyForce, ""); !errors.Is(err, ErrUnknownOutcome) {
+	if _, _, err := r.Refresh(context.Background(), WhyForce, TokenHandle{}); !errors.Is(err, ErrUnknownOutcome) {
 		t.Fatalf("err = %v, want ErrUnknownOutcome", err)
 	}
 	j, ok, err := ReadJournal(filepath.Join(state, "refresh-inflight.json"))
@@ -251,7 +259,7 @@ func TestTimeoutLeavesUnknownAndNeverReposts(t *testing.T) {
 
 	// The retry that a naive caller would make must not reach the portal. It
 	// must still be able to serve the on-disk credential, which is unexpired.
-	served, _, err := r.Refresh(context.Background(), WhyTicker, "")
+	served, _, err := r.Refresh(context.Background(), WhyTicker, TokenHandle{})
 	if !errors.Is(err, ErrJournalPending) {
 		t.Fatalf("second refresh err = %v, want ErrJournalPending", err)
 	}
@@ -416,7 +424,7 @@ func TestStaleSentJournalDoesNotLatch(t *testing.T) {
 		fmt.Fprint(w, tokenAnswer("after-access", "after-refresh", 3600))
 	})
 	r := testRefresher(auth, state, portal.srv.URL)
-	got, outcome, err := r.Refresh(context.Background(), WhyForce, "")
+	got, outcome, err := r.Refresh(context.Background(), WhyForce, TokenHandle{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -457,7 +465,7 @@ func TestAnsweredRejectionIsClearedNotLatched(t *testing.T) {
 		t.Error("a stored rejection was re-POSTed")
 	})
 	r := testRefresher(auth, state, portal.srv.URL)
-	if _, _, err := r.Refresh(context.Background(), WhyTicker, ""); !errors.Is(err, ErrTerminal) {
+	if _, _, err := r.Refresh(context.Background(), WhyTicker, TokenHandle{}); !errors.Is(err, ErrTerminal) {
 		t.Fatalf("err = %v, want the journaled terminal rejection", err)
 	}
 	if _, ok, err := ReadJournal(path); ok || err != nil {
@@ -489,7 +497,7 @@ func TestAnsweredSuccessResolvesWithoutASecondPost(t *testing.T) {
 		t.Error("the answered journal was re-POSTed")
 	})
 	r := testRefresher(auth, state, portal.srv.URL)
-	got, outcome, err := r.Refresh(context.Background(), WhyTicker, "")
+	got, outcome, err := r.Refresh(context.Background(), WhyTicker, TokenHandle{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -512,7 +520,7 @@ func TestTickerDoesNotRotateAnEarlyCredential(t *testing.T) {
 	})
 	r := testRefresher(auth, filepath.Join(dir, "state"), portal.srv.URL)
 
-	got, outcome, err := r.Refresh(context.Background(), WhyTicker, "")
+	got, outcome, err := r.Refresh(context.Background(), WhyTicker, TokenHandle{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -525,7 +533,7 @@ func TestTickerDoesNotRotateAnEarlyCredential(t *testing.T) {
 
 	// Just outside the window: still nothing.
 	writeAuth(t, dir, "old-access", "old-refresh", testNow().Add(10*time.Minute+time.Second), 3)
-	if _, outcome, err = r.Refresh(context.Background(), WhyTicker, ""); err != nil {
+	if _, outcome, err = r.Refresh(context.Background(), WhyTicker, TokenHandle{}); err != nil {
 		t.Fatal(err)
 	}
 	if outcome != OutcomeNone || portal.posts.Load() != 0 {
@@ -534,7 +542,7 @@ func TestTickerDoesNotRotateAnEarlyCredential(t *testing.T) {
 
 	// Inside the window it must rotate.
 	writeAuth(t, dir, "old-access", "old-refresh", testNow().Add(9*time.Minute), 3)
-	if _, outcome, err = r.Refresh(context.Background(), WhyTicker, ""); err != nil {
+	if _, outcome, err = r.Refresh(context.Background(), WhyTicker, TokenHandle{}); err != nil {
 		t.Fatal(err)
 	}
 	if outcome != OutcomeRefreshed || portal.posts.Load() != 1 {
@@ -551,7 +559,7 @@ func TestForceRotatesEvenWhenFresh(t *testing.T) {
 		fmt.Fprint(w, tokenAnswer("new-access", "new-refresh", 3600))
 	})
 	r := testRefresher(auth, filepath.Join(dir, "state"), portal.srv.URL)
-	_, outcome, err := r.Refresh(context.Background(), WhyForce, "")
+	_, outcome, err := r.Refresh(context.Background(), WhyForce, TokenHandle{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -578,7 +586,7 @@ func TestRestoredAuthorityIsRefused(t *testing.T) {
 		t.Error("POSTed from a restored, spent authority")
 	})
 	r := testRefresher(auth, state, portal.srv.URL)
-	if _, _, err := r.Refresh(context.Background(), WhyTicker, ""); !errors.Is(err, ErrEpochRegressed) {
+	if _, _, err := r.Refresh(context.Background(), WhyTicker, TokenHandle{}); !errors.Is(err, ErrEpochRegressed) {
 		t.Fatalf("err = %v, want ErrEpochRegressed", err)
 	}
 	if portal.posts.Load() != 0 {
@@ -655,7 +663,7 @@ func TestRefreshSendsTheTokenInTheHeader(t *testing.T) {
 		fmt.Fprint(w, tokenAnswer("new-access", "new-refresh", 3600))
 	})
 	r := testRefresher(auth, filepath.Join(dir, "state"), portal.srv.URL)
-	if _, _, err := r.Refresh(context.Background(), WhyForce, ""); err != nil {
+	if _, _, err := r.Refresh(context.Background(), WhyForce, TokenHandle{}); err != nil {
 		t.Fatal(err)
 	}
 	if sawHeader != "old-refresh" {
@@ -678,7 +686,7 @@ func TestSuccessWritesTheAuthorityAndClearsTheJournal(t *testing.T) {
 	})
 	r := testRefresher(auth, state, portal.srv.URL)
 
-	got, outcome, err := r.Refresh(context.Background(), WhyForce, "")
+	got, outcome, err := r.Refresh(context.Background(), WhyForce, TokenHandle{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -724,7 +732,7 @@ func TestAnswerWithoutRefreshTokenKeepsTheOldOne(t *testing.T) {
 		fmt.Fprint(w, `{"access_token":"new-access","expires_in":60}`)
 	})
 	r := testRefresher(auth, filepath.Join(dir, "state"), portal.srv.URL)
-	got, _, err := r.Refresh(context.Background(), WhyForce, "")
+	got, _, err := r.Refresh(context.Background(), WhyForce, TokenHandle{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -769,7 +777,7 @@ func TestFailureClassification(t *testing.T) {
 				fmt.Fprint(w, tc.body)
 			})
 			r := testRefresher(auth, filepath.Join(dir, "state"), portal.srv.URL)
-			_, _, err = r.Refresh(context.Background(), WhyForce, "")
+			_, _, err = r.Refresh(context.Background(), WhyForce, TokenHandle{})
 			if !errors.Is(err, tc.want) {
 				t.Fatalf("err = %v, want %v", err, tc.want)
 			}
@@ -806,7 +814,7 @@ func TestContentionWithAnotherProcessIsNotARetry(t *testing.T) {
 	}
 	defer held.release()
 
-	_, _, err = r.Refresh(context.Background(), WhyTicker, "")
+	_, _, err = r.Refresh(context.Background(), WhyTicker, TokenHandle{})
 	if !errors.Is(err, ErrLocked) {
 		t.Fatalf("err = %v, want ErrLocked so the command exits 5", err)
 	}
@@ -818,7 +826,7 @@ func TestContentionWithAnotherProcessIsNotARetry(t *testing.T) {
 func TestRefreshRefusesAnEmptyStore(t *testing.T) {
 	dir := t.TempDir()
 	r := testRefresher(filepath.Join(dir, "auth.json"), filepath.Join(dir, "state"), "http://127.0.0.1:1")
-	if _, _, err := r.Refresh(context.Background(), WhyTicker, ""); !errors.Is(err, ErrAbsent) {
+	if _, _, err := r.Refresh(context.Background(), WhyTicker, TokenHandle{}); !errors.Is(err, ErrAbsent) {
 		t.Fatalf("err = %v, want ErrAbsent: no credential is not a refresh", err)
 	}
 }
@@ -830,7 +838,7 @@ func TestAnsweredMissingAccessTokenIsUnknown(t *testing.T) {
 		fmt.Fprint(w, `{"token_type":"Bearer","expires_in":60}`)
 	})
 	r := testRefresher(auth, filepath.Join(dir, "state"), portal.srv.URL)
-	if _, _, err := r.Refresh(context.Background(), WhyForce, ""); !errors.Is(err, ErrUnknownOutcome) {
+	if _, _, err := r.Refresh(context.Background(), WhyForce, TokenHandle{}); !errors.Is(err, ErrUnknownOutcome) {
 		t.Fatalf("err = %v, want ErrUnknownOutcome", err)
 	}
 	if disk, err := Read(auth); err != nil || disk.AccessToken != "old-access" {
@@ -848,7 +856,7 @@ func Test401WithANewerDiskTokenDoesNotRedeem(t *testing.T) {
 		t.Error("a 401 for a stale access token was redeemed")
 	})
 	r := testRefresher(auth, filepath.Join(dir, "state"), portal.srv.URL)
-	got, outcome, err := r.Refresh(context.Background(), Why401, "expired-access")
+	got, outcome, err := r.Refresh(context.Background(), Why401, TokenHandle{Token: "expired-access", ChainID: testChainID("old-refresh")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -867,7 +875,7 @@ func TestRefusedConnectionIsRetryableAndClearsTheJournal(t *testing.T) {
 	state := filepath.Join(dir, "state")
 	auth := writeAuth(t, dir, "old-access", "old-refresh", testNow().Add(time.Hour), 3)
 	r := testRefresher(auth, state, "http://127.0.0.1:1")
-	if _, _, err := r.Refresh(context.Background(), WhyForce, ""); !errors.Is(err, ErrRetryable) {
+	if _, _, err := r.Refresh(context.Background(), WhyForce, TokenHandle{}); !errors.Is(err, ErrRetryable) {
 		t.Fatalf("err = %v, want ErrRetryable for a dial failure", err)
 	}
 	if _, ok, err := ReadJournal(filepath.Join(state, "refresh-inflight.json")); ok || err != nil {
@@ -875,7 +883,7 @@ func TestRefusedConnectionIsRetryableAndClearsTheJournal(t *testing.T) {
 	}
 	// And the next attempt is allowed to try again, which is what "retryable"
 	// has to mean.
-	if _, _, err := r.Refresh(context.Background(), WhyForce, ""); !errors.Is(err, ErrRetryable) {
+	if _, _, err := r.Refresh(context.Background(), WhyForce, TokenHandle{}); !errors.Is(err, ErrRetryable) {
 		t.Fatalf("second err = %v, want ErrRetryable, not ErrJournalPending", err)
 	}
 }
@@ -887,7 +895,7 @@ func TestUnsendableRequestClearsTheJournal(t *testing.T) {
 	state := filepath.Join(dir, "state")
 	auth := writeAuth(t, dir, "old-access", "old-refresh", testNow().Add(time.Hour), 3)
 	r := testRefresher(auth, state, "://no-scheme")
-	if _, _, err := r.Refresh(context.Background(), WhyForce, ""); !errors.Is(err, ErrRetryable) {
+	if _, _, err := r.Refresh(context.Background(), WhyForce, TokenHandle{}); !errors.Is(err, ErrRetryable) {
 		t.Fatalf("err = %v, want ErrRetryable for an unbuildable request", err)
 	}
 	if _, ok, err := ReadJournal(filepath.Join(state, "refresh-inflight.json")); ok || err != nil {
@@ -998,7 +1006,7 @@ func TestSentJournalWithALaterEpochIsDiscarded(t *testing.T) {
 		fmt.Fprint(w, tokenAnswer("forced-access", "forced-refresh", 3600))
 	})
 	r := testRefresher(auth, state, portal.srv.URL)
-	if _, outcome, err := r.Refresh(context.Background(), WhyForce, ""); err != nil {
+	if _, outcome, err := r.Refresh(context.Background(), WhyForce, TokenHandle{}); err != nil {
 		t.Fatal(err)
 	} else if outcome != OutcomeRefreshed || portal.posts.Load() != 1 {
 		t.Fatalf("outcome=%q POSTs=%d, want one refresh", outcome, portal.posts.Load())
@@ -1044,7 +1052,7 @@ func Test401WithAStaleDiskTokenRedeems(t *testing.T) {
 		fmt.Fprint(w, tokenAnswer("new-access", "new-refresh", 3600))
 	})
 	r := testRefresher(auth, filepath.Join(dir, "state"), portal.srv.URL)
-	got, outcome, err := r.Refresh(context.Background(), Why401, "expired-access")
+	got, outcome, err := r.Refresh(context.Background(), Why401, TokenHandle{Token: "expired-access", ChainID: testChainID("old-refresh")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1080,14 +1088,14 @@ func TestResetAfterThePostIsUnknown(t *testing.T) {
 		_ = conn.Close()
 	})
 	r := testRefresher(auth, state, portal.srv.URL)
-	if _, _, err := r.Refresh(context.Background(), WhyForce, ""); !errors.Is(err, ErrUnknownOutcome) {
+	if _, _, err := r.Refresh(context.Background(), WhyForce, TokenHandle{}); !errors.Is(err, ErrUnknownOutcome) {
 		t.Fatalf("err = %v, want ErrUnknownOutcome: a reset after the POST may have rotated", err)
 	}
 	j, ok, err := ReadJournal(filepath.Join(state, "refresh-inflight.json"))
 	if err != nil || !ok || j.Phase != PhaseSent {
 		t.Fatalf("journal ok=%v phase=%q err=%v, want the sent record kept", ok, j.Phase, err)
 	}
-	if _, _, err := r.Refresh(context.Background(), WhyForce, ""); !errors.Is(err, ErrJournalPending) {
+	if _, _, err := r.Refresh(context.Background(), WhyForce, TokenHandle{}); !errors.Is(err, ErrJournalPending) {
 		t.Fatalf("second err = %v, want ErrJournalPending", err)
 	}
 	if portal.posts.Load() != 1 {
@@ -1117,7 +1125,7 @@ func TestReloginResetsTheWitness(t *testing.T) {
 		fmt.Fprint(w, tokenAnswer("after-access", "after-refresh", 3600))
 	})
 	r := testRefresher(auth, state, portal.srv.URL)
-	if _, outcome, err := r.Refresh(context.Background(), WhyForce, ""); err != nil {
+	if _, outcome, err := r.Refresh(context.Background(), WhyForce, TokenHandle{}); err != nil {
 		t.Fatal(err)
 	} else if outcome != OutcomeRefreshed {
 		t.Fatalf("outcome = %q, want the new chain's first refresh", outcome)
@@ -1133,7 +1141,7 @@ func TestReloginResetsTheWitness(t *testing.T) {
 	assertHighWater(t, state, 1)
 	assertWitnessChain(t, state, "after-refresh")
 	// And the next call is not refused.
-	if _, outcome, err := r.Refresh(context.Background(), WhyTicker, ""); err != nil {
+	if _, outcome, err := r.Refresh(context.Background(), WhyTicker, TokenHandle{}); err != nil {
 		t.Fatalf("second refresh err = %v, want no refusal after a re-login", err)
 	} else if outcome != OutcomeNone {
 		t.Fatalf("outcome = %q, want none (the new token is fresh)", outcome)
@@ -1143,7 +1151,7 @@ func TestReloginResetsTheWitness(t *testing.T) {
 		t.Fatal(err)
 	}
 	posts := portal.posts.Load()
-	if _, _, err := r.Refresh(context.Background(), WhyForce, ""); !errors.Is(err, ErrEpochRegressed) {
+	if _, _, err := r.Refresh(context.Background(), WhyForce, TokenHandle{}); !errors.Is(err, ErrEpochRegressed) {
 		t.Fatalf("err = %v, want ErrEpochRegressed", err)
 	}
 	if portal.posts.Load() != posts {
@@ -1178,7 +1186,7 @@ func TestRefreshChecksRestoreBeforeTheJournal(t *testing.T) {
 		t.Error("POSTed from a restored authority")
 	})
 	r := testRefresher(auth, state, portal.srv.URL)
-	if _, _, err := r.Refresh(context.Background(), WhyForce, ""); !errors.Is(err, ErrEpochRegressed) {
+	if _, _, err := r.Refresh(context.Background(), WhyForce, TokenHandle{}); !errors.Is(err, ErrEpochRegressed) {
 		t.Fatalf("err = %v, want ErrEpochRegressed before the journal is applied", err)
 	}
 	if disk, err := Read(auth); err != nil || disk.AccessToken != "restored-access" {
@@ -1210,7 +1218,7 @@ func TestJournalEpochAheadOfAuthorityIsRefused(t *testing.T) {
 				t.Fatal(err)
 			}
 			r := testRefresher(auth, state, "http://127.0.0.1:1")
-			if _, _, err := r.Refresh(context.Background(), WhyForce, ""); !errors.Is(err, ErrEpochRegressed) {
+			if _, _, err := r.Refresh(context.Background(), WhyForce, TokenHandle{}); !errors.Is(err, ErrEpochRegressed) {
 				t.Fatalf("err = %v, want ErrEpochRegressed", err)
 			}
 			if disk, err := Read(auth); err != nil || disk.AccessToken != "old-access" {
@@ -1234,7 +1242,7 @@ func TestJournalWriteFailureIsRetryable(t *testing.T) {
 		t.Error("POSTed without a durable journal")
 	})
 	r := testRefresher(auth, state, portal.srv.URL)
-	if _, _, err := r.Refresh(context.Background(), WhyForce, ""); !errors.Is(err, ErrRetryable) {
+	if _, _, err := r.Refresh(context.Background(), WhyForce, TokenHandle{}); !errors.Is(err, ErrRetryable) {
 		t.Fatalf("err = %v, want ErrRetryable: nothing was sent", err)
 	}
 	if portal.posts.Load() != 0 {
@@ -1275,7 +1283,7 @@ func TestAdoptAnAccessOnlyRotation(t *testing.T) {
 	}()
 
 	<-peerHolds
-	got, outcome, err := r.Refresh(context.Background(), WhyTicker, "")
+	got, outcome, err := r.Refresh(context.Background(), WhyTicker, TokenHandle{})
 	<-peerDone
 	if err != nil {
 		t.Fatal(err)
@@ -1302,7 +1310,7 @@ func TestProxyConnectFailureIsNotSent(t *testing.T) {
 	r.Client = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
 		return nil, &net.OpError{Op: "proxyconnect", Err: errors.New("tls: handshake failure")}
 	})}
-	if _, _, err := r.Refresh(context.Background(), WhyForce, ""); !errors.Is(err, ErrRetryable) {
+	if _, _, err := r.Refresh(context.Background(), WhyForce, TokenHandle{}); !errors.Is(err, ErrRetryable) {
 		t.Fatalf("err = %v, want ErrRetryable", err)
 	}
 	if _, ok, err := ReadJournal(filepath.Join(state, "refresh-inflight.json")); ok || err != nil {
@@ -1333,14 +1341,14 @@ func TestFirstGenerationBakKeepsTheWitness(t *testing.T) {
 		fmt.Fprint(w, `{"error":"invalid_grant"}`)
 	})
 	r := testRefresher(authPathIn(dir), state, portal.srv.URL)
-	if _, _, err := r.Refresh(context.Background(), WhyForce, ""); !errors.Is(err, ErrTerminal) {
+	if _, _, err := r.Refresh(context.Background(), WhyForce, TokenHandle{}); !errors.Is(err, ErrTerminal) {
 		t.Fatalf("err = %v, want the portal's terminal rejection", err)
 	}
 	assertHighWater(t, state, 9)
 
 	// A later, post-keryx backup at epoch 5 is still refused by that witness.
 	writeAuth(t, dir, "post-access", "post-refresh", testNow().Add(time.Hour), 5)
-	if _, _, err := r.Refresh(context.Background(), WhyForce, ""); !errors.Is(err, ErrEpochRegressed) {
+	if _, _, err := r.Refresh(context.Background(), WhyForce, TokenHandle{}); !errors.Is(err, ErrEpochRegressed) {
 		t.Fatalf("err = %v, want ErrEpochRegressed", err)
 	}
 }
@@ -1367,7 +1375,7 @@ func TestWitnessErrorsRefuseThePost(t *testing.T) {
 				t.Error("POSTed without a trustworthy witness")
 			})
 			r := testRefresher(auth, state, portal.srv.URL)
-			if _, _, err := r.Refresh(context.Background(), WhyForce, ""); !errors.Is(err, ErrWitnessUnreadable) {
+			if _, _, err := r.Refresh(context.Background(), WhyForce, TokenHandle{}); !errors.Is(err, ErrWitnessUnreadable) {
 				t.Fatalf("err = %v, want ErrWitnessUnreadable", err)
 			}
 			if portal.posts.Load() != 0 {
@@ -1455,7 +1463,7 @@ func TestRefusalsCarryTheRejectedFingerprint(t *testing.T) {
 				io.WriteString(w, tc.body)
 			})
 			r := testRefresher(auth, state, portal.srv.URL)
-			_, _, err := r.Refresh(context.Background(), WhyForce, "")
+			_, _, err := r.Refresh(context.Background(), WhyForce, TokenHandle{})
 			if err == nil {
 				t.Fatal("Refresh succeeded, want a refusal")
 			}
@@ -1500,7 +1508,7 @@ func TestReadAnswerFailureIsUnknown(t *testing.T) {
 			Body:       failingBody{},
 		}, nil
 	})}
-	if _, _, err := r.Refresh(context.Background(), WhyForce, ""); !errors.Is(err, ErrUnknownOutcome) {
+	if _, _, err := r.Refresh(context.Background(), WhyForce, TokenHandle{}); !errors.Is(err, ErrUnknownOutcome) {
 		t.Fatalf("err = %v, want ErrUnknownOutcome", err)
 	}
 	j, ok, err := ReadJournal(filepath.Join(state, "refresh-inflight.json"))
@@ -1529,7 +1537,7 @@ func TestSameChainWithoutEpochIsRefused(t *testing.T) {
 		t.Error("redeemed a file that carries the witness's chain without its epoch")
 	})
 	r := testRefresher(authPathIn(dir), state, portal.srv.URL)
-	if _, _, err := r.Refresh(context.Background(), WhyForce, ""); !errors.Is(err, ErrEpochRegressed) {
+	if _, _, err := r.Refresh(context.Background(), WhyForce, TokenHandle{}); !errors.Is(err, ErrEpochRegressed) {
 		t.Fatalf("err = %v, want ErrEpochRegressed", err)
 	}
 	if portal.posts.Load() != 0 {
@@ -1571,13 +1579,13 @@ func TestEpochBoundary(t *testing.T) {
 		t.Error("POSTed from an authority one epoch below the witness")
 	})
 	r := testRefresher(auth, state, portal.srv.URL)
-	if _, _, err := r.Refresh(context.Background(), WhyForce, ""); !errors.Is(err, ErrEpochRegressed) {
+	if _, _, err := r.Refresh(context.Background(), WhyForce, TokenHandle{}); !errors.Is(err, ErrEpochRegressed) {
 		t.Fatalf("err = %v, want ErrEpochRegressed at epoch 8 vs 9", err)
 	}
 
 	writeAuth(t, dir, "old-access", "old-refresh", testNow().Add(time.Hour), 9)
 	// Equal to the witness: allowed, and a fresh ticker does nothing.
-	if _, outcome, err := r.Refresh(context.Background(), WhyTicker, ""); err != nil {
+	if _, outcome, err := r.Refresh(context.Background(), WhyTicker, TokenHandle{}); err != nil {
 		t.Fatalf("err = %v, want no refusal at epoch 9", err)
 	} else if outcome != OutcomeNone {
 		t.Fatalf("outcome = %q, want none", outcome)
@@ -1607,7 +1615,7 @@ func TestSharedStateDirRefusesTheSecondAuthority(t *testing.T) {
 		t.Error("POSTed for a second authority sharing a state dir")
 	})
 	r := testRefresher(auth, state, portal.srv.URL)
-	if _, _, err := r.Refresh(context.Background(), WhyForce, ""); !errors.Is(err, ErrEpochRegressed) {
+	if _, _, err := r.Refresh(context.Background(), WhyForce, TokenHandle{}); !errors.Is(err, ErrEpochRegressed) {
 		t.Fatalf("err = %v, want the documented refusal", err)
 	}
 }
@@ -1685,7 +1693,7 @@ func TestChallenge428IsDurableAndNotRetryable(t *testing.T) {
 				fmt.Fprint(w, tc.body)
 			})
 			r := testRefresher(auth, state, portal.srv.URL)
-			_, _, err := r.Refresh(context.Background(), WhyForce, "")
+			_, _, err := r.Refresh(context.Background(), WhyForce, TokenHandle{})
 			if !errors.Is(err, ErrChallenge) {
 				t.Fatalf("err = %v, want ErrChallenge", err)
 			}
@@ -1710,7 +1718,7 @@ func TestChallenge428IsDurableAndNotRetryable(t *testing.T) {
 			// A second refresh and a replay both see the journal and refuse
 			// without another POST or removing the record.
 			restarted := testRefresher(auth, state, portal.srv.URL)
-			if _, _, err := restarted.Refresh(context.Background(), Why401, "old-access"); !errors.Is(err, ErrChallenge) {
+			if _, _, err := restarted.Refresh(context.Background(), Why401, TokenHandle{Token: "old-access", ChainID: testChainID("old-refresh")}); !errors.Is(err, ErrChallenge) {
 				t.Fatalf("second refresh err = %v, want ErrChallenge", err)
 			}
 			if _, err := restarted.Replay(); !errors.Is(err, ErrChallenge) {

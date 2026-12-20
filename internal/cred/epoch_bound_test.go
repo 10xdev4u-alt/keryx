@@ -27,7 +27,7 @@ func TestRefreshRefusesBeforeThePOSTAtTheLastEpoch(t *testing.T) {
 	})
 	r := testRefresher(auth, filepath.Join(dir, "state"), portal.srv.URL)
 
-	_, _, err = r.Refresh(context.Background(), WhyTicker, "")
+	_, _, err = r.Refresh(context.Background(), WhyTicker, TokenHandle{})
 	if !errors.Is(err, ErrEpochExhausted) {
 		t.Fatalf("err = %v, want ErrEpochExhausted", err)
 	}

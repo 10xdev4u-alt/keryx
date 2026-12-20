@@ -32,7 +32,7 @@ func TestTerminalRefusalQuarantinesAndStopsFurtherPosts(t *testing.T) {
 	portal := terminalPortal(t)
 
 	r := testRefresher(auth, state, portal.srv.URL)
-	_, _, err := r.Refresh(context.Background(), Why401, "old-access")
+	_, _, err := r.Refresh(context.Background(), Why401, TokenHandle{Token: "old-access", ChainID: testChainID("old-refresh")})
 	if !errors.Is(err, ErrTerminal) {
 		t.Fatalf("err = %v, want ErrTerminal", err)
 	}
@@ -58,7 +58,7 @@ func TestTerminalRefusalQuarantinesAndStopsFurtherPosts(t *testing.T) {
 	// 401 must not POST the rejected grant again.
 	restarted := testRefresher(auth, state, portal.srv.URL)
 	for i := 0; i < 2; i++ {
-		_, _, err = restarted.Refresh(context.Background(), Why401, "old-access")
+		_, _, err = restarted.Refresh(context.Background(), Why401, TokenHandle{Token: "old-access", ChainID: testChainID("old-refresh")})
 		if !errors.Is(err, ErrTerminal) {
 			t.Fatalf("refresh %d err = %v, want ErrTerminal", i, err)
 		}
@@ -78,7 +78,7 @@ func TestQuarantineStaysForARestoredOlderAuthority(t *testing.T) {
 	portal := terminalPortal(t)
 
 	r := testRefresher(auth, state, portal.srv.URL)
-	if _, _, err := r.Refresh(context.Background(), Why401, "old-access"); !errors.Is(err, ErrTerminal) {
+	if _, _, err := r.Refresh(context.Background(), Why401, TokenHandle{Token: "old-access", ChainID: testChainID("old-refresh")}); !errors.Is(err, ErrTerminal) {
 		t.Fatalf("err = %v, want ErrTerminal", err)
 	}
 
@@ -86,7 +86,7 @@ func TestQuarantineStaysForARestoredOlderAuthority(t *testing.T) {
 	// fingerprint still matches the quarantine, so it must stay refused.
 	writeAuth(t, dir, "older-access", "old-refresh", testNow().Add(time.Hour), 1)
 	restored := testRefresher(auth, state, portal.srv.URL)
-	if _, _, err := restored.Refresh(context.Background(), WhyForce, ""); !errors.Is(err, ErrTerminal) {
+	if _, _, err := restored.Refresh(context.Background(), WhyForce, TokenHandle{}); !errors.Is(err, ErrTerminal) {
 		t.Fatalf("restored authority err = %v, want ErrTerminal", err)
 	}
 	if portal.posts.Load() != 1 {
@@ -101,7 +101,7 @@ func TestStaleQuarantineForAnotherChainIsIgnored(t *testing.T) {
 	portal := terminalPortal(t)
 
 	r := testRefresher(auth, state, portal.srv.URL)
-	if _, _, err := r.Refresh(context.Background(), WhyForce, ""); !errors.Is(err, ErrTerminal) {
+	if _, _, err := r.Refresh(context.Background(), WhyForce, TokenHandle{}); !errors.Is(err, ErrTerminal) {
 		t.Fatalf("err = %v, want ErrTerminal", err)
 	}
 
@@ -109,7 +109,7 @@ func TestStaleQuarantineForAnotherChainIsIgnored(t *testing.T) {
 	// peer/restore case): the old record names another chain and is ignored.
 	writeAuth(t, dir, "new-access", "new-refresh", testNow().Add(time.Hour), 1)
 	next := testRefresher(auth, state, portal.srv.URL)
-	got, outcome, err := next.Refresh(context.Background(), WhyForce, "")
+	got, outcome, err := next.Refresh(context.Background(), WhyForce, TokenHandle{})
 	if err != nil || outcome != OutcomeRefreshed {
 		t.Fatalf("outcome=%q err=%v, want one refresh of the new chain", outcome, err)
 	}
@@ -128,7 +128,7 @@ func TestLoginClearsQuarantine(t *testing.T) {
 	portal := terminalPortal(t)
 
 	r := testRefresher(auth, state, portal.srv.URL)
-	if _, _, err := r.Refresh(context.Background(), WhyForce, ""); !errors.Is(err, ErrTerminal) {
+	if _, _, err := r.Refresh(context.Background(), WhyForce, TokenHandle{}); !errors.Is(err, ErrTerminal) {
 		t.Fatalf("err = %v, want ErrTerminal", err)
 	}
 	if _, ok, err := ReadQuarantine(state); err != nil || !ok {
@@ -152,7 +152,7 @@ func TestLoginClearsQuarantine(t *testing.T) {
 
 	// The new grant may refresh normally.
 	next := testRefresher(auth, state, portal.srv.URL)
-	got, outcome, err := next.Refresh(context.Background(), WhyForce, "")
+	got, outcome, err := next.Refresh(context.Background(), WhyForce, TokenHandle{})
 	if err != nil || outcome != OutcomeRefreshed {
 		t.Fatalf("refresh after login: outcome=%q err=%v", outcome, err)
 	}
@@ -178,7 +178,7 @@ func TestUnreadableQuarantineRefusesRefreshAndReplay(t *testing.T) {
 		t.Error("POSTed despite an unreadable quarantine")
 	})
 	r := testRefresher(auth, state, portal.srv.URL)
-	if _, _, err := r.Refresh(context.Background(), WhyForce, ""); !errors.Is(err, ErrQuarantineUnreadable) {
+	if _, _, err := r.Refresh(context.Background(), WhyForce, TokenHandle{}); !errors.Is(err, ErrQuarantineUnreadable) {
 		t.Fatalf("Refresh err = %v, want ErrQuarantineUnreadable", err)
 	}
 	if _, err := r.Replay(); !errors.Is(err, ErrQuarantineUnreadable) {
@@ -208,7 +208,7 @@ func TestFailedQuarantineWriteKeepsTheJournal(t *testing.T) {
 	})
 	r := testRefresher(auth, state, portal.srv.URL)
 
-	_, _, err := r.Refresh(context.Background(), WhyForce, "")
+	_, _, err := r.Refresh(context.Background(), WhyForce, TokenHandle{})
 	if !errors.Is(err, ErrTerminal) {
 		t.Fatalf("first err = %v, want ErrTerminal joined with the write failure", err)
 	}
@@ -224,7 +224,7 @@ func TestFailedQuarantineWriteKeepsTheJournal(t *testing.T) {
 	// While the path is unreadable, a retry refuses before touching the journal
 	// or POSTing; the journal stays.
 	second := testRefresher(auth, state, portal.srv.URL)
-	if _, _, err := second.Refresh(context.Background(), Why401, "old-access"); !errors.Is(err, ErrQuarantineUnreadable) {
+	if _, _, err := second.Refresh(context.Background(), Why401, TokenHandle{Token: "old-access", ChainID: testChainID("old-refresh")}); !errors.Is(err, ErrQuarantineUnreadable) {
 		t.Fatalf("second err = %v, want ErrQuarantineUnreadable", err)
 	}
 	if portal.posts.Load() != 1 {
@@ -240,7 +240,7 @@ func TestFailedQuarantineWriteKeepsTheJournal(t *testing.T) {
 		t.Fatal(err)
 	}
 	third := testRefresher(auth, state, portal.srv.URL)
-	if _, _, err := third.Refresh(context.Background(), Why401, "old-access"); !errors.Is(err, ErrTerminal) {
+	if _, _, err := third.Refresh(context.Background(), Why401, TokenHandle{Token: "old-access", ChainID: testChainID("old-refresh")}); !errors.Is(err, ErrTerminal) {
 		t.Fatalf("third err = %v, want ErrTerminal", err)
 	}
 	if _, ok, jerr := ReadJournal(JournalPath(state)); jerr != nil || ok {
@@ -282,7 +282,7 @@ func TestFailedQuarantineWriteOnReplayKeepsTheJournal(t *testing.T) {
 		t.Error("POSTed while replaying a terminal journal")
 	})
 	r := testRefresher(auth, state, portal.srv.URL)
-	if _, _, err := r.Refresh(context.Background(), WhyTicker, ""); !errors.Is(err, ErrTerminal) {
+	if _, _, err := r.Refresh(context.Background(), WhyTicker, TokenHandle{}); !errors.Is(err, ErrTerminal) {
 		t.Fatalf("err = %v, want ErrTerminal joined with the write failure", err)
 	}
 	if _, ok, jerr := ReadJournal(JournalPath(state)); jerr != nil || !ok {
@@ -291,7 +291,7 @@ func TestFailedQuarantineWriteOnReplayKeepsTheJournal(t *testing.T) {
 	if err := os.Chmod(state, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := r.Refresh(context.Background(), WhyTicker, ""); !errors.Is(err, ErrTerminal) {
+	if _, _, err := r.Refresh(context.Background(), WhyTicker, TokenHandle{}); !errors.Is(err, ErrTerminal) {
 		t.Fatalf("second err = %v, want the journaled terminal refusal", err)
 	}
 	if _, ok, jerr := ReadJournal(JournalPath(state)); jerr != nil || ok {
@@ -402,7 +402,7 @@ func TestTerminalJournalReplayRecordsQuarantine(t *testing.T) {
 	if _, ok, err := ReadQuarantine(state); err != nil || !ok {
 		t.Fatalf("quarantine ok=%v err=%v, want the replayed terminal refusal recorded", ok, err)
 	}
-	if _, _, err := r.Refresh(context.Background(), Why401, "old-access"); !errors.Is(err, ErrTerminal) {
+	if _, _, err := r.Refresh(context.Background(), Why401, TokenHandle{Token: "old-access", ChainID: testChainID("old-refresh")}); !errors.Is(err, ErrTerminal) {
 		t.Fatalf("refresh after Replay err = %v, want the quarantine refusal", err)
 	}
 	if _, err := r.Replay(); !errors.Is(err, ErrTerminal) {

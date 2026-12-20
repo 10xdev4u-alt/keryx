@@ -67,3 +67,4 @@ delete it if it has one.
   and rename skipped the deferred cleanup, leaving `.keryx-*` in `~/.hermes` holding the new token
   forever — enforced by the named writer identity plus sweep in `temp.go`, by
   `TestSweepKeepsALiveWritersTempAndRemovesADeadWritersTemp`, and by drill row 4's no-temp assertion.
+- **A retry must prove the token came from the failed chain** — because a 401 admitted under one login adopted a token `keryx login` stored for another, replaying the old request body as the new account — enforced by the `credential_chain` marker, `checkFailedChain`, and `Test401AfterLoginReplacesGrantDoesNotRetryOrPost` / `TestServe401DoesNotRetryAfterALoginReplacesTheGrant`.

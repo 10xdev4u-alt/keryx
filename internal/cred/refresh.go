@@ -90,6 +90,18 @@ var (
 	// moved since: a POST may have been received and unanswered. A journal
 	// whose credential has changed is stale, and is discarded instead.
 	ErrJournalPending = errors.New("a refresh journal is present: the previous POST is unresolved")
+
+	// ErrChainReplaced means the authority now carries a credential from a
+	// different login chain than the access token whose 401 asked for a retry.
+	// Replaying the old request under the new login would execute it as
+	// someone else, so no token is returned and nothing is POSTed.
+	ErrChainReplaced = errors.New("credential chain replaced by a different login")
+
+	// ErrChainUnknown means the failed token and the authority cannot be shown
+	// to share one login chain because one carries no chain marker (a legacy
+	// file, or a peer that dropped it) and the token changed. Unlike a missing
+	// journal, unknown identity is not permission to adopt: fail closed.
+	ErrChainUnknown = errors.New("credential chain identity is unknown")
 )
 
 // Defaults from the plan, with one measured correction: Hermes holds auth.lock
@@ -136,25 +148,29 @@ type Refresher struct {
 
 // Refresh renews the credential if, and only if, nobody else already did.
 //
-// failedAccessToken is the token whose 401 triggered this call, or empty. The
-// order of the checks is the design:
+// failed is the access-token handle whose 401 triggered this call, or the zero
+// handle for a ticker/force refresh. Its chain identity is explicit: a 401 is
+// answered only by the same login chain, never by a credential a login replaced
+// while the request was in flight. The order of the checks is the design:
 //
-//  1. a journal whose credential has not moved forbids the POST; a journal for
+//  1. under the lock, re-read the authority — the file is the coordination point;
+//  2. a 401 whose failed handle belongs to another chain, or cannot be shown to
+//     share a chain, is refused before any journal or POST;
+//  3. a lower epoch than one already applied means a restore, and a restore
+//     re-arms a spent token: refuse;
+//  4. a journal whose credential has not moved forbids the POST; a journal for
 //     a credential that has moved on (a re-login, a peer's rotation) is stale
 //     and is discarded, because otherwise one failed attempt latches the daemon
 //     out of refreshing forever;
-//  2. under the lock, re-read the authority — the file is the coordination point;
-//  3. a lower epoch than one already applied means a restore, and a restore
-//     re-arms a spent token: refuse;
-//  4. if the refresh token differs from the one seen before the lock, a peer
+//  5. if the refresh token differs from the one seen before the lock, a peer
 //     rotated it: adopt;
-//  5. a ticker call for a credential that is not due returns without a POST;
-//  6. a 401 for a token that is not the one on disk retries with the disk token;
-//  7. otherwise, and only otherwise, POST once.
+//  6. a ticker call for a credential that is not due returns without a POST;
+//  7. a 401 for a token that is not the one on disk retries with the disk token;
+//  8. otherwise, and only otherwise, POST once.
 //
 // Lock contention with another process is ErrLocked, which the command maps to
 // exit 5: a second owner is a stop, never a retry.
-func (r *Refresher) Refresh(ctx context.Context, why Why, failedAccessToken string) (Credential, Outcome, error) {
+func (r *Refresher) Refresh(ctx context.Context, why Why, failed TokenHandle) (Credential, Outcome, error) {
 	if err := r.validate(); err != nil {
 		return Credential{}, OutcomeNone, err
 	}
@@ -173,6 +189,12 @@ func (r *Refresher) Refresh(ctx context.Context, why Why, failedAccessToken stri
 	err = WithAuthLock(r.AuthPath, r.lockWait(), func() error {
 		disk, err := Read(r.AuthPath)
 		if err != nil {
+			return err
+		}
+		// A 401 admitted under one login must not be replayed under another.
+		// This runs before journal resolution: an answered journal for the new
+		// chain would otherwise apply and return its token for the old request.
+		if err := checkFailedChain(why, failed, disk); err != nil {
 			return err
 		}
 		if err := r.refuseRestore(disk); err != nil {
@@ -202,8 +224,8 @@ func (r *Refresher) Refresh(ctx context.Context, why Why, failedAccessToken stri
 			out, outcome = disk, OutcomeAdopted
 			return nil
 		}
-		if why == Why401 && failedAccessToken != "" &&
-			disk.AccessToken != failedAccessToken && r.freshEnough(disk, tokenFloor) {
+		if why == Why401 && failed.Token != "" &&
+			disk.AccessToken != failed.Token && r.freshEnough(disk, tokenFloor) {
 			out, outcome = disk, OutcomeDiskToken
 			return nil
 		}
@@ -226,6 +248,28 @@ func (r *Refresher) Refresh(ctx context.Context, why Why, failedAccessToken stri
 		return out, "", err
 	}
 	return out, outcome, nil
+}
+
+// checkFailedChain enforces that a 401 retry stays within the login chain the
+// refused token came from. Two known chain ids must match. A missing marker on
+// either side (a legacy file or a peer that dropped it) proves nothing about a
+// changed token, so it is refused rather than guessed; the one exception is the
+// exact same access token on a legacy file, which is the same credential and
+// whose refresh heals the marker.
+func checkFailedChain(why Why, failed TokenHandle, disk Credential) error {
+	if why != Why401 || failed.Token == "" {
+		return nil
+	}
+	if failed.ChainID != "" && disk.ChainID != "" {
+		if failed.ChainID != disk.ChainID {
+			return fmt.Errorf("%w: the failed token came from another login chain than the authority", ErrChainReplaced)
+		}
+		return nil
+	}
+	if failed.ChainID == "" && disk.ChainID == "" && failed.Token == disk.AccessToken {
+		return nil
+	}
+	return fmt.Errorf("%w: the authority carries a different access token without a comparable chain marker", ErrChainUnknown)
 }
 
 // Replay resolves a journal left by a crash at boot. It never POSTs.
@@ -811,6 +855,16 @@ func parseTokenResponse(body []byte, current Credential, now time.Time) (Credent
 		ExpiresIn:    ttl,
 		Epoch:        current.Epoch,
 		EpochSet:     true,
+		ChainID:      current.ChainID,
+	}
+	if next.ChainID == "" {
+		// A legacy file had no chain marker. The first keryx rotation mints one
+		// so the next request and its 401 can prove they share this chain.
+		id, err := newChainID()
+		if err != nil {
+			return Credential{}, fmt.Errorf("generate credential chain id: %w", err)
+		}
+		next.ChainID = id
 	}
 	if raw.RefreshToken != "" {
 		next.RefreshToken = raw.RefreshToken
