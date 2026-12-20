@@ -1,7 +1,8 @@
 # The stub portal
 
-`internal/drill` is a fake Nous Portal. It exists so the crash drills (#10) and the login tests
-(#11) can ask "did Keryx post twice?" and get an answer from a counter instead of from a log.
+`internal/drill` is a fake Nous Portal. It exists so the crash drills (#10), the login tests
+(#11) and the served-daemon drill (#54) can ask "did Keryx post twice?" and get an answer from a
+counter instead of from a log.
 
 Nothing in production imports it. The guard parses every non-test file outside `internal/drill` and
 fails the build if one imports it, because a binary that linked it would carry a second token
@@ -85,20 +86,30 @@ token fails too. That is the stub's model of the real penalty, and it is what ma
 release, with no re-arm, therefore aborts at once rather than parking; re-arm (`SetMode` or
 `/drill/mode?mode=hang`) before a second cycle.
 
+## Inference upstream
+
+For `keryx serve --drill --portal-url <stub>`, the same loopback stub also stands in for the inference
+upstream. `GET /v1/models` and `POST /v1/chat/completions`, `/v1/completions` and `/v1/embeddings`
+answer only when `Authorization` carries the access token the stub currently holds. Any other bearer
+gets `401` with an OpenAI-shaped error, which is what drives the proxy's 401 path into a refresh at the
+same stub. Inference requests are counted separately in `upstream` and never increment `posts`; the
+stub does not forward them anywhere.
+
 ## What it reports
 
 `GET /drill/state` is the assertion surface, and it carries fingerprints rather than tokens: a drill
 runs beside a live credential and its output ends up in issues.
 
 ```json
-{"posts":1,"mode":"rotate","access_fp":"sha256:…","refresh_fp":"sha256:…","revoked":false}
+{"posts":1,"upstream":0,"mode":"rotate","access_fp":"sha256:…","refresh_fp":"sha256:…","revoked":false}
 ```
 
-`posts` counts every POST that reached the endpoint, including rejected ones. A drill asserts on this
-number, not on a log line, but it is not the signal that the rotation happened: the counter moves when
-the request is received, before the mode is consulted. A row that must kill after the rotation waits
-for `refresh_fp` to change. The fingerprints are `cred.Fingerprint` of the pair the stub holds, so a
-drill can compare them with the authority's own fingerprint without decoding anything.
+`posts` counts every POST that reached the token endpoint, including rejected ones. `upstream` counts
+inference-route requests the stub answered, including the `401`s. A drill asserts on these numbers,
+not on a log line, but `posts` is not the signal that the rotation happened: the counter moves when the
+request is received, before the mode is consulted. A row that must kill after the rotation waits for
+`refresh_fp` to change. The fingerprints are `cred.Fingerprint` of the pair the stub holds, so a drill
+can compare them with the authority's own fingerprint without decoding anything.
 
 `GET /drill/mode?mode=…` switches mid-run and answers the same JSON; an unknown name is a 400 that
 lists the valid ones. `GET /drill/release` unblocks a parked `hang`.

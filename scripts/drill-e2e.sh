@@ -50,6 +50,7 @@ start_stub() {
 cleanup() {
   # A signal can arrive while a refresh is paused mid-write: stopping only the
   # stub would leave keryx holding auth.lock and the pause line in the log.
+  [ -n "${clientpid:-}" ] && kill "$clientpid" 2>/dev/null
   [ -n "${child:-}" ] && kill -9 "$child" 2>/dev/null
   stop_stub
   rm -rf "$D"
@@ -112,6 +113,17 @@ await_rotated() {
 }
 kill_it() { kill -9 "$child"; wait "$child" 2>/dev/null; }
 boot_exit() { keryx drill boot --json >"$D/boot.json" 2>"$D/boot.err"; echo $?; }
+serve_addr() { sed -n 's/^keryx: serving http:\/\/\([^ ]*\).*/\1/p' "$1" | head -n1; }
+await_serve() { # await_serve <log>
+  ADDR=""
+  for _ in $(seq 1 300); do
+    ADDR=$(serve_addr "$1")
+    [ -n "$ADDR" ] && return 0
+    sleep 0.02
+  done
+  no "serve did not print a serving line; $1: $(cat "$1" 2>/dev/null)"
+  return 1
+}
 
 # ---- the control -------------------------------------------------------------
 echo "== C: control, two refreshes against one seeded stub"
@@ -237,6 +249,57 @@ check "R after refusal: epoch" absent "$(epoch)"
 check "R after refusal: fp is still F0" "$F0" "$(fp)"
 check "R after refusal: journal" none "$(phase)"
 check "R after refusal: revoked" false "$(sfield revoked)"
+
+# ---- S ------------------------------------------------------------------------
+echo "== S: serve --drill stops during an in-flight refresh; the successor resolves the journal"
+pristine
+F0=$(fp)
+# The stub was seeded from the authority; make the authority present a stale
+# bearer so the first proxied request earns 401 and drives one refresh.
+jq '.providers.nous.access_token = "stale-access"' "$AUTH" >"$AUTH.tmp" && mv "$AUTH.tmp" "$AUTH"
+chmod 600 "$AUTH"
+KERYX_DRILL_PAUSE=after-answered-journal "$D/keryx" serve --addr 127.0.0.1:0 \
+  --drill --portal-url "$PORTAL" >"$D/serve.log" 2>&1 &
+child=$!
+await_serve "$D/serve.log" || true
+SERVE_ADDR=$ADDR
+curl -sS --max-time 15 "http://$SERVE_ADDR/v1/models" >"$D/serve-client.out" 2>"$D/serve-client.err" &
+clientpid=$!
+for _ in $(seq 1 600); do grep -q 'drill pause' "$D/serve.log" 2>/dev/null && break; sleep 0.02; done
+check "S at pause: pause line" true "$(grep -q 'drill pause' "$D/serve.log" && echo true || echo false)"
+check "S at pause: phase" answered "$(phase)"
+check "S at pause: posts" 1 "$(posts)"
+check "S at pause: the stub forwarded the refused request" 1 "$(sfield upstream)"
+check "S at pause: the stub rotated away from F0" true "$([ "$(sfield refresh_fp)" != "$F0" ] && echo true || echo false)"
+check "S at pause: authority fp is still F0" "$F0" "$(fp)"
+check "S at pause: epoch" absent "$(epoch)"
+# Stop the daemon while the refresh is in flight at the answered journal: the
+# journal is the only durable record of the rotated token.
+kill_it
+wait "$clientpid" 2>/dev/null || true
+clientpid=""
+check "S after stop: phase" answered "$(phase)"
+check "S after stop: posts" 1 "$(posts)"
+check "S after stop: epoch" absent "$(epoch)"
+# The successor serve replays the journal before it listens. No second POST.
+"$D/keryx" serve --addr 127.0.0.1:0 --drill --portal-url "$PORTAL" >"$D/serve-successor.log" 2>&1 &
+child=$!
+await_serve "$D/serve-successor.log" || true
+SERVE2_ADDR=$ADDR
+check "S successor: boot log resolved the journal" true "$(grep -q 'boot: journal resolved as refreshed' "$D/serve-successor.log" && echo true || echo false)"
+check "S successor: epoch" 1 "$(epoch)"
+check "S successor: posts" 1 "$(posts)"
+check "S successor: fp is the stub's" "$(sfield refresh_fp)" "$(fp)"
+check "S successor: access_fp is the stub's" "$(sfield access_fp)" "$(access_fp)"
+check "S successor: journal" none "$(phase)"
+check "S successor: revoked" false "$(sfield revoked)"
+SUCCESSOR_BODY=$(curl -fsS --max-time 5 "http://$SERVE2_ADDR/v1/models")
+check "S successor: forwards to the stub with the rotated token" true "$(printf '%s' "$SUCCESSOR_BODY" | jq -r '.data[0].id == "drill-model"')"
+check "S successor: the stub saw the forwarded request" 2 "$(sfield upstream)"
+kill -TERM "$child"
+wait "$child"
+check "S successor: graceful stop exit" 0 $?
+child=""
 
 echo
 if [ "$fails" -eq 0 ]; then
