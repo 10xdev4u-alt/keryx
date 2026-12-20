@@ -263,8 +263,9 @@ HOME="$DRILL_HOME" ./dist/keryx drill boot --json | jq .
 `drill boot` is the boot path and nothing else: it runs the same `Replay()` that `keryx serve` runs
 before it listens, prints the status snapshot, and exits. It writes the authority when it applies an
 answer, so it is held to the same throwaway rule as `refresh`. One refusal exists here and not in
-`serve`: a journal that is neither this chain's nor one rotation behind it is exit 4 instead of being
-deleted as stale, because a drill's files are supposed to belong to the drill that is running. Rows 2a, 2b, 3 and 4 assert that the POST
+`serve`: a journal that is neither this chain's nor one rotation behind it (when a usable witness
+exists; without one the epoch-behind rule applies) is exit 4 instead of being deleted as stale,
+because a drill's files are supposed to belong to the drill that is running. Rows 2a, 2b, 3 and 4 assert that the POST
 count did not move across it. An unresolved `sent` journal prints its snapshot and exits 2:
 `ErrUnknownOutcome` means a human decides, never a restart ([PLAN.md §7](../plan/PLAN.md)). A lock held
 by another process exits 5, which is restartable. The assertion is on the JSON and the counter; the

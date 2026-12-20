@@ -50,7 +50,8 @@ type Witness struct {
 }
 
 // ReadWitness returns the witness for stateDir. ok is false when there is no
-// witness; bytes that cannot be read or parsed are ErrWitnessUnreadable.
+// witness; bytes that cannot be read or parsed are ErrWitnessUnreadable, while
+// an empty stateDir is a caller error (not an unreadable witness).
 func ReadWitness(stateDir string) (Witness, bool, error) {
 	if stateDir == "" {
 		return Witness{}, false, errors.New("cred: no state directory for the witness")

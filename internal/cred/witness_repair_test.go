@@ -12,6 +12,27 @@ import (
 	"time"
 )
 
+func TestReadWitnessEmptyStateDirAndFields(t *testing.T) {
+	if _, ok, err := ReadWitness(""); ok || err == nil {
+		t.Fatalf("ReadWitness(\"\") = ok=%v err=%v, want a caller error", ok, err)
+	} else if errors.Is(err, ErrWitnessUnreadable) {
+		t.Fatalf("empty state dir = %v, want a caller error, not ErrWitnessUnreadable", err)
+	}
+	state := filepath.Join(t.TempDir(), "state")
+	seedWitness(t, state, highWater{Epoch: 7, Fingerprint: Fingerprint("chain-refresh")})
+	w, ok, err := ReadWitness(state)
+	if err != nil || !ok {
+		t.Fatalf("ReadWitness ok=%v err=%v, want the seeded witness", ok, err)
+	}
+	if w.Epoch != 7 || w.Fingerprint != Fingerprint("chain-refresh") {
+		t.Fatalf("ReadWitness = %+v, want epoch 7 and the seeded fingerprint", w)
+	}
+	missing := filepath.Join(t.TempDir(), "missing")
+	if _, ok, err := ReadWitness(missing); ok || err != nil {
+		t.Fatalf("ReadWitness(missing) = ok=%v err=%v, want absent without error", ok, err)
+	}
+}
+
 func readWitness(t *testing.T, stateDir string) highWater {
 	t.Helper()
 	raw, err := os.ReadFile(filepath.Join(stateDir, "credential-epoch"))
