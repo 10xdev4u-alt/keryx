@@ -1658,3 +1658,66 @@ func TestTheDrillClientIgnoresAnEnvironmentProxy(t *testing.T) {
 		t.Fatalf("the drill client used the environment proxy %d time(s)", got)
 	}
 }
+
+// TestChallenge428IsDurableAndNotRetryable: a 428 (or an explicit
+// challenge_required error) is the plan's kill criterion, not a retry. The
+// answered journal stays as the durable CHALLENGE state, status can read it,
+// and no later refresh or replay POSTs again until a human acts.
+func TestChallenge428IsDurableAndNotRetryable(t *testing.T) {
+	for name, tc := range map[string]struct {
+		status int
+		body   string
+	}{
+		"status 428":         {http.StatusPreconditionRequired, `{"error":"challenge_required","error_description":"complete the challenge"}`},
+		"status 428 no body": {http.StatusPreconditionRequired, ``},
+		"challenge_required": {http.StatusBadRequest, `{"error":"challenge_required","error_description":"complete the challenge"}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			state := filepath.Join(dir, "state")
+			auth := writeAuth(t, dir, "old-access", "old-refresh", testNow().Add(time.Hour), 3)
+			portal := newPortal(t, func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				fmt.Fprint(w, tc.body)
+			})
+			r := testRefresher(auth, state, portal.srv.URL)
+			_, _, err := r.Refresh(context.Background(), WhyForce, "")
+			if !errors.Is(err, ErrChallenge) {
+				t.Fatalf("err = %v, want ErrChallenge", err)
+			}
+			for _, other := range []error{ErrRetryable, ErrTerminal, ErrPossiblySpent} {
+				if errors.Is(err, other) {
+					t.Fatalf("challenge error %v also matches %v", err, other)
+				}
+			}
+			if strings.Contains(err.Error(), "complete the challenge") {
+				t.Fatalf("challenge error echoes portal description: %v", err)
+			}
+			if portal.posts.Load() != 1 {
+				t.Fatalf("POSTs = %d, want 1", portal.posts.Load())
+			}
+			if j, ok, jerr := ReadJournal(JournalPath(state)); jerr != nil || !ok || j.Phase != PhaseAnswered || j.Status != tc.status {
+				t.Fatalf("journal = %+v ok=%v err=%v; want the 428/challenge answer kept", j, ok, jerr)
+			}
+			if _, ok, qerr := ReadQuarantine(state); qerr != nil || ok {
+				t.Fatalf("quarantine ok=%v err=%v; a challenge is not a terminal refusal", ok, qerr)
+			}
+
+			// A second refresh and a replay both see the journal and refuse
+			// without another POST or removing the record.
+			restarted := testRefresher(auth, state, portal.srv.URL)
+			if _, _, err := restarted.Refresh(context.Background(), Why401, "old-access"); !errors.Is(err, ErrChallenge) {
+				t.Fatalf("second refresh err = %v, want ErrChallenge", err)
+			}
+			if _, err := restarted.Replay(); !errors.Is(err, ErrChallenge) {
+				t.Fatalf("Replay err = %v, want ErrChallenge", err)
+			}
+			if portal.posts.Load() != 1 {
+				t.Fatalf("POSTs after retry/replay = %d, want 1", portal.posts.Load())
+			}
+			if _, ok, jerr := ReadJournal(JournalPath(state)); jerr != nil || !ok {
+				t.Fatalf("challenge journal after retry: ok=%v err=%v, want it kept", ok, jerr)
+			}
+		})
+	}
+}

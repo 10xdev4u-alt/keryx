@@ -79,6 +79,13 @@ var (
 	// ambiguity in cred itself is #36.
 	ErrPossiblySpent = errors.New("refresh answer did not rule out a spent token")
 
+	// ErrChallenge means the portal answered 428 (or named challenge_required):
+	// a browser challenge is required on a path we need. That is a kill
+	// criterion in PLAN.md, neither retryable nor a dead grant. The answered
+	// journal is kept as the durable CHALLENGE state so status can report it
+	// and no later 401 or ticker tick POSTs again until a human acts.
+	ErrChallenge = errors.New("refresh stopped: the portal requires a browser challenge")
+
 	// ErrJournalPending means a journal exists for credentials that have not
 	// moved since: a POST may have been received and unanswered. A journal
 	// whose credential has changed is stale, and is discarded instead.
@@ -348,6 +355,11 @@ func (r *Refresher) resolveJournalLocked(disk Credential, atBoot bool) (Credenti
 
 	if j.Status != http.StatusOK {
 		classification := terminalOrRetryable(j.Status, j.Mitigated, []byte(j.Body))
+		if errors.Is(classification, ErrChallenge) {
+			// Keep the answered 428 journal: it is the durable CHALLENGE state
+			// status reports and it blocks further POSTs until a human acts.
+			return Credential{}, "", false, classification
+		}
 		if errors.Is(classification, ErrTerminal) {
 			if qerr := r.recordQuarantine(disk); qerr != nil {
 				// Keep the answered journal: it is the only durable record of
@@ -445,6 +457,11 @@ func (r *Refresher) redeem(ctx context.Context, c Credential) (Credential, error
 	if status != http.StatusOK {
 		classification := terminalOrRetryable(status, answer.Mitigated, body)
 		removeJournal := true
+		if errors.Is(classification, ErrChallenge) {
+			// Keep the answered 428 journal: it is the durable CHALLENGE state
+			// status reports and it blocks another POST until a human acts.
+			removeJournal = false
+		}
 		if errors.Is(classification, ErrTerminal) {
 			if qerr := r.recordQuarantine(c); qerr != nil {
 				// Keep the answered journal: it is the only durable record of
@@ -665,6 +682,9 @@ func clipStatus(status int, body string) string {
 // wrong "terminal" makes a human sign in and spend a grant, a wrong "retryable"
 // leaves the daemon serving until the next attempt.
 func terminalOrRetryable(status int, mitigated string, body []byte) error {
+	if status == http.StatusPreconditionRequired {
+		return fmt.Errorf("%w: the portal answered 428", ErrChallenge)
+	}
 	if status >= 500 {
 		return fmt.Errorf("%w: portal answered %d: %w", ErrRetryable, status, ErrPossiblySpent)
 	}
@@ -689,6 +709,9 @@ func terminalOrRetryable(status int, mitigated string, body []byte) error {
 	// logged by the caller, and the plan forbids logging a response body. The
 	// code is echoed only from a closed set, and the description is read for the
 	// reuse hint and then dropped.
+	if code == "challenge_required" {
+		return fmt.Errorf("%w: the portal named challenge_required", ErrChallenge)
+	}
 	switch {
 	case code == "invalid_grant", code == "invalid_token", code == "refresh_token_reused":
 		return fmt.Errorf("%w: the portal rejected the grant (%s)", ErrTerminal, portalCode(code))

@@ -87,6 +87,7 @@ refresh(why):                          # why = ticker | 401 | force
   200                       -> journal{answered,200,body,mitigated} durable -> apply -> epoch+=1
   timeout                   -> stay "sent": unknown; serve if unexpired; never re-POST
   non-2xx                   -> classify; terminal -> record quarantine (fingerprint+epoch), unlink, sign-in;
+                               428 / challenge_required -> keep answered journal, ErrChallenge (kill criterion);
                                endpoint 5xx/unrecognised -> retryable + possibly-spent (ticker skips);
                                edge challenge -> retryable
 ```
@@ -334,7 +335,11 @@ stub.
 ## Failure vocabulary
 
 `terminal` = `invalid_grant`, `invalid_token`, `refresh_token_reused`, or 401/403 without
-`x-vercel-mitigated`. Everything else is transient. A 428 is neither: it is a kill criterion.
+`x-vercel-mitigated`. Everything else is transient, except a **challenge**: a 428 or an explicit
+`challenge_required` error is `ErrChallenge`, the plan's kill criterion. It is neither retryable nor a
+dead grant: the answered journal is kept as the durable `CHALLENGE` state (status reports it and no
+later refresh or replay POSTs again) until a human acts, and boot exits 2 naming the browser
+challenge.
 
 ## What this subsystem must never do
 
