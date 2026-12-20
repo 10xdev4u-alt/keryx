@@ -81,6 +81,23 @@ Exit codes: `0` for `OK` or `EXPIRING`; `2` for every other state (`UNKNOWN` inc
 lock-contention codes do not apply. ADR 0008 records how this supersedes the status examples and
 exit-code mapping in the historical plan (`docs/plan/PLAN.md`, `docs/plan/UI.md`).
 
+## Watch rendering
+
+`internal/ui/watch.go` renders one 80×24 frame from the same `cred.StatusSnapshot` through pure
+`RenderWatch(snapshot, WatchOptions)`: no clock, file, network or environment. The zero-value
+options are the `NO_COLOR` render (no ANSI escapes, `*` as the state dot); `WatchOptions{Color:true}`
+adds one accent color to the dot and state word (green `OK`, yellow `EXPIRING`, cyan `UNKNOWN`, red
+`QUARANTINED`/`REGRESSED`/`CHALLENGE`) and bolds an `UNKNOWN` action including its safe deadline.
+Color is never the only signal: the state word and action sentence are always printed, and
+stripping ANSI from the color frame yields the plain frame with `●` replaced by `*`. The frame has
+a boxed title, state row, access, credential, journal phase, witness, word-wrapped action and
+read-only footer; every line is exactly 80 runes and there are exactly 24 lines. Every format and box
+character is in `strings.go`, so `watch.go` has no string literal and the table scanner stays strict.
+Goldens for all six states are `internal/ui/testdata/watch_<state>.txt`, pinned by
+`TestWatchGoldens`, `TestWatchColorMatchesPlainAndKeepsStateWord`, `TestWatchColorUnknownBoldsAction`
+and `TestWatchLongContentStaysInsideBox`. This is the renderer only; the `keryx watch` 1 Hz /
+alternate-screen loop is a follow-up (the command remains a usage stub).
+
 ## Rules
 
 | Rule | Enforcement |
@@ -88,8 +105,8 @@ exit-code mapping in the historical plan (`docs/plan/PLAN.md`, `docs/plan/UI.md`
 | No surface may refresh | `TestStatusImportsNoRefresh`: it runs the guard and scans `<internal/ui>`, `internal/cred/status.go`, the `status_lock*.go` files and `cmd/keryx/status.go` for network, refresh and write imports/calls and for `oauth/token` |
 | No body, prompt, token, or header in a UI string | the snapshot struct has no `[]byte` or arbitrary-string field; only counts, durations, enums; `TestStatusSnapshotHasNoRawStringsOrBytes` checks the struct and a fixture with tokens |
 | Every visible string is a key in `ui/strings.go` | `TestEveryUIVisibleStringIsAKey` parses the UI sources and fails on an unknown literal |
-| Color is never the only signal | no ANSI escape in the status text; golden renders run with `NO_COLOR=1` |
-| 80×24 | golden render of all six states at 80×24 (`watch`, #16) |
+| Color is never the only signal | no ANSI escape in the status text; golden renders run with `NO_COLOR=1`; watch color frame strips to the NO_COLOR frame with only `●`→`*` |
+| 80×24 | golden render of all six states at 80×24 (`watch`, #16): `TestWatchGoldens` |
 | A count says what it counts | "since this process started", never a percentage of a window we do not own |
 | Sign-in page dynamic values are escaped text, never markup | `TestSignInEscapesHostileInputs`; `PortalURL` is an http(s) link only without whitespace, control characters or userinfo (`TestSignInPortalURLSchemePolicy`) |
 | No token, refresh token, device code, header or body on the sign-in page | `SignInView` has no such field and the fixture with those secrets never renders them (`TestSignInViewCarriesNoSecretAndSecretFixtureNeverRenders`) |

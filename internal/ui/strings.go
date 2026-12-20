@@ -1,10 +1,11 @@
-// Package ui renders the read-only status surfaces from one cred.StatusSnapshot
-// and the one-document sign-in page.
+// Package ui renders the read-only status surfaces, the watch frame and the
+// one-document sign-in page.
 //
-// Every visible string lives in strings.go. status.go and signinpage.go reach
-// them through the constants declared there, and TestEveryUIVisibleStringIsAKey
-// scans the UI sources and fails on a literal that is not a key in the table, so
-// no message can bypass the table by being typed inline.
+// Every visible string lives in strings.go. status.go, watch.go and
+// signinpage.go reach them through the constants declared there, and
+// TestEveryUIVisibleStringIsAKey scans the UI sources and fails on a literal
+// that is not a key in the table, so no message can bypass the table by being
+// typed inline.
 package ui
 
 import "fmt"
@@ -117,9 +118,24 @@ const (
 	keySignInMarkCross  = "signin.mark.cross"
 	keySignInNBOpen     = "signin.html.nb_open"
 	keySignInNBClose    = "signin.html.nb_close"
+
+	// Watch screen scaffolding. watch.go renders one 80x24 frame from the
+	// status snapshot; every format key here keeps watch.go free of string
+	// literals so the literal scanner stays strict.
+	keyWatchTop        = "watch.top"
+	keyWatchBottom     = "watch.bottom"
+	keyWatchRow        = "watch.row"
+	keyWatchRowState   = "watch.row.state"
+	keyWatchRowAccess  = "watch.row.access"
+	keyWatchRowCred    = "watch.row.credential"
+	keyWatchRowJournal = "watch.row.journal"
+	keyWatchRowWitness = "watch.row.witness"
+	keyWatchRowAction  = "watch.row.action"
+	keyWatchIndent     = "watch.indent"
+	keyWatchFooter     = "watch.footer"
 )
 
-// Layout literals; not visible copy, but kept here so status.go and
+// Layout literals; not visible copy, but kept here so status.go, watch.go and
 // signinpage.go carry no string literal of their own.
 const (
 	jsonIndentPrefix = ""
@@ -131,6 +147,17 @@ const (
 	signInSchemeSep    = "://"
 	signInAuthorityEnd = "/?#"
 	signInUserInfo     = "@"
+
+	// ANSI styling for the watch screen. Never the only signal: the state word
+	// and action copy are always printed, and NO_COLOR rendering (Color false)
+	// drops every escape and uses '*' for the dot.
+	watchANSIReset  = "\x1b[0m"
+	watchANSIBold   = "\x1b[1m"
+	watchANSIGreen  = "\x1b[32m"
+	watchANSIYellow = "\x1b[33m"
+	watchANSICyan   = "\x1b[36m"
+	watchANSIRed    = "\x1b[31m"
+	watchEmpty      = ""
 )
 
 var stringTable = map[string]string{
@@ -198,6 +225,18 @@ var stringTable = map[string]string{
 	keyActionChallenge:            "the portal wants a browser challenge; this is a kill criterion — stop",
 
 	keyClock: "15:04:05Z",
+
+	keyWatchTop:        "┌─ keryx %s nous portal · free tier ─┐",
+	keyWatchBottom:     "└%s┘",
+	keyWatchRow:        "│ %s │",
+	keyWatchRowState:   "%s  %s",
+	keyWatchRowAccess:  "access       %s",
+	keyWatchRowCred:    "credential   %s",
+	keyWatchRowJournal: "journal      %s",
+	keyWatchRowWitness: "witness      %s",
+	keyWatchRowAction:  "action       %s",
+	keyWatchIndent:     "             ",
+	keyWatchFooter:     "read-only status snapshot · no refresh",
 
 	keySignInTitleWaiting: "keryx · Approve in browser",
 	keySignInTitleSuccess: "keryx · Approved",
