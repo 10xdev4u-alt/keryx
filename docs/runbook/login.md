@@ -114,7 +114,10 @@ jq . "$state/credential-epoch"
 ```
 
 The epoch is one higher than the file it replaced, `agent_key_matches_access_token` is `true` (the
-query compares the two instead of printing the bearer), and `expires_at` is the JWT's own `exp`. The witness now names the new chain at the new epoch. That
+query compares the two instead of printing the bearer), and `expires_at` is the JWT's own `exp`. The
+authority also carries a newly minted `credential_chain`, so a 401 already in flight for the replaced
+login is forwarded untouched instead of retrying the old request under this login or redeeming its
+refresh token. The witness now names the new chain at the new epoch. That
 replacement is what makes this page's first row true for `epoch_regressed`: without it, a login over
 a restored file would store an epoch below the witness and every later refresh would refuse it.
 

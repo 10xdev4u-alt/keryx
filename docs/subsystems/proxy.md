@@ -59,16 +59,22 @@ arrives on the right address; only the name in `Host` says who asked.
 
 ## 401
 
-A request is sent at most twice. On a 401 the proxy asks the credential for a token newer than the one
-the portal refused, and retries the same request once if it gets a different one. The credential
-decides whether a peer already rotated the token (nothing is redeemed) or a refresh is needed; the
-proxy cannot tell the cases apart, which is the point.
+A request is sent at most twice. `AccessToken` returns a `Token`: the bearer value and an opaque chain
+identity. On a 401 the proxy passes that failed handle to `TokenRotator.Refresh`, and retries the
+same request once only if it gets a different token from the same login chain. The credential decides
+whether a peer already rotated the same chain (nothing is redeemed) or a refresh is needed; a login
+that replaced the grant in the meantime is not an answer to the old 401, and the credential refuses
+with `ErrChainReplaced` (or `ErrChainUnknown` when a legacy marker cannot prove the chain). The proxy
+also refuses a returned handle whose chain differs from a known failed chain or is missing when the
+failed handle named a chain; when both chains are empty (legacy fixtures) it still retries a rotated
+token.
 
-If the credential returns the same token, no token, an error, or the retry is refused again, the
-portal's answer goes to the client unchanged. The first 401 body is closed without being read, and
-only when a retry is actually sent, because the retried answer replaces it. Reading it first would
-hand a portal that stalls its body the power to hang the retry; the cost is one connection not reused.
-A read-only token source leaves `Config.Rotator` nil and the 401 is forwarded as-is.
+If the credential returns the same token, no token, an error, a different chain, or the retry is
+refused again, the portal's answer goes to the client unchanged. The first 401 body is closed without
+being read, and only when a retry is actually sent, because the retried answer replaces it. Reading it
+first would hand a portal that stalls its body the power to hang the retry; the cost is one
+connection not reused. A read-only token source leaves `Config.Rotator` nil and the 401 is forwarded
+as-is.
 
 ## Streaming
 
@@ -108,8 +114,11 @@ detects that and appends the frame **only** on a clean EOF with no `[DONE]` seen
 - 50 concurrent 401s produce exactly one POST; the rest adopt and retry.
 - A stream that ends cleanly before `[DONE]` gets exactly one appended frame; a complete stream, and a
   cut stream (which reaches the client as a broken connection), get none.
-- A 401 is retried exactly once; a 401 whose token a peer already replaced is retried with the peer's
-  token (the credential decides that; cred's tests pin it); a refused retry goes to the client
-  unchanged.
+- A 401 is retried exactly once; a 401 whose token a peer already replaced on the same chain is
+  retried with the peer's token (the credential decides that; cred's tests pin it); a refused retry
+  goes to the client unchanged.
+- The failed chain identity reaches `TokenRotator.Refresh` with the token; a returned token from a
+  different or missing chain is not retried, and a login replacing the grant between token read and
+  Refresh ends in the original 401 with zero retries and zero POSTs.
 - A response body never appears in a log, a UI event, or an error.
 - `-race` clean with a refresh crossing a live stream.

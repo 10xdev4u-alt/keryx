@@ -39,26 +39,39 @@ var routes = map[string]string{
 	"/v1/models":           http.MethodGet,
 }
 
+// Token is one credential the proxy may present upstream: the bearer value and
+// the opaque identity of the login chain it came from. Chain is never parsed or
+// interpreted here; it rides along from AccessTokens to TokenRotator so the
+// credential can refuse a token minted by a different login.
+type Token struct {
+	Value string
+	Chain string
+}
+
 // AccessTokens is the proxy's entire view of the credential: the access token
-// to present upstream, and nothing else. The daemon supplies the reader; a
-// status surface must never be able to satisfy this interface.
+// to present upstream, plus the opaque chain identity to carry back on a 401,
+// and nothing else. The daemon supplies the reader; a status surface must never
+// be able to satisfy this interface.
 type AccessTokens interface {
-	AccessToken(ctx context.Context) (string, error)
+	AccessToken(ctx context.Context) (Token, error)
 }
 
 // TokenRotator is the recovery half of the credential. It is separate from
 // AccessTokens so a read-only source is still a complete token source: the
 // proxy then forwards a 401 instead of pretending it can fix one.
 type TokenRotator interface {
-	// Refresh returns a token to retry with after failed was refused. When
-	// another process already replaced that token, it returns the current one
-	// without redeeming anything; that decision belongs to the credential, and
-	// the proxy cannot tell the two cases apart — which is the point.
+	// Refresh returns a token to retry with after failed was refused. The
+	// failed handle includes its opaque chain identity: a token from a
+	// different login is never an answer to that 401, and a chain replacement
+	// is an error. When another process already rotated the same chain, it
+	// returns the current token without redeeming anything; that decision
+	// belongs to the credential, and the proxy cannot tell those cases apart —
+	// which is the point.
 	//
 	// The command passes the same credential to Tokens and Rotator, and the
 	// adapter asks for the 401 reason, never a forced rotation: force would
 	// redeem a token a peer already replaced.
-	Refresh(ctx context.Context, failed string) (string, error)
+	Refresh(ctx context.Context, failed Token) (Token, error)
 }
 
 // Config is everything the server needs. Client and Logger have defaults;
@@ -245,7 +258,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	token, err := s.tokens.AccessToken(r.Context())
-	if err != nil || token == "" {
+	if err != nil || token.Value == "" {
 		if r.Context().Err() != nil {
 			return
 		}
@@ -263,8 +276,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // by the model is not idempotent, and the one retry the plan allows is the 401
 // whose token a peer has already rotated, which needs the token's identity to
 // decide. That path is separate.
-func (s *Server) forward(w http.ResponseWriter, r *http.Request, body []byte, token string) {
-	upstream, err := s.upstreamRequest(r, body, token)
+func (s *Server) forward(w http.ResponseWriter, r *http.Request, body []byte, token Token) {
+	upstream, err := s.upstreamRequest(r, body, token.Value)
 	if err != nil {
 		s.logf("%s %s -> 502 build: %v", r.Method, r.URL.Path, err)
 		s.refuse(w, r, http.StatusBadGateway, "upstream_unavailable", "keryx could not build the upstream request")
@@ -321,7 +334,7 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, body []byte, to
 // refused, and sends the same request once more if it gets one. A refresh that
 // fails, or returns the same token, leaves the portal's 401 untouched: the
 // client learns the truth and a human runs `keryx login`.
-func (s *Server) retry401(w http.ResponseWriter, r *http.Request, body []byte, failed string, first *http.Response) *http.Response {
+func (s *Server) retry401(w http.ResponseWriter, r *http.Request, body []byte, failed Token, first *http.Response) *http.Response {
 	next, err := s.rotator.Refresh(r.Context(), failed)
 	if err != nil {
 		if r.Context().Err() != nil {
@@ -337,9 +350,16 @@ func (s *Server) retry401(w http.ResponseWriter, r *http.Request, body []byte, f
 	// A bearer token cannot carry surrounding whitespace, so a difference
 	// that is only whitespace is no difference: retrying would send the same
 	// value on the wire and spend a request on an answer already known.
-	next = strings.TrimSpace(next)
-	if next == "" || next == failed {
+	next.Value = strings.TrimSpace(next.Value)
+	if next.Value == "" || next.Value == failed.Value {
 		s.logf("%s %s -> 401, the credential has no newer token", r.Method, r.URL.Path)
+		return first
+	}
+	// A rotator must only answer with the chain the failed token came from.
+	// Check it here as well: when the identity was known on both sides, a
+	// mismatch is a different login and the refused answer goes back untouched.
+	if failed.Chain != "" && next.Chain != failed.Chain {
+		s.logf("%s %s -> 401, the credential chain changed; not retrying under another login", r.Method, r.URL.Path)
 		return first
 	}
 	// The first answer's body is the portal's explanation of a 401 that no
@@ -351,7 +371,7 @@ func (s *Server) retry401(w http.ResponseWriter, r *http.Request, body []byte, f
 	// reused on a path that should be rare.
 	first.Body.Close()
 
-	req, err := s.upstreamRequest(r, body, next)
+	req, err := s.upstreamRequest(r, body, next.Value)
 	if err != nil {
 		s.logf("%s %s -> 502 build after refresh: %v", r.Method, r.URL.Path, err)
 		s.refuse(w, r, http.StatusBadGateway, "upstream_unavailable", "keryx could not build the upstream request")

@@ -366,6 +366,14 @@ func StoreLogin(authPath, stateDir string, c Credential, wait time.Duration, now
 		if err != nil {
 			return err
 		}
+		// Every login is a new chain, even the repair of a witness for the same
+		// refresh token after a move aside: a 401 admitted under the old login
+		// must not be replayed under this one.
+		chainID, err := newChainID()
+		if err != nil {
+			return fmt.Errorf("generate credential chain id: %w", err)
+		}
+		c.ChainID = chainID
 		existing, err := Read(authPath)
 		switch {
 		case errors.Is(err, ErrAbsent):

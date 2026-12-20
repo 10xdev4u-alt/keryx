@@ -503,15 +503,15 @@ type diskCredential struct {
 	refreshes refreshes
 }
 
-func (d *diskCredential) AccessToken(context.Context) (string, error) {
+func (d *diskCredential) AccessToken(context.Context) (proxy.Token, error) {
 	c, err := cred.Read(d.authPath)
 	if err != nil {
-		return "", err
+		return proxy.Token{}, err
 	}
 	// A terminal refusal quarantines the grant: serving its token would invite
 	// a 401 and another POST of a token the portal already rejected.
 	if err := cred.CheckQuarantine(c, d.stateDir); err != nil {
-		return "", err
+		return proxy.Token{}, err
 	}
 	// An expired token normally buys a 401 and then a refresh. A journal that
 	// may describe an accepted POST forbids the refresh, and the runbook says
@@ -520,27 +520,29 @@ func (d *diskCredential) AccessToken(context.Context) (string, error) {
 	// running, and a latched flag would keep answering 503 afterwards.
 	if !c.ExpiresAt.After(d.now()) {
 		if err := d.journalForbidsRefresh(c); err != nil {
-			return "", err
+			return proxy.Token{}, err
 		}
 	}
-	return c.AccessToken, nil
+	return proxy.Token{Value: c.AccessToken, Chain: c.ChainID}, nil
 }
 
 // Refresh is the 401 half. It gives the refresher a context the client cannot
 // cancel: the POST may already have spent the token, and a disconnect between
 // the portal's write and ours turns a healthy rotation into an unknown journal.
 // The refresher has its own bounds (30 s lock wait, 75 s POST), so detaching
-// here does not create an unbounded goroutine.
-func (d *diskCredential) Refresh(ctx context.Context, failed string) (string, error) {
+// here does not create an unbounded goroutine. The failed handle's chain and
+// token both travel to cred.Refresh, so a login that replaced the grant while
+// the request was in flight is refused before anything can be POSTed.
+func (d *diskCredential) Refresh(ctx context.Context, failed proxy.Token) (proxy.Token, error) {
 	if !d.refreshes.enter() {
-		return "", errors.New("keryx is shutting down; no refresh was started")
+		return proxy.Token{}, errors.New("keryx is shutting down; no refresh was started")
 	}
 	defer d.refreshes.leave()
-	c, _, err := d.refresher.Refresh(context.WithoutCancel(ctx), cred.Why401, failed)
+	c, _, err := d.refresher.Refresh(context.WithoutCancel(ctx), cred.Why401, cred.TokenHandle{Token: failed.Value, ChainID: failed.Chain})
 	if err != nil {
-		return "", err
+		return proxy.Token{}, err
 	}
-	return c.AccessToken, nil
+	return proxy.Token{Value: c.AccessToken, Chain: c.ChainID}, nil
 }
 
 // errTickerClosed is returned by tickerRefresh when shutdown has closed the
@@ -629,7 +631,7 @@ func (d *diskCredential) tickerRefresh(ctx context.Context) error {
 		return errTickerClosed
 	}
 	defer d.refreshes.leave()
-	_, _, err := d.refresher.Refresh(context.WithoutCancel(ctx), cred.WhyTicker, "")
+	_, _, err := d.refresher.Refresh(context.WithoutCancel(ctx), cred.WhyTicker, cred.TokenHandle{})
 	return err
 }
 
