@@ -36,6 +36,10 @@ type Journal struct {
 	// response headers to read, so the classification of a 403/429 answer
 	// depends on the header being journaled with the answer.
 	Mitigated string `json:"mitigated,omitempty"`
+	// ChainID is the login chain this answer belongs to, written by this build
+	// so a partial apply can be validated without trusting a markerless witness.
+	// Older writers omit it; repair of a chainless witness requires it.
+	ChainID string `json:"credential_chain,omitempty"`
 }
 
 // ErrJournalCorrupt means a journal exists but cannot be trusted. It is not the

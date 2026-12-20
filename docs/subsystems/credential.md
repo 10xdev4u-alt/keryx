@@ -20,8 +20,8 @@ is the derivation.
 | `~/.hermes/auth.json.bak` | previous **valid** authority, renamed into place before each write | keryx, same write |
 | `~/.hermes/auth.lock` | the file Hermes also locks (`auth_path.with_suffix(".lock")`, `auth.py:729`); `flock(LOCK_EX)` held across the POST | keryx, Hermes |
 | `~/.hermes/auth.json` → `credential_pool.nous[0]` | **derived** row, re-seeded from the authority on every start | keryx best-effort |
-| `~/.local/state/keryx/refresh-inflight.json` | the journal: `phase: sent \| answered`, epoch, fingerprints, status, body, edge header | keryx, atomically |
-| `~/.local/state/keryx/credential-epoch` | the last epoch this process applied for one refresh-token chain (fingerprint), out of reach of an `auth.json` restore | keryx, atomically |
+| `~/.local/state/keryx/refresh-inflight.json` | the journal: `phase: sent \| answered`, epoch, fingerprints, status, body, edge header, `credential_chain` | keryx, atomically |
+| `~/.local/state/keryx/credential-epoch` | the last epoch this process applied for one refresh-token chain (fingerprint) and its `credential_chain` marker, out of reach of an `auth.json` restore | keryx, atomically |
 | `~/.local/state/keryx/credential-quarantine.json` | a terminal refusal for one refresh-token chain (fingerprint, epoch, closed-set reason, time); refuses POSTs until a new login | keryx, atomically; removed by login |
 | `~/.hermes/shared/nous_auth.json` | stale mirror. **Never read, never write.** Its one reader redeems what it reads | nobody |
 
@@ -47,18 +47,24 @@ either side with a changed token is `ErrChainUnknown` with the same refusal. Tha
 request admitted under login 1 from replaying, or spending a refresh token, under login 2 stored
 while it was in flight; a peer rotation of the same chain still matches and still adopts or redeems.
 
-The witness also carries `credential_chain` and must vouch for the authority's marker. An older
-keryx login preserves `providers.nous.credential_chain` (it does not know the field) while advancing
-the epoch and rewriting the witness for its new refresh token without a chain id, so the authority
-still looks same-chain. `verifyChainWitness` refuses every refresh with `ErrChainUnknown` when the
-authority has a chain id and a witness exists that neither names the same chain nor is an older
-pre-marker witness for a different refresh token (a Hermes rotation that did not touch the
-witness). A witness that names the current refresh token without a matching chain id is a legacy
-writer's record: ticker, force and 401 refreshes all refuse without POSTing or healing the witness
-until a login from this build writes both markers. A current login also writes the chain id into
-the witness, so the normal upgrade path stamps both files together. `Replay` demands the same vouch
-after `refuseRestore` and before resolving any journal, so boot refuses (serve exits 2) instead of
-repairing or applying a legacy binary's journal onto a chainless witness.
+The witness also carries `credential_chain` and must name the authority's chain. An older keryx
+login preserves `providers.nous.credential_chain` (it does not know the field) while advancing the
+epoch and rewriting the witness for its new refresh token without a chain id, so the authority still
+looks same-chain; a later peer rotation of that replacement grant does not touch the witness either.
+Fingerprint inequality therefore proves nothing: `verifyChainWitness` refuses with `ErrChainUnknown`
+when the authority has a chain id and a witness exists whose chain id is empty or different, with
+one validated exception. A current redeem writes `credential_chain` into both the sent and answered
+journal before the POST; when the authority write succeeds (epoch+1, with that chain id) but the
+witness write fails, the chainless witness sits at the journal's epoch with the same refresh-token
+fingerprint and an answered 200 journal carrying the matching chain id. `journalVouchesLegacyRepair`
+recognizes exactly that partial-apply shape and lets `resolveJournalLocked` repair the witness to the
+authority's chain and retire the journal without another POST (in both `Refresh` and `Replay`).
+Older writers do not write `credential_chain` into the journal, so their chainless witnesses stay
+refused; ticker, force and 401 refreshes refuse without POSTing or healing until a login from this
+build writes both markers. A current login also writes the chain id into the witness, so the normal
+upgrade path stamps both files together. `Replay` demands the same vouch after `refuseRestore` and
+before resolving any journal, so boot refuses (serve exits 2) instead of applying a legacy binary's
+journal onto a chainless witness.
 
 ## Atomic writes and the stale-temp sweep
 
@@ -375,9 +381,11 @@ stub.
 - A login replacing the grant between a token read and its 401 causes no retry and zero POSTs,
   fresh or near expiry; a peer rotation of the same chain still adopts and retries; a missing chain
   marker blocks a changed token and heals on a same-token refresh; a legacy login that preserved
-  the authority's chain marker but rewrote the witness without a chain id is refused without POST;
-  every rotation preserves the chain id and every `StoreLogin` mints a new one and writes it to both
-  authority and witness.
+  the authority's chain marker but rewrote the witness without a chain id is refused without POST,
+  even after a later peer rotation of the replacement grant; a validated partial-apply journal from
+  this build repairs the chainless witness and retires the journal without a POST, while a journal
+  without the chain field is refused; every rotation preserves the chain id and every `StoreLogin`
+  mints a new one and writes it to both authority and witness.
 
 ## Failure vocabulary
 

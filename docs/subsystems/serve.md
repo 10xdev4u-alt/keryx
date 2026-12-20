@@ -273,5 +273,9 @@ not burn the restart budget, which is why `RestartPreventExitStatus=2` exists in
   401 still retries with the peer's token and zero POSTs when the peer token is more than the 120 s
   freshness floor from expiry; inside the floor the credential may redeem the peer's refresh token
   instead (still same-chain). A legacy login that kept the chain marker while rewriting the witness
-  without a chain id is refused with `ErrChainUnknown`.
+  without a chain id is refused with `ErrChainUnknown`, including after a peer rotates that
+  replacement grant (fingerprint inequality is never evidence). The only chainless-witness repair
+  accepted is an answered 200 journal from this build carrying the matching chain id at the exact
+  partial-apply shape (chainless witness at the journal's epoch, authority at epoch+1), in both
+  `Refresh` and `Replay`.
 - `-race` clean while a server is starting, serving, and shutting down.

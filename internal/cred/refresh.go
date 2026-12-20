@@ -288,12 +288,14 @@ func checkFailedChain(why Why, failed TokenHandle, disk Credential) error {
 // not know the field, advances the epoch, and rewrites the witness for its new
 // refresh token without a chain id. The authority still carries the previous
 // chain id, so without this check a 401 from the previous login would look
-// same-chain and retry under the new grant. When the authority carries a chain
-// id and the witness exists, the witness must either name the same chain or be
-// an older pre-marker witness for a different refresh token (a peer rotation
-// Hermes wrote without touching the witness). A witness that names the current
-// refresh token without a matching chain id is a legacy writer's record:
-// refuse every refresh until a new login writes both markers.
+// same-chain and retry under the new grant. A peer rotation after such a login
+// does not touch the witness either, so fingerprint inequality alone proves
+// nothing: when the authority carries a chain id and a witness exists, the
+// witness must name the same chain. The single exception is a validated
+// partial apply: a chainless witness at the journal's epoch, with an answered
+// 200 journal carrying the authority's chain id at epoch-1, may be repaired by
+// resolveJournalLocked. That journal field is written only by this build, so an
+// older writer's markerless witness is still refused.
 func (r *Refresher) verifyChainWitness(c Credential) error {
 	if c.ChainID == "" {
 		return nil
@@ -308,11 +310,34 @@ func (r *Refresher) verifyChainWitness(c Credential) error {
 	if hw.ChainID == c.ChainID {
 		return nil
 	}
-	if hw.ChainID == "" && hw.Fingerprint != Fingerprint(c.RefreshToken) {
-		// Pre-marker witness, rotated by a peer that did not touch it.
+	if hw.ChainID == "" && r.journalVouchesLegacyRepair(c, hw) {
 		return nil
 	}
 	return fmt.Errorf("%w: the authority chain marker is not vouched by the witness (a pre-chain or different writer touched this credential); run keryx login with this build", ErrChainUnknown)
+}
+
+// journalVouchesLegacyRepair recognizes the one chainless-witness state this
+// build can repair without a new login: an authority whose chain id was minted
+// and written by a redeem at epoch+1, while the witness write failed and the
+// answered 200 journal at the previous epoch carries the same chain id and
+// refresh token. An older writer never writes credential_chain into the
+// journal, so the old-login/old-refresh states stay refused.
+func (r *Refresher) journalVouchesLegacyRepair(c Credential, hw highWater) bool {
+	j, ok, err := ReadJournal(r.journalPath())
+	if err != nil || !ok {
+		return false
+	}
+	if j.Phase != PhaseAnswered || j.Status != http.StatusOK || j.ChainID == "" {
+		return false
+	}
+	if j.ChainID != c.ChainID {
+		return false
+	}
+	fp := Fingerprint(c.RefreshToken)
+	if j.RefreshFingerprint != fp || hw.Fingerprint != fp {
+		return false
+	}
+	return hw.Epoch == j.Epoch && c.EpochSet && c.Epoch == j.Epoch+1
 }
 
 // Replay resolves a journal left by a crash at boot. It never POSTs.
@@ -433,12 +458,13 @@ func (r *Refresher) resolveJournalLocked(disk Credential, atBoot bool) (Credenti
 		// The authority already carries the answer, but its witness write may
 		// have failed after the authority was renamed (recordHighWater runs
 		// after Write). Repair the witness before retiring the journal; if the
-		// repair fails, keep the record so a later replay can finish it.
+		// repair fails, keep the record so a later replay can finish it. Only a
+		// journal that names the authority's chain may add a chain marker;
+		// legacy journals repair the epoch without laundering a chainless
+		// witness into a chain voucher.
 		if j.Status == http.StatusOK {
-			// Repairing an epoch is not evidence of a chain: never attach a
-			// chain marker here, or Replay could launder a legacy writer's
-			// chainless witness into one that vouches for the authority.
-			if err := r.recordHighWater(disk, false); err != nil {
+			healChain := j.ChainID != "" && disk.ChainID != "" && j.ChainID == disk.ChainID
+			if err := r.recordHighWater(disk, healChain); err != nil {
 				return Credential{}, "", false, fmt.Errorf("repair witness before retiring applied journal: %w", err)
 			}
 		}
@@ -475,7 +501,14 @@ func (r *Refresher) resolveJournalLocked(disk Credential, atBoot bool) (Credenti
 	if answeredAt.IsZero() {
 		answeredAt = r.now()
 	}
-	next, err := parseTokenResponse([]byte(j.Body), disk, answeredAt)
+	base := disk
+	if j.ChainID != "" {
+		if disk.ChainID != "" && j.ChainID != disk.ChainID {
+			return Credential{}, "", false, fmt.Errorf("%w: the journal names another login chain than the authority", ErrChainUnknown)
+		}
+		base.ChainID = j.ChainID
+	}
+	next, err := parseTokenResponse([]byte(j.Body), base, answeredAt)
 	if err != nil {
 		return Credential{}, "", false, err
 	}
@@ -506,12 +539,25 @@ func (r *Refresher) redeem(ctx context.Context, c Credential) (Credential, error
 		// before the journal, so nothing leaves this process.
 		return Credential{}, fmt.Errorf("%w: the credential is at epoch %d", ErrEpochExhausted, c.Epoch)
 	}
+	// Mint the chain id before the answer journal exists when this legacy
+	// authority has none yet: the journal carries it so a partial apply (the
+	// authority write succeeds, the witness write fails) can be validated and
+	// repaired later without trusting a markerless witness.
+	chainID := c.ChainID
+	if chainID == "" {
+		id, err := newChainID()
+		if err != nil {
+			return Credential{}, fmt.Errorf("generate credential chain id: %w", err)
+		}
+		chainID = id
+	}
 	drillPause(PauseBeforeSentJournal, r.journalPath())
 	if err := WriteJournal(r.journalPath(), Journal{
 		Phase:              PhaseSent,
 		Epoch:              c.Epoch,
 		SentAt:             r.now(),
 		RefreshFingerprint: Fingerprint(c.RefreshToken),
+		ChainID:            chainID,
 	}); err != nil {
 		// Nothing was POSTed and nothing can have rotated, so this is a plain
 		// retry, not an unknown outcome. If the rename itself landed, the next
@@ -543,6 +589,7 @@ func (r *Refresher) redeem(ctx context.Context, c Credential) (Credential, error
 		Status:             status,
 		Body:               clipStatus(status, string(body)),
 		Mitigated:          header.Get("x-vercel-mitigated"),
+		ChainID:            chainID,
 	}
 	journalErr := WriteJournal(r.journalPath(), answer)
 	if status == http.StatusOK && journalErr == nil {
@@ -581,7 +628,9 @@ func (r *Refresher) redeem(ctx context.Context, c Credential) (Credential, error
 
 	// A 200 is applied from memory even if its journal is not durable: the
 	// answer is the only copy of the rotated token, and we are holding it.
-	next, perr := parseTokenResponse(body, c, answeredAt)
+	applyBase := c
+	applyBase.ChainID = chainID
+	next, perr := parseTokenResponse(body, applyBase, answeredAt)
 	if perr != nil {
 		return Credential{}, perr
 	}

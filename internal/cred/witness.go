@@ -82,24 +82,31 @@ func ReadWitness(stateDir string) (Witness, bool, error) {
 // raised; a re-login's first apply must not be refused by the old chain's.
 func (r *Refresher) recordHighWater(c Credential, healChain bool) error {
 	fp := Fingerprint(c.RefreshToken)
-	next := highWater{Epoch: c.Epoch, Fingerprint: fp, ChainID: c.ChainID}
+	outChain := c.ChainID
+	if !healChain {
+		// A repair may preserve the chain marker the witness already carries,
+		// but it must never add one: without an existing witness it stays
+		// chainless, and an existing chain id is copied below.
+		outChain = ""
+	}
+	next := highWater{Epoch: c.Epoch, Fingerprint: fp, ChainID: outChain}
 	if data, err := os.ReadFile(r.highWaterPath()); err == nil {
 		var hw highWater
 		if err := json.Unmarshal(data, &hw); err != nil {
 			return fmt.Errorf("high-water epoch is not JSON: %v", err)
 		}
+		if !healChain {
+			next.ChainID = hw.ChainID
+		}
 		// Same chain: only move forward. A different chain, including a legacy
 		// file written before fingerprints existed, replaces the witness. A
 		// same-chain witness written before chain markers is healed with the
-		// higher epoch and the chain marker only when healChain is true: the
-		// Replay repair path passes false so evidence of an epoch cannot
-		// launder a legacy writer's chainless witness into a chain voucher.
+		// higher epoch and the chain marker only when healChain is true; a
+		// witness that already names another chain is never overwritten here.
 		if hw.Fingerprint == fp && hw.Epoch >= c.Epoch {
 			if c.ChainID == "" || hw.ChainID == c.ChainID {
 				return nil
 			}
-			// Only a chainless, pre-marker witness is healed; a witness that
-			// already names another chain is never overwritten here.
 			if hw.ChainID != "" || !healChain {
 				return nil
 			}
