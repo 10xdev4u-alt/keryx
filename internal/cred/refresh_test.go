@@ -780,8 +780,10 @@ func TestFailureClassification(t *testing.T) {
 			if string(after) != string(before) {
 				t.Fatal("a failed refresh changed the authority")
 			}
-			// The classification is what survives, not the journal: keeping an
-			// answered rejection would outlive the sign-in that fixed it.
+			// The classification is what survives, not the journal, for every
+			// row here: a terminal or retryable rejection unlinks so it cannot
+			// outlive the sign-in that fixed it. A challenge row is different:
+			// it keeps the journal as CHALLENGE (TestChallenge428IsDurableAndNotRetryable).
 			if _, ok, err := ReadJournal(filepath.Join(dir, "state", "refresh-inflight.json")); ok || err != nil {
 				t.Fatalf("journal ok=%v err=%v, want it removed after classification", ok, err)
 			}
