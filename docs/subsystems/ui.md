@@ -119,7 +119,7 @@ external fonts, images, resource links or other scripts, and no inline event-han
 CSS provides light/dark from `prefers-color-scheme`, disables the card animation under
 `prefers-reduced-motion`, allows long codes to wrap (`overflow-wrap:anywhere;word-break:break-word`)
 and keeps short hyphenated words whole in `<span class="nb">`. The rendered documents are 38–54
-lines, under ADR 0006's 63-line ceiling borrowed from magpie's `signinpage.go`.
+lines, under the 63-line ceiling borrowed from magpie's `signinpage.go` (issue #17).
 
 Safety: every dynamic value is collapsed to one line and HTML-escaped for its text or attribute
 context. `PortalURL` becomes an `href` only for an `http`/`https` URL with no whitespace or control

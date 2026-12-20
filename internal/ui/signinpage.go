@@ -9,7 +9,7 @@
 // is text.
 //
 // The rendered waiting document is 54 lines including its 21-line inline CSS and
-// one 7-line copy-handler script, under the 63-line ceiling borrowed from
+// one 9-line copy-handler script, under the 63-line ceiling borrowed from
 // magpie's internal/signinpage/signinpage.go. The scaffold lives in strings.go so
 // this file stays small and the literal scanner sees no inline copy.
 package ui

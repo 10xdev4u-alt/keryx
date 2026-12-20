@@ -164,6 +164,8 @@ func TestSignInWaitingOptionalFields(t *testing.T) {
 func TestSignInPortalURLSchemePolicy(t *testing.T) {
 	for _, raw := range []string{
 		"javascript:alert(1)",
+		"javascript://portal.example/device",
+		"ftp://portal.example/device",
 		"data:text/html,<script>alert(1)</script>",
 		"//portal.example/device",
 		"https://portal.example/device with space",
@@ -194,6 +196,43 @@ func TestSignInPortalURLSchemePolicy(t *testing.T) {
 	got := RenderSignIn(loopback)
 	if !strings.Contains(got, `<a href="http://127.0.0.1:4321/device?user_code=ABCD-EFGH" rel="noreferrer">127.0.0.1:4321</a>`) {
 		t.Errorf("http loopback drill URL did not render as a link:\n%s", got)
+	}
+}
+
+func TestSignInHostTextEscapesAndUnknownStateRendersWaiting(t *testing.T) {
+	// A rejected URL (non-http scheme) with an explicit hostile host takes the
+	// host-as-plain-text branch, which must escape markup as strictly as link.
+	view := waitingView()
+	view.PortalURL = "ftp://portal.example/device"
+	view.PortalHost = `x <img src=x onerror=alert(1)>`
+	got := RenderSignIn(view)
+	if strings.Contains(got, "<img") {
+		t.Errorf("host-as-text branch did not escape markup:\n%s", got)
+	}
+	if !strings.Contains(got, `<p class="host"><span>x &lt;img src=x onerror=alert(1)&gt;</span></p>`) {
+		t.Errorf("host-as-text branch missing escaped span:\n%s", got)
+	}
+
+	// Any unhandled SignInState is treated as waiting, including the copy
+	// script; the switch on state must not fall through to success/failure.
+	unknown := waitingView()
+	unknown.State = SignInState(99)
+	got = RenderSignIn(unknown)
+	for _, want := range []string{
+		`<title>keryx · Approve in browser</title>`,
+		`<h1>Approve in browser</h1>`,
+		`>ABCD-EFGH</div>`,
+		`id="copy"`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("unknown state did not render waiting copy %q:\n%s", want, got)
+		}
+	}
+	if strings.Count(got, "<script") != 1 {
+		t.Errorf("unknown state script count = %d, want 1 copy handler:\n%s", strings.Count(got, "<script"), got)
+	}
+	if strings.Contains(got, "Approved. keryx") || strings.Contains(got, "Sign-in failed") {
+		t.Errorf("unknown state rendered success/failure copy:\n%s", got)
 	}
 }
 
@@ -334,6 +373,25 @@ func TestSignInLongCodesWrapAndShortHyphensStayWhole(t *testing.T) {
 	}
 	if strings.Contains(got, `<span class="nb">`+longHyphen+`</span>`) {
 		t.Errorf("long hyphenated token was marked nowrap:\n%s", got)
+	}
+
+	// The nowrap cap is 20 runes: 20 stays whole, 21 is left to wrap; leading
+	// or trailing hyphens are not words to keep whole.
+	atCap := "abcdefghij-abcd-efgh"
+	overCap := "abcdefghijk-abcd-efgh"
+	edgeHyphen := "-edge-"
+	got = RenderSignIn(SignInView{
+		State:          SignInFailure,
+		FailureMessage: atCap + " " + overCap + " " + edgeHyphen,
+	})
+	if !strings.Contains(got, `<span class="nb">`+atCap+`</span>`) {
+		t.Errorf("20-rune hyphenated word was not kept whole:\n%s", got)
+	}
+	if strings.Contains(got, `<span class="nb">`+overCap+`</span>`) {
+		t.Errorf("21-rune hyphenated word was marked nowrap:\n%s", got)
+	}
+	if strings.Contains(got, `<span class="nb">`+edgeHyphen+`</span>`) {
+		t.Errorf("edge-hyphen token was marked nowrap:\n%s", got)
 	}
 }
 
