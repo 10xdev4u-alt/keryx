@@ -87,6 +87,19 @@ an exclusive lock, so the lock-contention codes do not apply. ADR 0008 records h
 the status examples and exit-code mapping in the historical plan (`docs/plan/PLAN.md`,
 `docs/plan/UI.md`).
 
+`GET /health` is the narrower readiness question built on the same snapshot: `cred.ReadHealth`
+keeps the stable `StatusSnapshot` when one can be read and, only on `state_changing` (auth.lock
+held by this daemon's ticker or a peer), falls back to the serving path's read-only readiness check
+(parsable authority, quarantine check, unexpired access token). The proxy's `/health` therefore
+answers `200` with `state: "UNKNOWN", reason: "state_changing", journal_phase: "unknown"` while an
+unexpired token can still serve, instead of a false `503` during the ticker's own refresh; `status`
+stays conservative and can still print `UNKNOWN state_changing` for that moment. `/health` also
+answers `200` for `journal_sent`/`journal_possibly_spent` only while the snapshot's access token is
+unexpired, and `503` for every human-required state. The schema and mapping are in
+[`docs/runbook/unit.md`](../runbook/unit.md#health-contract) and
+[ADR 0011](../adr/0011-health-and-unit-watchdog.md). The healthcheck script treats status exit `2`
+as human-required and does not restart the daemon.
+
 ## Watch rendering
 
 `internal/ui/watch.go` renders one 80×24 frame from the same `cred.StatusSnapshot` through pure
@@ -108,7 +121,7 @@ alternate-screen loop is a follow-up (the command remains a usage stub).
 
 | Rule | Enforcement |
 |---|---|
-| No surface may refresh | `TestStatusImportsNoRefresh`: it runs the guard and scans `<internal/ui>`, `internal/cred/status.go`, the `status_lock*.go` files and `cmd/keryx/status.go` for network, refresh and write imports/calls and for `oauth/token` |
+| No surface may refresh | `TestStatusImportsNoRefresh`: it runs the guard and scans `<internal/ui>`, `internal/cred/status.go`, `internal/cred/health.go`, the `status_lock*.go` files and `cmd/keryx/status.go` for network, refresh and write imports/calls and for `oauth/token` |
 | No body, prompt, token, or header in a UI string | the snapshot struct has no `[]byte` or arbitrary-string field; only counts, durations, enums; `TestStatusSnapshotHasNoRawStringsOrBytes` checks the struct and a fixture with tokens |
 | Every visible string is a key in `ui/strings.go` | `TestEveryUIVisibleStringIsAKey` parses the UI sources and fails on an unknown literal |
 | Color is never the only signal | no ANSI escape in the status text; golden renders run with `NO_COLOR=1`; watch color frame strips to the NO_COLOR frame with only `●`→`*` |

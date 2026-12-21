@@ -331,6 +331,7 @@ func serve(ctx context.Context, opt serveOptions) int {
 		Addr:     addr,
 		Tokens:   source,
 		Rotator:  source,
+		Health:   source.Health,
 		Logger:   logger,
 	}
 	if opt.drill {

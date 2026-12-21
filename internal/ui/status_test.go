@@ -418,6 +418,7 @@ func TestStatusImportsNoRefresh(t *testing.T) {
 		{path: "strings.go"},
 		{path: "status.go"},
 		{path: filepath.Join("..", "cred", "status.go"), readOnly: true},
+		{path: filepath.Join("..", "cred", "health.go"), readOnly: true},
 		{path: filepath.Join("..", "cred", "status_lock.go"), readOnly: true},
 		{path: filepath.Join("..", "cred", "status_lock_unix.go"), readOnly: true},
 		{path: filepath.Join("..", "cred", "status_lock_stub.go"), readOnly: true},

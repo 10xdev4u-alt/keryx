@@ -2,7 +2,7 @@ GO      ?= go
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo 0.1.0-dev)
 LDFLAGS := -s -w -X main.version=$(VERSION)
 
-.PHONY: check fmt vet tidy test race build drill nix-check clean
+.PHONY: check fmt vet tidy test race build drill login-e2e unit-check nix-check clean
 
 # The one command a reviewer needs before approving.
 check: fmt vet tidy test race
@@ -39,6 +39,13 @@ drill:
 # binary, not the package.
 login-e2e:
 	@GO='$(GO)' bash scripts/login-e2e.sh
+
+# Verifies the shipped systemd user units with systemd-analyze. It is separate
+# from `check` because a CI runner may not have systemd-analyze installed; the
+# Go tests pin the unit directives and the healthcheck script's behaviour
+# without it.
+unit-check:
+	@bash scripts/unit-check.sh
 
 # Proves the flake still builds the binary this repository ships.
 nix-check:

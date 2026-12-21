@@ -1,0 +1,29 @@
+[Unit]
+Description=keryx credential owner and OpenAI-compatible proxy
+Documentation=https://github.com/10xdev4u-alt/keryx/blob/main/docs/runbook/unit.md
+# No Requires/BindsTo/OnFailure on the health units here: a failed /health
+# check must never stop or disable the timer that restarts this daemon.
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/keryx serve
+# Exit 2 is "a human must look" (absent/unreadable authority, quarantine,
+# regression, challenge, corrupt journal). RestartPreventExitStatus keeps a
+# restart loop from burning the budget and hiding that state; exits 3 and 5
+# (already running/port busy, lock contended) still restart after 5 s.
+Restart=on-failure
+RestartSec=5
+RestartPreventExitStatus=2
+# Sandbox: the daemon needs loopback sockets, reads ~/.hermes/auth.json and
+# writes only ~/.hermes (atomic temp beside auth.json) and its own state dir.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+# Directories, not files: Write renames a temp file beside the target and the
+# journal/witness/quarantine live in the state directory. Both directories must
+# exist before start (no "-" prefix); keryx login or the runbook creates them.
+ReadWritePaths=%h/.hermes %h/.local/state/keryx
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=default.target

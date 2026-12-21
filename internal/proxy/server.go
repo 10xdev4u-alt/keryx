@@ -2,10 +2,11 @@
 // OpenAI-compatible endpoint.
 //
 // The shape is deliberately not a generic reverse proxy. Only four routes are
-// forwarded, and only after the request proves it was addressed to this
-// machine: a proxy that forwards what it cannot authenticate is how the
-// credential ends up in someone else's request. Everything the gate refuses is
-// answered locally, so a refused request never becomes upstream traffic.
+// forwarded (GET /health is answered locally from an injected disk-only check),
+// and forwarded requests must first prove they were addressed to this machine:
+// a proxy that forwards what it cannot authenticate is how the credential ends
+// up in someone else's request. Everything the gate refuses is answered
+// locally, so a refused request never becomes upstream traffic.
 package proxy
 
 import (
@@ -29,14 +30,16 @@ import (
 // make the process swap while holding the credential.
 const maxBody = 10 << 20
 
-// routes is the whole forwarding surface, path to the one method it answers.
-// Wrong method and unknown path are the same answer on purpose: a 405 would
-// describe which methods exist to a caller that has no business knowing.
+// routes is the whole request surface, path to the one method it answers.
+// Four routes are forwarded upstream; GET /health is answered locally. Wrong
+// method and unknown path are the same answer on purpose: a 405 would describe
+// which methods exist to a caller that has no business knowing.
 var routes = map[string]string{
 	"/v1/chat/completions": http.MethodPost,
 	"/v1/completions":      http.MethodPost,
 	"/v1/embeddings":       http.MethodPost,
 	"/v1/models":           http.MethodGet,
+	"/health":              http.MethodGet,
 }
 
 // Token is one credential the proxy may present upstream: the bearer value and
@@ -89,6 +92,11 @@ type Config struct {
 	// client as the portal sent it, because a read-only credential cannot fix
 	// one.
 	Rotator TokenRotator
+	// Health backs GET /health. It must be disk-only: no network, no refresh,
+	// no writes and no lock-file creation. Default: nil, which makes /health
+	// answer 503 with closed UNKNOWN/unknown fields, failing closed rather than
+	// reporting a missing check as healthy.
+	Health HealthFunc
 	// Client is the upstream client. Default: NewClient. A drill must pass
 	// NewDrillClient, or an exported HTTP proxy can receive the stub's traffic.
 	Client *http.Client
@@ -103,6 +111,7 @@ type Server struct {
 	port     string
 	tokens   AccessTokens
 	rotator  TokenRotator
+	health   HealthFunc
 	client   *http.Client
 	logger   *log.Logger
 }
@@ -155,6 +164,7 @@ func New(cfg Config) (*Server, error) {
 		port:     port,
 		tokens:   cfg.Tokens,
 		rotator:  cfg.Rotator,
+		health:   cfg.Health,
 		client:   client,
 		logger:   logger,
 	}, nil
@@ -239,7 +249,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	want, ok := routes[r.URL.Path]
 	if !ok || r.Method != want {
 		s.refuse(w, r, http.StatusNotFound, "not_found",
-			"keryx forwards four OpenAI routes; see docs/subsystems/proxy.md")
+			"keryx forwards four OpenAI routes and answers GET /health; see docs/subsystems/proxy.md")
 		return
 	}
 	if err := checkOrigin(r); err != nil {
@@ -255,6 +265,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	body, status, code, err := readBody(w, r)
 	if err != nil {
 		s.refuse(w, r, status, code, err.Error())
+		return
+	}
+	// /health is answered from the injected disk-only checker after the same
+	// Host, route, Origin, Sec-Fetch-Site and body gates as every other route.
+	// It never reads the token source, calls the rotator or reaches upstream.
+	if r.URL.Path == "/health" {
+		s.serveHealth(w, r)
 		return
 	}
 	token, err := s.tokens.AccessToken(r.Context())

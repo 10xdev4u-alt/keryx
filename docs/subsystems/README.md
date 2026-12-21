@@ -8,7 +8,7 @@ They are short on purpose: a reference that duplicates the plan rots faster than
 | Credential store, refresh, journal, login | [credential.md](credential.md) | `internal/cred/` |
 | Daemon: boot order, owner claim, exit codes | [serve.md](serve.md) | `cmd/keryx/serve.go`, `internal/owner/` |
 | HTTP proxy: gating, streaming, retry, shim | [proxy.md](proxy.md) | `internal/proxy/` |
-| `status`, `watch`, sign-in page, `/health` | [ui.md](ui.md) | `internal/ui/`, `internal/cred/status.go` |
+| `status`, `watch`, sign-in page, `/health` | [ui.md](ui.md) | `internal/ui/`, `internal/cred/status.go`, `internal/cred/health.go`, `internal/proxy/health.go` |
 | Stub portal for the drills and login tests | [drill.md](drill.md) | `internal/drill/` |
 
 Reviewing a change: read this page, then the linked source. If they disagree, the source wins and

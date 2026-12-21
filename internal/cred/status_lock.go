@@ -11,11 +11,13 @@
 // started; the caller re-checks that it is still absent after reading to catch a
 // writer that started mid-read.
 //
-// In-process callers that already hold auth.lock (for example a future /health
-// path invoked while this daemon's own ticker holds the exclusive lock during a
-// POST) must not call ReadStatus: the shared flock would report state_changing
-// against this process's own lock. Such a path has to distinguish its own lock
-// from a peer's before adopting ReadStatus.
+// A writer in this process also holds auth.lock exclusively, so ReadStatus
+// reports state_changing against this process's own lock, exactly as it does
+// for a peer. ReadStatus keeps that conservative answer for status/watch/UI.
+// The one in-process readiness reader, /health, uses ReadHealth (health.go)
+// instead: it keeps ReadStatus's stable snapshot when available and falls back
+// to the serving path's lock-free readiness check only on state_changing, so a
+// ticker refresh holding the lock is not reported as a false 503.
 package cred
 
 import "errors"

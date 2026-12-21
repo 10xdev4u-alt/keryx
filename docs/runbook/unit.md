@@ -1,0 +1,204 @@
+# Run keryx under systemd user units
+
+This page covers the repository-side unit artifacts: the sandboxed `keryx.service`,
+the five-minute `keryx-health.timer`, the `keryx-health.service` oneshot, and
+`scripts/keryx-healthcheck.sh`. Installing them, stopping Hermes, moving OpenCode to 8686 and
+removing the old `ss`-based watchdog are **human cutover steps** (PLAN.md §10). Nothing in this
+repository installs, enables, stops or edits a unit on the host.
+
+## Shipped files and installed paths
+
+| Repo file | Installed path | Role |
+|---|---|---|
+| `contrib/systemd/keryx.service` | `~/.config/systemd/user/keryx.service` | sandboxed daemon on `127.0.0.1:8686` |
+| `contrib/systemd/keryx-health.service` | `~/.config/systemd/user/keryx-health.service` | oneshot health check |
+| `contrib/systemd/keryx-health.timer` | `~/.config/systemd/user/keryx-health.timer` | every 5 minutes |
+| `scripts/keryx-healthcheck.sh` | `~/.local/bin/keryx-healthcheck.sh` | `/health`, then `keryx status --json` and `systemctl --user` |
+| built binary | `~/.local/bin/keryx` | `keryx serve`, `keryx status --json` |
+
+The units name `%h/.local/bin/keryx` and `%h/.local/bin/keryx-healthcheck.sh`; the script resolves
+`$HOME/.local/bin/keryx` by default (override with `KERYX_BIN`) and checks
+`http://127.0.0.1:8686/health` (override with `KERYX_HEALTH_URL` if `--addr` was changed, and keep
+the health service in step).
+
+## Install, enable and verify (human)
+
+```sh
+make check && make unit-check          # repo-side verification first
+make build
+install -Dm755 dist/keryx ~/.local/bin/keryx
+install -Dm755 scripts/keryx-healthcheck.sh ~/.local/bin/keryx-healthcheck.sh
+install -Dm644 contrib/systemd/keryx.service ~/.config/systemd/user/keryx.service
+install -Dm644 contrib/systemd/keryx-health.service ~/.config/systemd/user/keryx-health.service
+install -Dm644 contrib/systemd/keryx-health.timer ~/.config/systemd/user/keryx-health.timer
+# ReadWritePaths lists directories without a "-" prefix: both must exist before
+# the first start or the mount namespace setup fails. `keryx login` creates
+# them; create them here on a fresh host.
+mkdir -p ~/.hermes ~/.local/state/keryx
+systemctl --user daemon-reload
+systemctl --user enable --now keryx.service keryx-health.timer
+```
+
+Do not start `keryx-health.timer` before the binary and script are installed. Verify without
+touching a live credential first if the machine is still on Hermes (PLAN.md §10 step 1-2).
+
+```sh
+systemctl --user status keryx.service keryx-health.timer
+systemctl --user list-timers keryx-health.timer
+systemctl --user start keryx-health.service    # one check now
+journalctl --user -u keryx.service -u keryx-health.service -n 50 --no-pager
+curl -sS --noproxy '*' http://127.0.0.1:8686/health
+keryx status --json
+```
+
+`make unit-check` runs `systemd-analyze verify` on the three shipped unit files against a throwaway
+`HOME` with placeholder executables at the documented install paths, so it never needs (or writes)
+the real `~/.local/bin`. `unit-check` is deliberately not part of `make check`: a CI runner may not
+have `systemd-analyze`; the Go tests pin the unit directives and healthcheck decisions without it.
+
+## Sandbox rationale (`keryx.service`)
+
+| Setting | Why |
+|---|---|
+| `NoNewPrivileges=yes` | the daemon needs no privilege escalation |
+| `PrivateTmp=yes` | no shared `/tmp`; nothing in keryx uses it for state |
+| `ProtectSystem=strict` | the whole filesystem is read-only to the daemon except the two paths below |
+| `ReadWritePaths=%h/.hermes %h/.local/state/keryx` | **directories, not files**: `Write` creates a temp file beside `auth.json` and `rename`s it, and the journal, witness and quarantine live in the state dir; a file entry would make every refresh `EROFS` |
+| `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX` | loopback listeners/outbound HTTPS and the local sockets only |
+
+Restart policy: `Restart=on-failure`, `RestartSec=5`, `RestartPreventExitStatus=2`. Exit 5 (lock
+contended at boot / listener failure) and exit 3 (already running or port busy) restart after five
+seconds. Exit 2 (absent or unreadable authority, unreadable witness or quarantine, quarantine,
+regression, challenge, corrupt journal) is a human decision: it must not burn the restart budget or
+hide itself in a restart loop. The healthcheck script also refuses to restart on a status exit 2.
+
+## `/health` contract
+
+`GET /health` is answered locally by the proxy (`internal/proxy/health.go`) through an injected
+disk-only checker (`Config.Health`), wired in `cmd/keryx/serve.go` to `cred.ReadHealth`. The
+handler is gated like every other route: Host must be a loopback name on the bound port, the method
+must be `GET` (anything else is the same `404 not_found` as an unknown path), `Origin` must match
+the `Host` authority over `http`, `Sec-Fetch-Site` must be absent/`none`/`same-origin`, and the
+shared 10 MB body cap applies. It never calls `AccessToken`, the rotator or the upstream client.
+
+Response headers: `Content-Type: application/json`, `Cache-Control: no-store`. HTTP `200` only
+when `ok` is `true`; `503` otherwise. The body is one small closed-field object:
+
+```json
+{"ok":true,"state":"OK","journal_phase":"none","checked_at":"2026-12-21T12:00:00Z"}
+```
+
+| Field | Type | Values |
+|---|---|---|
+| `ok` | bool | `true` only when the daemon can serve; the `200`/`503` condition |
+| `state` | enum | `OK`, `EXPIRING`, `UNKNOWN`, `QUARANTINED`, `REGRESSED`, `CHALLENGE` (same six states as `keryx status`) |
+| `reason` | enum, omitted when empty | `journal_sent`, `journal_possibly_spent`, `journal_corrupt`, `journal_unreplayable`, `authority_absent`, `authority_unreadable`, `witness_unreadable`, `quarantine_unreadable`, `state_changing`, `lock_unverifiable` |
+| `journal_phase` | enum | `none`, `sent`, `answered`, `corrupt`, `unknown` |
+| `checked_at` | RFC 3339 timestamp | injected clock, UTC |
+
+No token, refresh token, fingerprint, header, request body or portal body has a field in this
+object, and the checker never receives request data. Unknown enum values or a contradictory
+`ok:true` (for example `QUARANTINED`) are normalized fail-closed to `503`.
+
+### Healthy vs unhealthy
+
+| Snapshot | `ok` / HTTP | Why |
+|---|---|---|
+| `OK`, `EXPIRING` | `true` / `200` | credential readable, servable; ticker owns refresh |
+| `UNKNOWN` `journal_sent` or `journal_possibly_spent` with authority present and an **unexpired** access token | `true` / `200` | the on-disk token still serves; nothing may re-POST |
+| `UNKNOWN` `state_changing` (auth.lock held) with a readable authority, no matching quarantine and an **unexpired** access token | `true` / `200` | the serving path reads the authority without `auth.lock`; the token still serves |
+| `UNKNOWN` `journal_sent` / `journal_possibly_spent` with an expired token | `false` / `503` | expired and forbidden to refresh |
+| `UNKNOWN` `state_changing` with an expired token, unreadable authority or matching/unreadable quarantine | `false` / `503` | no unexpired token can be confirmed servable |
+| `UNKNOWN` `authority_absent`, `authority_unreadable`, `witness_unreadable`, `quarantine_unreadable`, `journal_corrupt`, `journal_unreplayable`, `lock_unverifiable` | `false` / `503` | fail closed; a human or a repair is needed |
+| `QUARANTINED`, `REGRESSED`, `CHALLENGE` | `false` / `503` | not servable even if the access token is unexpired |
+
+### Why `state_changing` is not a false 503
+
+`keryx status` takes a non-blocking shared `flock` on `auth.lock` (read-only, never creating the
+file) and reports `UNKNOWN state_changing` if any writer holds the exclusive lock. Calling that
+from `/health` during this daemon's own ticker refresh (which holds `auth.lock` for up to the 75 s
+POST) would make `/health` answer `503` and make the five-minute timer restart a healthy daemon.
+
+`cred.ReadHealth` uses the stable `ReadStatus` snapshot first. Only when the lock is held
+(`state_changing`) does it fall back to the same read-only readiness question the serving path
+asks: `cred.Read` parses, `cred.CheckQuarantine` passes, and `expires_at` is in the future. That
+check never refreshes, writes, POSTs or creates `auth.lock`. The answer keeps
+`state: "UNKNOWN", reason: "state_changing", journal_phase: "unknown"` so the lock is visible, with
+`ok: true` while an unexpired token can serve. A peer login or refresh holding the lock is treated
+the same way: the proxy can still serve the unexpired token; a second stable read after the writer
+finishes reports the full state. Tradeoff: `ReadStatus` itself stays conservative (no own-lock
+awareness was added to the flock implementation), and `status` may still briefly say
+`state_changing` while `/health` says `200`. During an expired-token 401 refresh the fallback
+cannot confirm an unexpired token and `/health` answers `503` until the refresh completes. See
+[ADR 0011](../adr/0011-health-and-unit-watchdog.md).
+
+## The five-minute timer and failed `/health`
+
+`keryx-health.timer` fires `OnCalendar=*:0/5` with `Persistent=true` (a missed check runs after
+downtime). `keryx-health.service` is a `Type=oneshot` that runs `keryx-healthcheck.sh`:
+
+1. `curl -fsS --noproxy '*' --connect-timeout 2 --max-time 5 -o /dev/null
+   http://127.0.0.1:8686/health`. A `200` exits `0`; nothing else runs.
+2. On a failed `/health`, run `keryx status --json` and `systemctl --user is-active keryx.service`:
+
+| `status --json` exit | Service state | Action |
+|---|---|---|
+| `0` (`OK`/`EXPIRING`) | `active` | `systemctl --user try-restart keryx.service` |
+| `0` (`OK`/`EXPIRING`) | failed/inactive/other | `systemctl --user restart keryx.service` |
+| `2` (human required: `UNKNOWN` including `journal_sent`, `journal_possibly_spent`, `state_changing`, `QUARANTINED`, `REGRESSED`, `CHALLENGE`, absent/unreadable) | any | **no restart**; log the closed `state`/`reason` words; exit `1` |
+| anything else (`4`, missing binary, ...) | any | no blind restart; log and exit `1` |
+
+The script logs only closed state words (never the `/health` body, tokens, headers, fingerprints or
+any field outside the closed `state`/`reason` enums) and exits non-zero whenever `/health` failed,
+even after a successful restart. It never calls `systemctl disable`, `stop`, `mask` or `kill` on
+`keryx-health.timer` or `keryx.service`.
+
+**A failed `/health` does not disable the timer that restarts the daemon.** The timer unit has no
+`OnFailure=`, `Conflicts=`, `Requires=` or `BindsTo=` coupling; the health service is ordered
+`After=keryx.service` but does not require or bind it; systemd keeps a timer active when its oneshot
+service fails; and the script never stops or disables the timer. Tests
+`TestSystemdHealthUnitsKeepTimerIndependent` and `TestHealthcheckBehavior` pin the unit
+relationships and drive the script with fake `curl`/`keryx`/`systemctl` binaries, including
+failed-health runs that assert no `disable`/`stop`/`mask` call and no restart on exit 2.
+
+## Exit-2 no restart loop
+
+`keryx.service` has `RestartPreventExitStatus=2` so a credential that needs a human (absent,
+unreadable, quarantined, regressed, challenge, corrupt journal) leaves the unit failed instead of
+restarting every five seconds. The timer keeps firing, `/health` keeps saying `503`, `status --json`
+says `2`, and the healthcheck logs `status exit 2 ... human action required; not restarting` without
+touching the service. A human runs `keryx status` and follows [login.md](login.md); `keryx login`
+replaces the grant, `/health` recovers to `200`, and the next timer tick is a no-op.
+
+## Keeping the old `ss`-based watchdog for 24 h past the swap
+
+The old `ss`-based Hermes watchdog stays **enabled and unchanged for 24 hours after the cutover**
+(PLAN.md §10 step 4). A wrong `/health`, a bug in this script, or a restart path that fails closed
+must not remove the independent thing that notices a closed port. Do not disable, edit or remove
+the old watchdog in the same step that enables these units; remove it only after 24 hours of green
+checks, and only by a human. This PR ships the repo artifacts and does not touch either host
+watchdog.
+
+## Rollback
+
+- **Before enabling:** nothing changed; leave the units disabled.
+- **Units enabled, before the first refresh rotation:** `systemctl --user disable --now
+  keryx-health.timer keryx.service` stops both; the old Hermes proxy can still be started on 8645
+  because the refresh token has not been spent. Keep the old `ss` watchdog running during this
+  window.
+- **After the first rotation:** stopping `keryx.service` does not make Hermes's credential usable
+  again (Hermes's refresh token is spent); the real recovery is `keryx login` and starting
+  `keryx.service` again. `/health` and `status` remain read-only, so they are safe to run at any
+  point during recovery.
+- Do not restore `auth.json.bak`; it is an older, spent token (see [login.md](login.md) and
+  [credential.md](../subsystems/credential.md)).
+
+## Verification commands
+
+```sh
+make unit-check                     # staged systemd-analyze verify on all three units
+go test ./cmd/keryx -run 'TestSystemd|TestHealthcheck' -v
+go test ./internal/cred -run TestReadHealth -v
+go test ./internal/proxy -run TestHealth -v
+go test ./cmd/keryx -run TestServeHealth -v
+```
