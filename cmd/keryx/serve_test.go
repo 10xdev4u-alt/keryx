@@ -2628,9 +2628,15 @@ func TestTickerDoesNotRepostAfterAPossiblySpentAnswer(t *testing.T) {
 	// stale, so the ticker may try the new one.
 	token.setStatus(0, "")
 	rewriteAuthority(t, auth, "tok-new", "rt-new", time.Now().Add(9*time.Minute))
-	waitFor(t, "the ticker to refresh the replacement grant", func() bool {
+	waitFor(t, "the ticker to refresh the replacement grant and retire the stale journal", func() bool {
 		c, err := cred.Read(auth)
-		return err == nil && c.AccessToken == "tok-refreshed"
+		if err != nil || c.AccessToken != "tok-refreshed" {
+			return false
+		}
+		// redeem writes the authority before it unlinks the stale journal, so
+		// seeing the new token alone races the unlink.
+		_, ok, jerr := cred.ReadJournal(cred.JournalPath(state))
+		return jerr == nil && !ok
 	})
 	posts := token.seen()
 	if len(posts) != 2 || posts[0].refresh != "rt-a" || posts[1].refresh != "rt-new" {
