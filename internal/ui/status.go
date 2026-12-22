@@ -192,6 +192,8 @@ func unknownActionText(s cred.StatusSnapshot) string {
 		return t(keyActionUnknownExpired)
 	case cred.ReasonJournalPossiblySpent:
 		return t(keyActionUnknownPossiblySpent)
+	case cred.ReasonChainUnvouched:
+		return t(keyActionUnknownChainUnvouched)
 	case cred.ReasonAuthorityAbsent:
 		return t(keyActionUnknownAbsent)
 	case cred.ReasonAuthorityUnreadable:

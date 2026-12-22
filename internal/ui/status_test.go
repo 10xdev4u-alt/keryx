@@ -261,6 +261,18 @@ func TestRenderUnknownReasonsAndUnreadPresences(t *testing.T) {
 	})
 }
 
+func TestChainUnvouchedActionCopy(t *testing.T) {
+	now := goldenNow()
+	s := baseSnapshot(now)
+	s.State = cred.StateUnknown
+	s.Reason = cred.ReasonChainUnvouched
+	got := RenderText(s, Options{Version: "0.4.0"})
+	want := "action      the credential witness does not vouch for the authority chain; run `keryx login`\n"
+	if !strings.Contains(got, want) {
+		t.Fatalf("UNKNOWN chain_unvouched action missing %q:\n%s", want, got)
+	}
+}
+
 func TestPossiblySpentActionCopy(t *testing.T) {
 	now := goldenNow()
 	s := baseSnapshot(now)
@@ -418,6 +430,7 @@ func TestStatusImportsNoRefresh(t *testing.T) {
 		{path: "strings.go"},
 		{path: "status.go"},
 		{path: filepath.Join("..", "cred", "status.go"), readOnly: true},
+		{path: filepath.Join("..", "cred", "health.go"), readOnly: true},
 		{path: filepath.Join("..", "cred", "status_lock.go"), readOnly: true},
 		{path: filepath.Join("..", "cred", "status_lock_unix.go"), readOnly: true},
 		{path: filepath.Join("..", "cred", "status_lock_stub.go"), readOnly: true},

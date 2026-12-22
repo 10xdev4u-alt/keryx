@@ -39,9 +39,11 @@ durations only, so no token, body, header or fingerprint can reach a rendered su
 Precedence follows the refresher, so status cannot call a state healthy that `Refresh` or `Replay`
 would refuse: absent or unreadable authority is `UNKNOWN` (`reason` names which); unreadable witness
 is `UNKNOWN`; an authority epoch below the witness (or an epochless authority carrying the witnessed
-refresh chain) is `REGRESSED`; unreadable quarantine is `UNKNOWN`; a quarantine for the current
-refresh chain is `QUARANTINED`; unreadable journal is `UNKNOWN`; a matching journal ahead of the
-authority is `REGRESSED`; a matching answered non-200 journal is classified with the refresher's
+refresh chain) is `REGRESSED`; a witness whose chain id cannot vouch for the authority's chain (no
+matching chain id and no validated current-build partial-apply journal) is `UNKNOWN` with reason
+`chain_unvouched` (run `keryx login`); unreadable quarantine is `UNKNOWN`; a quarantine for the
+current refresh chain is `QUARANTINED`; unreadable journal is `UNKNOWN`; a matching journal ahead of
+the authority is `REGRESSED`; a matching answered non-200 journal is classified with the refresher's
 `terminalOrRetryable`, so a challenge (`428`, or `challenge_required` on a non-5xx answer;
 `x-vercel-mitigated` makes only 403/428/429 an edge-retryable answer) is `CHALLENGE`, a terminal
 refusal that kept its journal because the quarantine write failed is `QUARANTINED`, and a matching
@@ -73,7 +75,7 @@ status --json` emits `state`, `reason`, `authority`, `epoch`, `epoch_set`, `witn
 `has_access_token`, `has_refresh_token`, `scope_present`, `scope_ok`, `access_expires_at`,
 `journal_phase` (`none`|`sent`|`answered`|`corrupt`|`unknown`), `journal_status` and `checked_at`.
 `reason` is one of the closed `StatusReason` values (`journal_sent`, `journal_possibly_spent`,
-`journal_corrupt`, `journal_unreplayable`, `authority_absent`, `authority_unreadable`,
+`chain_unvouched`, `journal_corrupt`, `journal_unreplayable`, `authority_absent`, `authority_unreadable`,
 `witness_unreadable`, `quarantine_unreadable`, `state_changing`, `lock_unverifiable`); `authority` and
 `witness` are `present`|`absent`|`unreadable`|`unknown`. Golden text and JSON for all six states are
 `internal/ui/testdata/status_*.{txt,json}`. Deadlines in the action line include seconds
@@ -81,11 +83,26 @@ status --json` emits `state`, `reason`, `authority`, `epoch`, `epoch_set`, `witn
 expiry cannot render a negative age.
 
 Exit codes: `0` for `OK` or `EXPIRING`; `2` for every other state (`UNKNOWN` including absent,
-`state_changing`, `lock_unverifiable`, `journal_unreplayable` and `journal_possibly_spent`,
-`QUARANTINED`, `REGRESSED`, `CHALLENGE`); `4` for misuse or a stdout write error. Status never takes
+`state_changing`, `lock_unverifiable`, `journal_unreplayable`, `journal_possibly_spent` and
+`chain_unvouched`, `QUARANTINED`, `REGRESSED`, `CHALLENGE`); `4` for misuse or a stdout write error. Status never takes
 an exclusive lock, so the lock-contention codes do not apply. ADR 0008 records how this supersedes
 the status examples and exit-code mapping in the historical plan (`docs/plan/PLAN.md`,
 `docs/plan/UI.md`).
+
+`GET /health` is the narrower readiness question built on the same snapshot: `cred.ReadHealth`
+keeps the stable `StatusSnapshot` when one can be read and, only on `state_changing` (auth.lock
+held by this daemon's ticker or a peer), falls back to the serving path's read-only readiness check
+(parsable authority, quarantine check, unexpired access token). The proxy's `/health` therefore
+answers `200` with `state: "UNKNOWN", reason: "state_changing", journal_phase: "unknown"` while an
+unexpired token can still serve, instead of a false `503` during the ticker's own refresh; `status`
+stays conservative and can still print `UNKNOWN state_changing` for that moment. `/health` also
+answers `200` for `journal_sent`/`journal_possibly_spent` only while the snapshot's access token is
+unexpired, and `503` for every human-required state including `chain_unvouched`; a validated
+partial-apply repair journal still keeps status and `/health` healthy because Refresh/Replay will
+repair it. The schema and mapping are in
+[`docs/runbook/unit.md`](../runbook/unit.md#health-contract) and
+[ADR 0011](../adr/0011-health-and-unit-watchdog.md). The healthcheck script treats status exit `2`
+as human-required and does not restart the daemon.
 
 ## Watch rendering
 
@@ -108,7 +125,7 @@ alternate-screen loop is a follow-up (the command remains a usage stub).
 
 | Rule | Enforcement |
 |---|---|
-| No surface may refresh | `TestStatusImportsNoRefresh`: it runs the guard and scans `<internal/ui>`, `internal/cred/status.go`, the `status_lock*.go` files and `cmd/keryx/status.go` for network, refresh and write imports/calls and for `oauth/token` |
+| No surface may refresh | `TestStatusImportsNoRefresh`: it runs the guard and scans `<internal/ui>`, `internal/cred/status.go`, `internal/cred/health.go`, the `status_lock*.go` files and `cmd/keryx/status.go` for network, refresh and write imports/calls and for `oauth/token` |
 | No body, prompt, token, or header in a UI string | the snapshot struct has no `[]byte` or arbitrary-string field; only counts, durations, enums; `TestStatusSnapshotHasNoRawStringsOrBytes` checks the struct and a fixture with tokens |
 | Every visible string is a key in `ui/strings.go` | `TestEveryUIVisibleStringIsAKey` parses the UI sources and fails on an unknown literal |
 | Color is never the only signal | no ANSI escape in the status text; golden renders run with `NO_COLOR=1`; watch color frame strips to the NO_COLOR frame with only `●`→`*` |

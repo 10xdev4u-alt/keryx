@@ -59,23 +59,24 @@ const (
 	keyWitnessUnreadable = "status.witness.unreadable"
 	keyWitnessUnknown    = "status.witness.unknown"
 
-	keyActionOK                   = "status.action.ok"
-	keyActionExpiring             = "status.action.expiring"
-	keyActionUnknownSent          = "status.action.unknown.sent"
-	keyActionUnknownPossiblySpent = "status.action.unknown.possibly_spent"
-	keyActionUnknownExpired       = "status.action.unknown.expired"
-	keyActionUnknownAbsent        = "status.action.unknown.absent"
-	keyActionUnknownAuthority     = "status.action.unknown.authority"
-	keyActionUnknownWitness       = "status.action.unknown.witness"
-	keyActionUnknownQuarantine    = "status.action.unknown.quarantine"
-	keyActionUnknownJournal       = "status.action.unknown.journal"
-	keyActionUnknownUnreplayable  = "status.action.unknown.unreplayable"
-	keyActionUnknownStateChanging = "status.action.unknown.state_changing"
-	keyActionUnknownLock          = "status.action.unknown.lock"
-	keyActionUnknownOther         = "status.action.unknown.other"
-	keyActionQuarantined          = "status.action.quarantined"
-	keyActionRegressed            = "status.action.regressed"
-	keyActionChallenge            = "status.action.challenge"
+	keyActionOK                    = "status.action.ok"
+	keyActionExpiring              = "status.action.expiring"
+	keyActionUnknownSent           = "status.action.unknown.sent"
+	keyActionUnknownPossiblySpent  = "status.action.unknown.possibly_spent"
+	keyActionUnknownChainUnvouched = "status.action.unknown.chain_unvouched"
+	keyActionUnknownExpired        = "status.action.unknown.expired"
+	keyActionUnknownAbsent         = "status.action.unknown.absent"
+	keyActionUnknownAuthority      = "status.action.unknown.authority"
+	keyActionUnknownWitness        = "status.action.unknown.witness"
+	keyActionUnknownQuarantine     = "status.action.unknown.quarantine"
+	keyActionUnknownJournal        = "status.action.unknown.journal"
+	keyActionUnknownUnreplayable   = "status.action.unknown.unreplayable"
+	keyActionUnknownStateChanging  = "status.action.unknown.state_changing"
+	keyActionUnknownLock           = "status.action.unknown.lock"
+	keyActionUnknownOther          = "status.action.unknown.other"
+	keyActionQuarantined           = "status.action.quarantined"
+	keyActionRegressed             = "status.action.regressed"
+	keyActionChallenge             = "status.action.challenge"
 
 	keyClock = "layout.clock"
 
@@ -208,23 +209,24 @@ var stringTable = map[string]string{
 	keyWitnessUnreadable: "unreadable",
 	keyWitnessUnknown:    "unknown",
 
-	keyActionOK:                   "none",
-	keyActionExpiring:             "refresh scheduled; nothing to do",
-	keyActionUnknownSent:          "serving the token on disk until %s. Do not re-login before then.",
-	keyActionUnknownPossiblySpent: "the last refresh may have spent the token; do not retry; a valid access token still serves; run `keryx login` after it expires or when ready",
-	keyActionUnknownExpired:       "the token on disk has expired; run `keryx login`",
-	keyActionUnknownAbsent:        "no credential; run `keryx login`",
-	keyActionUnknownAuthority:     "the authority cannot be read; inspect it and do not log in or overwrite it",
-	keyActionUnknownWitness:       "the credential witness cannot be read; inspect it and do not overwrite it",
-	keyActionUnknownQuarantine:    "the credential quarantine cannot be read; inspect it before serving",
-	keyActionUnknownJournal:       "the refresh journal cannot be read; inspect it and do not refresh",
-	keyActionUnknownUnreplayable:  "the refresh journal cannot be applied; inspect it and do not refresh",
-	keyActionUnknownStateChanging: "the credential is being rewritten; retry in a moment and do not log in",
-	keyActionUnknownLock:          "the credential lock cannot be checked; inspect auth.lock and retry",
-	keyActionUnknownOther:         "state unknown; inspect the credential state before acting",
-	keyActionQuarantined:          "run `keryx login`; the old grant is kept for forensics",
-	keyActionRegressed:            "a backup or snapshot restored an older credential; run `keryx login`",
-	keyActionChallenge:            "the portal wants a browser challenge; this is a kill criterion — stop",
+	keyActionOK:                    "none",
+	keyActionExpiring:              "refresh scheduled; nothing to do",
+	keyActionUnknownSent:           "serving the token on disk until %s. Do not re-login before then.",
+	keyActionUnknownPossiblySpent:  "the last refresh may have spent the token; do not retry; a valid access token still serves; run `keryx login` after it expires or when ready",
+	keyActionUnknownChainUnvouched: "the credential witness does not vouch for the authority chain; run `keryx login`",
+	keyActionUnknownExpired:        "the token on disk has expired; run `keryx login`",
+	keyActionUnknownAbsent:         "no credential; run `keryx login`",
+	keyActionUnknownAuthority:      "the authority cannot be read; inspect it and do not log in or overwrite it",
+	keyActionUnknownWitness:        "the credential witness cannot be read; inspect it and do not overwrite it",
+	keyActionUnknownQuarantine:     "the credential quarantine cannot be read; inspect it before serving",
+	keyActionUnknownJournal:        "the refresh journal cannot be read; inspect it and do not refresh",
+	keyActionUnknownUnreplayable:   "the refresh journal cannot be applied; inspect it and do not refresh",
+	keyActionUnknownStateChanging:  "the credential is being rewritten; retry in a moment and do not log in",
+	keyActionUnknownLock:           "the credential lock cannot be checked; inspect auth.lock and retry",
+	keyActionUnknownOther:          "state unknown; inspect the credential state before acting",
+	keyActionQuarantined:           "run `keryx login`; the old grant is kept for forensics",
+	keyActionRegressed:             "a backup or snapshot restored an older credential; run `keryx login`",
+	keyActionChallenge:             "the portal wants a browser challenge; this is a kill criterion — stop",
 
 	keyClock: "15:04:05Z",
 

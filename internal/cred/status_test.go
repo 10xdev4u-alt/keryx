@@ -13,10 +13,22 @@ import (
 
 func writeStatusWitness(t *testing.T, stateDir string, epoch int64, fingerprint string) {
 	t.Helper()
+	writeStatusWitnessAt(t, stateDir, epoch, fingerprint, "test-"+fingerprint)
+}
+
+func writeStatusWitnessChainless(t *testing.T, stateDir string, epoch int64, fingerprint string) {
+	t.Helper()
+	writeStatusWitnessAt(t, stateDir, epoch, fingerprint, "")
+}
+
+func writeStatusWitnessAt(t *testing.T, stateDir string, epoch int64, fingerprint, chainID string) {
+	t.Helper()
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	data, err := json.Marshal(highWater{Epoch: epoch, Fingerprint: fingerprint})
+	// The normal fixture witness vouches for the test authority's chain
+	// (writeAuth sets credential_chain to "test-"+Fingerprint(refresh)).
+	data, err := json.Marshal(highWater{Epoch: epoch, Fingerprint: fingerprint, ChainID: chainID})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -481,6 +493,118 @@ func TestPossiblySpentAnsweredJournalIsUnknown(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestChainUnvouchedIsUnknownUntilValidatedRepairJournal(t *testing.T) {
+	now := testNow()
+	refreshFP := Fingerprint("refresh-secret")
+	chain := testChainID("refresh-secret")
+
+	t.Run("legacy login witness cannot vouch", func(t *testing.T) {
+		dir := t.TempDir()
+		auth := writeAuth(t, dir, "access", "refresh-secret", now.Add(time.Hour), 2)
+		state := filepath.Join(dir, "state")
+		writeStatusWitnessChainless(t, state, 2, refreshFP) // chainless witness, current fingerprint
+		snap := ReadStatus(auth, state, now)
+		if snap.State != StateUnknown || snap.Reason != ReasonChainUnvouched {
+			t.Fatalf("snapshot = %+v, want UNKNOWN chain_unvouched", snap)
+		}
+	})
+
+	t.Run("different non-empty witness chain cannot vouch", func(t *testing.T) {
+		dir := t.TempDir()
+		auth := writeAuth(t, dir, "access", "refresh-secret", now.Add(time.Hour), 2)
+		state := filepath.Join(dir, "state")
+		writeStatusWitnessAt(t, state, 2, refreshFP, "chain-other")
+		snap := ReadStatus(auth, state, now)
+		if snap.State != StateUnknown || snap.Reason != ReasonChainUnvouched {
+			t.Fatalf("snapshot = %+v, want UNKNOWN chain_unvouched", snap)
+		}
+	})
+
+	t.Run("mismatched non-empty witness chain blocks the repair journal", func(t *testing.T) {
+		dir := t.TempDir()
+		auth := writeAuth(t, dir, "access", "refresh-secret", now.Add(time.Hour), 2)
+		state := filepath.Join(dir, "state")
+		writeStatusWitnessAt(t, state, 1, refreshFP, "chain-other")
+		writeStatusJournal(t, state, Journal{
+			Phase:              PhaseAnswered,
+			Epoch:              1,
+			SentAt:             now,
+			AnsweredAt:         now,
+			RefreshFingerprint: refreshFP,
+			Status:             200,
+			Body:               `{"access_token":"new-access"}`,
+			ChainID:            chain,
+		})
+		snap := ReadStatus(auth, state, now)
+		if snap.State != StateUnknown || snap.Reason != ReasonChainUnvouched {
+			t.Fatalf("snapshot = %+v, want UNKNOWN chain_unvouched (a non-empty witness chain must match exactly)", snap)
+		}
+	})
+
+	t.Run("validated partial-apply journal vouches for the chain", func(t *testing.T) {
+		dir := t.TempDir()
+		auth := writeAuth(t, dir, "access", "refresh-secret", now.Add(time.Hour), 2)
+		state := filepath.Join(dir, "state")
+		writeStatusWitnessChainless(t, state, 1, refreshFP)
+		writeStatusJournal(t, state, Journal{
+			Phase:              PhaseAnswered,
+			Epoch:              1,
+			SentAt:             now,
+			AnsweredAt:         now,
+			RefreshFingerprint: refreshFP,
+			Status:             200,
+			Body:               `{"access_token":"new-access"}`,
+			ChainID:            chain,
+		})
+		snap := ReadStatus(auth, state, now)
+		if snap.State != StateOK || snap.Reason != ReasonNone {
+			t.Fatalf("snapshot = %+v, want OK for validated partial-apply repair journal", snap)
+		}
+	})
+
+	t.Run("repair journal with a different witness fingerprint does not vouch", func(t *testing.T) {
+		dir := t.TempDir()
+		auth := writeAuth(t, dir, "access", "refresh-secret", now.Add(time.Hour), 2)
+		state := filepath.Join(dir, "state")
+		writeStatusWitnessChainless(t, state, 1, Fingerprint("other-refresh"))
+		writeStatusJournal(t, state, Journal{
+			Phase:              PhaseAnswered,
+			Epoch:              1,
+			SentAt:             now,
+			AnsweredAt:         now,
+			RefreshFingerprint: refreshFP,
+			Status:             200,
+			Body:               `{"access_token":"new-access"}`,
+			ChainID:            chain,
+		})
+		snap := ReadStatus(auth, state, now)
+		if snap.State != StateUnknown || snap.Reason != ReasonChainUnvouched {
+			t.Fatalf("snapshot = %+v, want UNKNOWN chain_unvouched (witness fingerprint must match the repair journal)", snap)
+		}
+	})
+
+	t.Run("validated journal for another chain does not vouch", func(t *testing.T) {
+		dir := t.TempDir()
+		auth := writeAuth(t, dir, "access", "refresh-secret", now.Add(time.Hour), 2)
+		state := filepath.Join(dir, "state")
+		writeStatusWitnessChainless(t, state, 1, refreshFP)
+		writeStatusJournal(t, state, Journal{
+			Phase:              PhaseAnswered,
+			Epoch:              1,
+			SentAt:             now,
+			AnsweredAt:         now,
+			RefreshFingerprint: refreshFP,
+			Status:             200,
+			Body:               `{"access_token":"new-access"}`,
+			ChainID:            "chain-other",
+		})
+		snap := ReadStatus(auth, state, now)
+		if snap.State != StateUnknown || snap.Reason != ReasonChainUnvouched {
+			t.Fatalf("snapshot = %+v, want UNKNOWN chain_unvouched", snap)
+		}
+	})
 }
 
 func TestStatusValidatesUnapplied200Journal(t *testing.T) {

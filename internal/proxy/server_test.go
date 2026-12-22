@@ -93,13 +93,25 @@ func (u *upstream) last(t *testing.T) seen {
 	return u.all[len(u.all)-1]
 }
 
+// healthyStub is the default injected /health report for tests that are not
+// about health. A healthy answer has to be explicit: the zero Health fails
+// closed to 503.
+func healthyStub(context.Context) Health {
+	return Health{
+		OK:           true,
+		State:        HealthStateOK,
+		JournalPhase: HealthJournalNone,
+		CheckedAt:    time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC),
+	}
+}
+
 func newServer(t *testing.T, up *upstream, tokens AccessTokens) *Server {
 	t.Helper()
 	base, err := url.Parse(up.server.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := New(Config{Upstream: base, Addr: "127.0.0.1:8686", Tokens: tokens})
+	s, err := New(Config{Upstream: base, Addr: "127.0.0.1:8686", Tokens: tokens, Health: healthyStub})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,8 +148,8 @@ func do(s *Server, r request) *httptest.ResponseRecorder {
 func TestRoutes(t *testing.T) {
 	// The table below can only prove what it names. Widening the surface by
 	// adding a route must fail here even if no case covers the new path.
-	if len(routes) != 4 {
-		t.Fatalf("the forwarding surface is %d routes, want 4: %v", len(routes), routes)
+	if len(routes) != 5 {
+		t.Fatalf("the request surface is %d routes, want 5: %v", len(routes), routes)
 	}
 	cases := []struct {
 		name   string
@@ -150,11 +162,14 @@ func TestRoutes(t *testing.T) {
 		{"embeddings", request{method: "POST", target: "/v1/embeddings"}, 200, true},
 		{"models", request{method: "GET", target: "/v1/models"}, 200, true},
 		{"models with a query", request{method: "GET", target: "/v1/models?after=x"}, 200, true},
-		{"health is not forwarded", request{method: "GET", target: "/health"}, 404, false},
+		{"health is answered locally", request{method: "GET", target: "/health"}, 200, false},
+		{"health with a query is answered locally", request{method: "GET", target: "/health?x=1"}, 200, false},
 		{"health post is not forwarded", request{method: "POST", target: "/health"}, 404, false},
+		{"health head is not answered", request{method: "HEAD", target: "/health"}, 404, false},
 		{"chat by GET", request{method: "GET", target: "/v1/chat/completions"}, 404, false},
 		{"models by POST", request{method: "POST", target: "/v1/models"}, 404, false},
 		{"trailing slash", request{method: "POST", target: "/v1/chat/completions/"}, 404, false},
+		{"health trailing slash", request{method: "GET", target: "/health/"}, 404, false},
 		{"upper-case path", request{method: "POST", target: "/V1/chat/completions"}, 404, false},
 		{"longer path", request{method: "POST", target: "/v1/chat/completions/extra"}, 404, false},
 		{"dot-dot", request{method: "POST", target: "/v1/chat/../completions"}, 404, false},
@@ -173,9 +188,13 @@ func TestRoutes(t *testing.T) {
 			}
 			if !c.fwd {
 				if got := w.Header().Get("Content-Type"); got != "application/json" {
-					t.Fatalf("refusal content-type = %q", got)
+					t.Fatalf("local answer content-type = %q", got)
 				}
-				if !strings.Contains(w.Body.String(), `"not_found"`) {
+				if c.status == 200 {
+					if !strings.Contains(w.Body.String(), `"ok":true`) {
+						t.Fatalf("health body = %s", w.Body.String())
+					}
+				} else if !strings.Contains(w.Body.String(), `"not_found"`) {
 					t.Fatalf("refusal body = %s", w.Body.String())
 				}
 			}

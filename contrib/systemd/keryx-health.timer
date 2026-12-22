@@ -1,0 +1,16 @@
+[Unit]
+Description=Run the keryx health check every five minutes
+Documentation=https://github.com/10xdev4u-alt/keryx/blob/main/docs/runbook/unit.md
+# The timer is independent of the health service's result: systemd keeps a
+# timer active when its oneshot service fails, and no OnFailure=/Conflicts= or
+# stop action in this repository disables or stops this timer. Keep it that
+# way: the timer is the watchdog that restarts keryx.service.
+
+[Timer]
+OnCalendar=*:0/5
+Persistent=true
+AccuracySec=30s
+Unit=keryx-health.service
+
+[Install]
+WantedBy=timers.target

@@ -43,6 +43,7 @@ keryx watch          # one screen, 1 Hz
 | [docs/plan/GIT-PLAN.md](docs/plan/GIT-PLAN.md) | branches, commits, labels, milestones, PR flow |
 | [docs/runbook/drill.md](docs/runbook/drill.md) | the crash drill: four kills, one control, and what each must leave behind |
 | [docs/runbook/login.md](docs/runbook/login.md) | re-login: when, the device flow, and `--paste` with no browser |
+| [docs/runbook/unit.md](docs/runbook/unit.md) | systemd user units, `/health` schema, the 5-minute timer and the 24 h watchdog overlap |
 | [docs/subsystems/credential.md](docs/subsystems/credential.md) | the truth model, linkable by line |
 | [docs/subsystems/serve.md](docs/subsystems/serve.md) | boot order, the owner claim, exit codes |
 | [AGENTS.md](AGENTS.md) | entry point for coding agents |

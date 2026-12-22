@@ -14,10 +14,8 @@ non-loopback value is a startup error; so is any spelling other than `localhost`
 | `POST /v1/chat/completions` | forward, stream, 401 → one refresh → retry once |
 | `POST /v1/completions`, `/v1/embeddings` | forward, no special casing |
 | `GET /v1/models` | forward |
-| `GET /health` | **disk only**; no network, no refresh |
+| `GET /health` | answered locally from the injected disk-only checker; `200` healthy, `503` otherwise; no network, token read, refresh, write or lock-file creation |
 | anything else | `404` JSON, no upstream contact |
-
-`/health` lands with M4; until then it is one of the local `404`s, not a disk read.
 
 ## Gating (why this is not a generic proxy)
 
@@ -30,12 +28,17 @@ The gate runs in this order, and every refusal is a local answer: no upstream re
 | Check | Refusal | Code |
 |---|---|---|
 | `Host` is one of the three loopback names, on the bound port | `403` | `host_not_allowed` |
-| method and path are one of the four routes | `404` | `not_found` |
+| method and path are one of the five routes (four forwarded, `GET /health`) | `404` | `not_found` |
 | `Origin`, if present, is `http` and the same authority as `Host` | `403` | `origin_not_allowed` |
 | `Sec-Fetch-Site`, if present, is `none` or `same-origin` | `403` | `fetch_site_not_allowed` |
 | the body is at most 10 MB | `413` | `request_too_large` |
-| the authority yields an access token | `503` | `credential_unavailable` |
-| the portal answers | `502` | `upstream_unavailable` |
+| the authority yields an access token (forwarded routes only) | `503` | `credential_unavailable` |
+| the portal answers (forwarded routes only) | `502` | `upstream_unavailable` |
+
+`GET /health` runs through the same Host, route/method, Origin, Sec-Fetch-Site and body gates, then
+is answered locally before the token source is touched. Wrong methods on `/health` (including
+`POST` and `HEAD`) are the same `404 not_found` as any unknown path. A refused `/health` makes no
+upstream request and calls no credential or health checker.
 
 Refusals use the OpenAI error envelope, because the callers are OpenAI SDKs:
 `{"error":{"message":"…","type":"…"}}`.
@@ -43,6 +46,31 @@ Refusals use the OpenAI error envelope, because the callers are OpenAI SDKs:
 A wrong method and an unknown path are the same `404`, deliberately: a `405` would list the methods to
 a caller that has no business knowing them. `Host` is checked first because a DNS-rebinding page
 arrives on the right address; only the name in `Host` says who asked.
+
+## `/health`
+
+`internal/proxy/health.go` defines `Config.Health` as a `HealthFunc` injected into `New`; the
+proxy imports no credential package and never calls `AccessToken`, `Rotator`, the upstream client
+or any refresh path on this route. `cmd/keryx/serve.go` wires it to `diskCredential.Health`, which
+maps `cred.ReadHealth`'s disk-only snapshot into the proxy's independent closed enums. A nil
+`Config.Health` answers `503` with fail-closed `UNKNOWN`/`unknown` fields, never healthy.
+
+The response is one JSON object with closed fields only: `ok` (bool), `state` (six-state enum),
+`reason` (closed enum, omitted when empty), `journal_phase` (`none|sent|answered|corrupt|unknown`)
+and `checked_at` (RFC 3339 UTC). `Content-Type: application/json`, `Cache-Control: no-store`. HTTP
+`200` only when `ok` is true; `503` otherwise. The handler normalizes invalid enum values to
+`UNKNOWN`/`unknown` and forces `ok:false` for anything outside the healthy allowlist, so a wiring
+bug cannot publish a quarantined credential as healthy. The exact schema, healthy/unhealthy table
+and the lock-held readiness fallback (`cred.ReadHealth`) are in
+[`docs/runbook/unit.md`](../runbook/unit.md#health-contract) and
+[ADR 0011](../adr/0011-health-and-unit-watchdog.md).
+
+The check is disk-only: no network, no refresh, no POST, no write, and no creation of `auth.lock`.
+When `auth.lock` is held by the ticker or a peer, `ReadStatus` reports `UNKNOWN state_changing`;
+`ReadHealth` falls back to the serving path's read-only readiness check (parsable authority,
+quarantine check, unexpired access token) and reports `ok:true` with `state:"UNKNOWN",
+reason:"state_changing", journal_phase:"unknown"` only while that token can still serve. That is
+what keeps `/health` from answering a false 503 during this daemon's own ticker refresh.
 
 ## Headers
 
@@ -121,4 +149,10 @@ detects that and appends the frame **only** on a clean EOF with no `[DONE]` seen
   different or missing chain is not retried, and a login replacing the grant between token read and
   Refresh ends in the original 401 with zero retries and zero POSTs.
 - A response body never appears in a log, a UI event, or an error.
+- `/health` passes the Host/Origin/Sec-Fetch-Site/body gates, refuses wrong methods with `404`,
+  makes zero upstream requests and zero token/rotator calls, and answers `200` only for `OK`,
+  `EXPIRING` (including expired token with open refresh path), `journal_sent`/`journal_possibly_spent` with an unexpired token, or `state_changing`
+  with `ok:true`; `QUARANTINED`, `REGRESSED`, `CHALLENGE`, `chain_unvouched`, corrupt/unreplayable journal, absent or
+  unreadable authority and a nil checker are `503`. The body carries only the closed fields and
+  never echoes request headers, body or tokens (`internal/proxy/health_test.go`).
 - `-race` clean with a refresh crossing a live stream.

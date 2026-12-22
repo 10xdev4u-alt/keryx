@@ -1,0 +1,17 @@
+[Unit]
+Description=keryx health check (GET /health and keryx status --json)
+Documentation=https://github.com/10xdev4u-alt/keryx/blob/main/docs/runbook/unit.md
+# Ordering only: no Requires=, BindsTo=, PartOf= or OnFailure=. A failed health
+# check must not stop the daemon, and a failed check must never disable or stop
+# keryx-health.timer.
+After=keryx.service
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/keryx-healthcheck.sh
+# A restart can wait for the daemon's 10 s connection drain plus its 75 s
+# in-flight refresh wait; leave room for systemctl to finish.
+TimeoutStartSec=120s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict

@@ -308,13 +308,29 @@ func (r *Refresher) verifyChainWitness(c Credential) error {
 	if !hasWitness {
 		return nil
 	}
-	if hw.ChainID == c.ChainID {
-		return nil
+	j, journalOK, journalErr := ReadJournal(r.journalPath())
+	if journalErr != nil {
+		journalOK = false
 	}
-	if hw.ChainID == "" && r.journalVouchesLegacyRepair(c, hw) {
+	if chainWitnessVouches(c, hw, true, j, journalOK) {
 		return nil
 	}
 	return fmt.Errorf("%w: the authority chain marker is not vouched by the witness (a pre-chain or different writer touched this credential); run keryx login with this build", ErrChainUnknown)
+}
+
+// chainWitnessVouches is the one pure rule Refresh, Replay and the read-only
+// status snapshot share: a chain marker is vouched when the authority has none,
+// no witness exists yet, the witness names the same chain, or the single
+// validated journal-repair shape below matches. Status must not call a state
+// healthy that Refresh would refuse.
+func chainWitnessVouches(c Credential, hw highWater, hasWitness bool, j Journal, hasJournal bool) bool {
+	if c.ChainID == "" || !hasWitness {
+		return true
+	}
+	if hw.ChainID == c.ChainID {
+		return true
+	}
+	return hw.ChainID == "" && journalVouchesLegacyRepair(c, hw, j, hasJournal)
 }
 
 // journalVouchesLegacyRepair recognizes the one chainless-witness state this
@@ -323,9 +339,8 @@ func (r *Refresher) verifyChainWitness(c Credential) error {
 // answered 200 journal at the previous epoch carries the same chain id and
 // refresh token. An older writer never writes credential_chain into the
 // journal, so the old-login/old-refresh states stay refused.
-func (r *Refresher) journalVouchesLegacyRepair(c Credential, hw highWater) bool {
-	j, ok, err := ReadJournal(r.journalPath())
-	if err != nil || !ok {
+func journalVouchesLegacyRepair(c Credential, hw highWater, j Journal, hasJournal bool) bool {
+	if !hasJournal {
 		return false
 	}
 	if j.Phase != PhaseAnswered || j.Status != http.StatusOK || j.ChainID == "" {

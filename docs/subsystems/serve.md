@@ -197,6 +197,27 @@ latched at boot: a peer rotation discards the journal while the process runs, an
   journal is left for the 401 path to replay, and plain edge-retryable or terminal/challenge answers
   do not use this check; the resolver handles them when a refresh runs.
 
+## Health
+
+`serve` wires `proxy.Config.Health` to `diskCredential.Health` (`cmd/keryx/health.go`), which maps
+`cred.ReadHealth(authPath, stateDir, now)` onto the proxy's closed health enums. The check is
+disk-only: it never refreshes, POSTs, writes, or creates `auth.lock`; `GET /health` itself runs
+through the proxy route gates and is answered without touching the token source, rotator or
+upstream client (see [proxy.md](proxy.md) and [unit.md](../runbook/unit.md#health-contract)).
+
+`ReadHealth` takes the stable `cred.ReadStatus` snapshot first. During this daemon's own ticker or
+401 refresh, `auth.lock` is held by this process, so `ReadStatus` reports `UNKNOWN state_changing`
+with unknown presences; `ReadHealth` then asks the same read-only readiness question the serving
+path asks (`cred.Read`, `cred.CheckQuarantine`, unexpired `expires_at`) and reports `ok:true` with
+`state:"UNKNOWN", reason:"state_changing", journal_phase:"unknown"` only if an unexpired token can
+still serve. That avoids a false 503 during the ticker's 75 s refresh POST while keeping `status`
+conservative. `OK`/`EXPIRING` are healthy (`EXPIRING` includes an expired token with an open refresh path);
+`journal_sent`/`journal_possibly_spent` are healthy only
+while the snapshot's access token is unexpired; absent/unreadable authority, witness/quarantine
+problems, `REGRESSED`, `QUARANTINED`, `CHALLENGE`, `chain_unvouched` (a chainless/different witness
+that no validated partial-apply journal vouches for), corrupt/unreplayable journal, `lock_unverifiable`
+and an expired token blocked by a sent/possibly-spent journal are `503`.
+
 ## Shutdown
 
 SIGINT and SIGTERM stop accepting, give in-flight requests ten seconds, then close what remains. A
@@ -234,11 +255,14 @@ client that opens a connection and stalls the request line.
 | `5` | the authority lock was contended at boot, or the listener failed after it started |
 
 Exit 3 and 5 are restartable; the unit's `Restart=on-failure` handles 5 without a human. Exit 2 must
-not burn the restart budget, which is why `RestartPreventExitStatus=2` exists in the plan.
+not burn the restart budget, which is why `contrib/systemd/keryx.service` sets
+`RestartPreventExitStatus=2` and the healthcheck script does not restart on a status exit 2 (see
+[`docs/runbook/unit.md`](../runbook/unit.md)).
 
 ## What is not here
 
-- `/health` and the status surfaces (M4).
+- Unit installation, enabling, the old `ss` watchdog's 24 h overlap and the host cutover are human
+  steps; the repository ships `contrib/systemd/` and `scripts/keryx-healthcheck.sh` only.
 - An upstream or portal override outside `--drill`. Production's two hosts stay compiled in; the
   drill's single loopback stub is the only way either destination changes, and only inside the
   throwaway sandbox.
@@ -305,4 +329,15 @@ not burn the restart budget, which is why `RestartPreventExitStatus=2` exists in
   partial-apply shape (chainless witness at the journal's epoch, authority at epoch+1, unchanged
   refresh-token fingerprint), in both `Refresh` and `Replay`; a rotated partial apply stays
   `ErrChainUnknown` until `keryx login`.
+- `/health` on a real serve answers `200` for `OK`/`EXPIRING`, for `journal_sent`/`journal_possibly_spent`
+  with an unexpired token, and `503` for expired-token blocking journals, quarantine, regression,
+  challenge, `chain_unvouched`, corrupt/unreplayable journal and absent/unreadable authority; it
+  makes zero refresh POSTs and zero upstream requests. A validated partial-apply repair journal
+  does not set `chain_unvouched` (status and health remain healthy; boot/Refresh repairs it).
+- During this daemon's own ticker refresh holding `auth.lock` with an unexpired token, `/health`
+  answers `200` `UNKNOWN state_changing` and never starts another POST; during an expired-token 401
+  refresh it answers `503` `UNKNOWN state_changing`; after recovery it returns `OK` with the same
+  single refresh POST.
+- `/health` does not create `auth.lock` when absent, does not rewrite an existing lock, and does
+  not refresh or forward.
 - `-race` clean while a server is starting, serving, and shutting down.
