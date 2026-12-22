@@ -2707,9 +2707,14 @@ func TestTickerDoesNotPostWithPossiblySpentJournalAfterRestart(t *testing.T) {
 	}, 0, time.Now()); err != nil {
 		t.Fatalf("StoreLogin: %v", err)
 	}
-	waitFor(t, "the ticker to refresh the login's grant", func() bool {
+	waitFor(t, "the ticker to refresh the login's grant and retire the stale journal", func() bool {
 		c, err := cred.Read(auth)
-		return err == nil && c.AccessToken == "tok-refreshed"
+		if err != nil || c.AccessToken != "tok-refreshed" {
+			return false
+		}
+		// redeem writes the authority before it unlinks the stale journal.
+		_, ok, jerr := cred.ReadJournal(cred.JournalPath(state))
+		return jerr == nil && !ok
 	})
 	posts := token.seen()
 	if len(posts) != 1 || posts[0].refresh != "rt-login" {
