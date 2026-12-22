@@ -1,24 +1,27 @@
 #!/bin/sh
 # keryx-healthcheck: one timer tick of the keryx watchdog.
 #
-# 1. GET /health on loopback with a short timeout. 200 means the daemon can
-#    serve; exit 0 and touch nothing.
-# 2. On a failed /health, ask `keryx status --json` for the disk credential
-#    state and `systemctl --user is-active` for the service state:
+# 1. GET /health on loopback with a short timeout. Healthy requires an exact
+#    HTTP 200 whose body is the closed keryx health JSON (ok:true with closed
+#    enums) AND keryx.service is active: a different local service on the port
+#    or a redirect must not look like a healthy managed daemon. On success exit
+#    0 and touch nothing.
+# 2. Otherwise ask `keryx status --json` for the disk credential state (we
+#    already read systemctl --user is-active keryx.service):
 #      - status exit 0 (OK/EXPIRING): the credential is not human-blocked. If
 #        keryx.service is active, try-restart it; otherwise (failed/inactive)
 #        restart it. Then exit 1: the health check that ran still failed.
 #      - status exit 2 (human decision required: absent/unreadable authority,
 #        quarantine, regression, challenge, corrupt/unreplayable journal,
-#        state_changing, ...): do NOT restart; an automatic restart cannot fix
-#        it and keryx.service's RestartPreventExitStatus=2 protects the same
-#        state. Log the closed state/reason words and exit 1.
+#        chain_unvouched, state_changing, ...): do NOT restart; an automatic
+#        restart cannot fix it and keryx.service's RestartPreventExitStatus=2
+#        protects the same state. Log closed state/reason words and exit 1.
 #      - any other status exit (4, missing binary, ...): cannot determine
 #        whether a restart is safe; do not restart; exit 1.
 # 3. This script never stops, disables, masks or resets keryx-health.timer or
 #    keryx.service: a failed /health must not disable the timer that restarts
 #    the daemon. Logs contain only closed state words (never tokens, bodies,
-#    headers or fingerprints); the /health body is discarded.
+#    headers or fingerprints); the /health body is never logged.
 set -u
 
 if [ -z "${KERYX_BIN:-}" ]; then
@@ -31,12 +34,35 @@ log() {
     printf 'keryx-healthcheck: %s\n' "$*" >&2
 }
 
-if curl -fsS --noproxy '*' --connect-timeout 2 --max-time "$CURL_TIMEOUT" \
-    -o /dev/null "$HEALTH_URL" 2>/dev/null; then
+# Capture the body and exact HTTP status in one request. curl without -f exits
+# 0 for HTTP errors, so the status code is checked explicitly; redirects are
+# not followed (no -L) and any non-200 is a failure.
+response=$(curl -sS --noproxy '*' --connect-timeout 2 --max-time "$CURL_TIMEOUT" \
+    -w '\n%{http_code}' "$HEALTH_URL" 2>/dev/null) || response=""
+code=$(printf '%s\n' "$response" | tail -n 1)
+body=$(printf '%s\n' "$response" | sed '$d' | tr -d '\n')
+
+health_ok=0
+if [ "$code" = "200" ] && printf '%s\n' "$body" | grep -Eq \
+    '^\{"ok":true,"state":"(OK|EXPIRING|UNKNOWN)"(,"reason":"[a-z_]+")?,"journal_phase":"(none|sent|answered|corrupt|unknown)","checked_at":"[^"]+"\}$'; then
+    health_ok=1
+fi
+
+# The listener alone does not prove the managed unit is healthy: another local
+# service can occupy the port, or an old process could linger. Require the
+# managed unit to be active as well.
+service_state=$(systemctl --user is-active keryx.service 2>/dev/null)
+service_state=${service_state:-unknown}
+
+if [ "$health_ok" = 1 ] && [ "$service_state" = "active" ]; then
     exit 0
 fi
 
-log "GET $HEALTH_URL failed; checking keryx status --json and service state"
+if [ "$health_ok" = 1 ]; then
+    log "GET $HEALTH_URL returned keryx health 200 but keryx.service is $service_state; treating as failed"
+else
+    log "GET $HEALTH_URL failed (HTTP ${code:-none}); checking keryx status --json and service state"
+fi
 
 status_out=$("$KERYX_BIN" status --json 2>/dev/null)
 status_code=$?
@@ -45,9 +71,6 @@ status_code=$?
 # so even an unexpected extra field can never reach the log.
 state=$(printf '%s\n' "$status_out" | sed -n 's/.*"state"[[:space:]]*:[[:space:]]*"\([A-Z][A-Z]*\)".*/\1/p' | head -n 1)
 reason=$(printf '%s\n' "$status_out" | sed -n 's/.*"reason"[[:space:]]*:[[:space:]]*"\([a-z_][a-z_]*\)".*/\1/p' | head -n 1)
-
-service_state=$(systemctl --user is-active keryx.service 2>/dev/null)
-service_state=${service_state:-unknown}
 
 case "$status_code" in
     0)

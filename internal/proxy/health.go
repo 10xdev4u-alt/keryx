@@ -29,6 +29,7 @@ const (
 	HealthReasonNone                 HealthReason = ""
 	HealthReasonJournalSent          HealthReason = "journal_sent"
 	HealthReasonJournalPossiblySpent HealthReason = "journal_possibly_spent"
+	HealthReasonChainUnvouched       HealthReason = "chain_unvouched"
 	HealthReasonJournalCorrupt       HealthReason = "journal_corrupt"
 	HealthReasonJournalUnreplayable  HealthReason = "journal_unreplayable"
 	HealthReasonAuthorityAbsent      HealthReason = "authority_absent"
@@ -92,7 +93,7 @@ func validHealthState(s HealthState) bool {
 func validHealthReason(r HealthReason) bool {
 	switch r {
 	case HealthReasonNone, HealthReasonJournalSent, HealthReasonJournalPossiblySpent,
-		HealthReasonJournalCorrupt, HealthReasonJournalUnreplayable,
+		HealthReasonChainUnvouched, HealthReasonJournalCorrupt, HealthReasonJournalUnreplayable,
 		HealthReasonAuthorityAbsent, HealthReasonAuthorityUnreadable,
 		HealthReasonWitnessUnreadable, HealthReasonQuarantineUnreadable,
 		HealthReasonStateChanging, HealthReasonLockUnverifiable:
@@ -154,6 +155,12 @@ func normalizeHealth(h Health) healthPayload {
 	}
 	if !validHealthJournalPhase(p.JournalPhase) {
 		p.JournalPhase = HealthJournalUnknown
+		p.OK = false
+	}
+	// A corrupt journal can never be healthy, even if a checker hands back
+	// OK/EXPIRING with that phase. An unknown phase is only allowed for the
+	// lock-held state_changing answer (the snapshot did not read the journal).
+	if p.JournalPhase == HealthJournalCorrupt || (p.JournalPhase == HealthJournalUnknown && p.Reason != HealthReasonStateChanging) {
 		p.OK = false
 	}
 	if p.OK && !healthReady(p.State, p.Reason) {

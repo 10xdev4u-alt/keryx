@@ -214,7 +214,8 @@ still serve. That avoids a false 503 during the ticker's 75 s refresh POST while
 conservative. `OK`/`EXPIRING` are healthy (`EXPIRING` includes an expired token with an open refresh path);
 `journal_sent`/`journal_possibly_spent` are healthy only
 while the snapshot's access token is unexpired; absent/unreadable authority, witness/quarantine
-problems, `REGRESSED`, `QUARANTINED`, `CHALLENGE`, corrupt/unreplayable journal, `lock_unverifiable`
+problems, `REGRESSED`, `QUARANTINED`, `CHALLENGE`, `chain_unvouched` (a chainless/different witness
+that no validated partial-apply journal vouches for), corrupt/unreplayable journal, `lock_unverifiable`
 and an expired token blocked by a sent/possibly-spent journal are `503`.
 
 ## Shutdown
@@ -330,8 +331,9 @@ not burn the restart budget, which is why `contrib/systemd/keryx.service` sets
   `ErrChainUnknown` until `keryx login`.
 - `/health` on a real serve answers `200` for `OK`/`EXPIRING`, for `journal_sent`/`journal_possibly_spent`
   with an unexpired token, and `503` for expired-token blocking journals, quarantine, regression,
-  challenge, corrupt/unreplayable journal and absent/unreadable authority; it makes zero refresh
-  POSTs and zero upstream requests.
+  challenge, `chain_unvouched`, corrupt/unreplayable journal and absent/unreadable authority; it
+  makes zero refresh POSTs and zero upstream requests. A validated partial-apply repair journal
+  does not set `chain_unvouched` (status and health remain healthy; boot/Refresh repairs it).
 - During this daemon's own ticker refresh holding `auth.lock` with an unexpired token, `/health`
   answers `200` `UNKNOWN state_changing` and never starts another POST; during an expired-token 401
   refresh it answers `503` `UNKNOWN state_changing`; after recovery it returns `OK` with the same

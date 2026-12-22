@@ -216,6 +216,8 @@ type healthcheckFixture struct {
 	ctlCalls   string
 	timerState string
 	curlExit   string
+	curlCode   string
+	curlBody   string
 	statusExit string
 	statusJSON string
 	service    string
@@ -234,6 +236,8 @@ func newHealthcheckFixture(t *testing.T) *healthcheckFixture {
 		ctlCalls:   filepath.Join(root, "systemctl.calls"),
 		timerState: filepath.Join(root, "timer.state"),
 		curlExit:   "0",
+		curlCode:   "200",
+		curlBody:   `{"ok":true,"state":"OK","journal_phase":"none","checked_at":"2026-12-21T00:00:00Z"}`,
 		statusExit: "0",
 		statusJSON: `{"state":"OK","reason":"","journal_phase":"none"}`,
 		service:    "active",
@@ -256,7 +260,9 @@ exit 64
 `)
 	writeExecutable(t, filepath.Join(f.bin, "curl"), `#!/bin/sh
 printf '%s\n' "$*" >> "$FAKE_CURL_CALLS"
-exit "${FAKE_CURL_EXIT:-0}"
+if [ "${FAKE_CURL_EXIT:-0}" != "0" ]; then exit "$FAKE_CURL_EXIT"; fi
+printf '%s\n' "$FAKE_CURL_BODY"
+printf '%s\n' "$FAKE_CURL_CODE"
 `)
 	writeExecutable(t, filepath.Join(f.bin, "systemctl"), `#!/bin/sh
 printf '%s\n' "$*" >> "$FAKE_CTL_CALLS"
@@ -308,6 +314,9 @@ func (f *healthcheckFixture) run(t *testing.T) (exitCode int, output string) {
 		"FAKE_CTL_CALLS=" + f.ctlCalls,
 		"FAKE_TIMER_STATE=" + f.timerState,
 		"FAKE_CURL_EXIT=" + f.curlExit,
+		"FAKE_CURL_CODE=" + f.curlCode,
+		"FAKE_CURL_BODY=" + f.curlBody,
+		"KERYX_CURL_TIMEOUT=5",
 		"FAKE_STATUS_EXIT=" + f.statusExit,
 		"FAKE_STATUS_JSON=" + f.statusJSON,
 		"FAKE_SERVICE_STATE=" + f.service,
@@ -358,6 +367,8 @@ func TestHealthcheckBehavior(t *testing.T) {
 	cases := []struct {
 		name           string
 		curlExit       string
+		curlCode       string
+		curlBody       string
 		statusExit     string
 		statusJSON     string
 		service        string
@@ -370,9 +381,50 @@ func TestHealthcheckBehavior(t *testing.T) {
 		forbidOutput   []string
 	}{
 		{
-			name:     "healthy /health exits 0 and touches nothing",
+			name:     "healthy /health and active service exits 0 and touches nothing",
 			curlExit: "0",
 			wantExit: 0, wantCurl: true,
+			wantCtl: []string{"--user is-active keryx.service"},
+		},
+		{
+			name:           "redirect 302 with health-shaped body is failed and does not restart on exit 2",
+			curlExit:       "0",
+			curlCode:       "302",
+			statusExit:     "2",
+			statusJSON:     `{"state":"UNKNOWN","reason":"state_changing","journal_phase":"unknown"}`,
+			service:        "active",
+			wantExit:       1,
+			wantCurl:       true,
+			wantStatusCall: true,
+			wantCtl:        []string{"--user is-active keryx.service"},
+			wantOutput:     []string{"HTTP 302", "not restarting"},
+		},
+		{
+			name:           "plain 200 from another local service is failed and restarts inactive keryx",
+			curlExit:       "0",
+			curlCode:       "200",
+			curlBody:       "<html>not keryx</html>",
+			statusExit:     "0",
+			statusJSON:     `{"state":"OK","journal_phase":"none"}`,
+			service:        "failed",
+			wantExit:       1,
+			wantCurl:       true,
+			wantStatusCall: true,
+			wantCtl:        []string{"--user is-active keryx.service", "--user restart keryx.service"},
+			wantOutput:     []string{"HTTP 200", "restart"},
+		},
+		{
+			name:           "keryx-shaped 200 but inactive service is failed and restarts",
+			curlExit:       "0",
+			curlCode:       "200",
+			statusExit:     "0",
+			statusJSON:     `{"state":"OK","journal_phase":"none"}`,
+			service:        "failed",
+			wantExit:       1,
+			wantCurl:       true,
+			wantStatusCall: true,
+			wantCtl:        []string{"--user is-active keryx.service", "--user restart keryx.service"},
+			wantOutput:     []string{"returned keryx health 200", "keryx.service is failed", "restart"},
 		},
 		{
 			name:           "failed /health with status OK and active service try-restarts the daemon",
@@ -424,6 +476,18 @@ func TestHealthcheckBehavior(t *testing.T) {
 			wantOutput:     []string{"state=UNKNOWN", "reason=journal_sent", "not restarting"},
 		},
 		{
+			name:           "failed /health with status exit 2 chain_unvouched does not restart",
+			curlExit:       "22",
+			statusExit:     "2",
+			statusJSON:     `{"state":"UNKNOWN","reason":"chain_unvouched","journal_phase":"none"}`,
+			service:        "failed",
+			wantExit:       1,
+			wantCurl:       true,
+			wantStatusCall: true,
+			wantCtl:        []string{"--user is-active keryx.service"},
+			wantOutput:     []string{"state=UNKNOWN", "reason=chain_unvouched", "not restarting"},
+		},
+		{
 			name:           "failed /health with status exit 4 does not restart blindly",
 			curlExit:       "22",
 			statusExit:     "4",
@@ -453,6 +517,12 @@ func TestHealthcheckBehavior(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			f := newHealthcheckFixture(t)
 			f.curlExit = c.curlExit
+			if c.curlCode != "" {
+				f.curlCode = c.curlCode
+			}
+			if c.curlBody != "" {
+				f.curlBody = c.curlBody
+			}
 			f.statusExit = c.statusExit
 			f.statusJSON = c.statusJSON
 			f.service = c.service
@@ -468,10 +538,13 @@ func TestHealthcheckBehavior(t *testing.T) {
 			}
 			if c.wantCurl {
 				call := strings.Join(curlCalls, " ")
-				for _, want := range []string{"-fsS", "--noproxy", "*", "--connect-timeout", "2", "--max-time", "http://127.0.0.1:8686/health"} {
+				for _, want := range []string{"-sS", "--noproxy *", "--connect-timeout 2 ", "--max-time 5 ", "-w ", "http://127.0.0.1:8686/health"} {
 					if !strings.Contains(call, want) {
-						t.Fatalf("curl call %q missing %q (fail on non-2xx + short direct loopback timeout)", call, want)
+						t.Fatalf("curl call %q missing %q (exact argv pair: direct loopback with 2 s connect / 5 s total timeout and explicit HTTP status)", call, want)
 					}
+				}
+				if strings.Contains(call, "--connect-timeout 20") || strings.Contains(call, "--max-time 50") {
+					t.Fatalf("curl call %q widened a timeout value", call)
 				}
 			}
 			statusCalls := f.lines(t, f.keryxCalls)

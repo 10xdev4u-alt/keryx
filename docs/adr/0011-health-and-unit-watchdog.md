@@ -37,8 +37,12 @@ five-minute timer/watchdog replacing the port probe. Three facts shaped the impl
   unexpired access token (the token still serves; once it expires they answer 503).
   `UNKNOWN state_changing` is healthy when a direct read-only probe finds a parsable authority, no
   matching quarantine and an unexpired access token. Absent/unreadable authority, unreadable
-  witness or quarantine, `REGRESSED`, `QUARANTINED`, `CHALLENGE`, corrupt/unreplayable journal,
-  `lock_unverifiable` and an expired token blocked by a sent/possibly-spent journal are 503.
+  witness or quarantine, `REGRESSED`, `QUARANTINED`, `CHALLENGE`, `chain_unvouched`, corrupt/
+  unreplayable journal, `lock_unverifiable` and an expired token blocked by a
+  sent/possibly-spent journal are 503. Chain vouch uses the same pure rule as Refresh/Replay:
+  status/health report `UNKNOWN chain_unvouched` (503) when a witness cannot vouch for the
+  authority chain, except for the validated partial-apply journal shape that Refresh/Replay can
+  repair without a POST, which stays healthy.
 - **Lock-held readiness.** Choose a dedicated disk-only health read (`cred.ReadHealth`) over adding
   own-lock awareness to `cred.ReadStatus`. It calls `ReadStatus` first; only on `state_changing`
   does it fall back to `Read` + `CheckQuarantine` + `expires_at > now`, mirroring the checks the
@@ -59,13 +63,17 @@ five-minute timer/watchdog replacing the port probe. Three facts shaped the impl
   `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX`, `Restart=on-failure`, `RestartSec=5`,
   `RestartPreventExitStatus=2`, `TimeoutStopSec=110s`. `keryx-health.timer` fires `OnCalendar=*:0/5`, `Persistent=true`;
   `keryx-health.service` is a oneshot running `scripts/keryx-healthcheck.sh`.
-- **Healthcheck.** `curl` loopback `/health` with `--noproxy '*' --connect-timeout 2 --max-time 5`;
-  200 exits 0. On failure it reads `keryx status --json` and `systemctl --user is-active
-  keryx.service`: status exit 0 restarts the service (`try-restart` when active, `restart`
-  otherwise); status exit 2 or any other exit does not restart. The script logs only closed
-  state/reason words, never disables or stops the timer or daemon, and exits non-zero whenever
-  `/health` failed. The units carry no `OnFailure=`, `Conflicts=`, `Requires=` or `BindsTo=`
-  coupling between health and timer.
+- **Healthcheck.** `curl` loopback `/health` asks for the exact HTTP status and body with
+  `--noproxy '*' --connect-timeout 2 --max-time 5`; healthy requires HTTP 200, the closed keryx
+  health JSON (`ok:true` with closed enums) and `systemctl --user is-active keryx.service` saying
+  `active`, so another local listener/redirect/plain 200 cannot conceal a failed unit. On failure
+  it reads `keryx status --json`: status exit 0 restarts the service (`try-restart` when active,
+  `restart` otherwise); status exit 2 or any other exit does not restart. The script logs only
+  closed state/reason words, never disables or stops the timer or daemon, and exits non-zero
+  whenever `/health` failed. The units carry no `OnFailure=`, `Conflicts=`, `Requires=` or
+  `BindsTo=` coupling between health and timer. Host prerequisites (systemd 262 verified,
+  user-namespace sandbox proof, state-dir override drop-in, rollback that stops timer + health
+  oneshot + daemon and verifies no refresh) are recorded in `docs/runbook/unit.md`.
 - **Watchdog overlap.** The old `ss`-based watchdog stays for 24 h past the cutover as a human
   runbook step. Installing units, stopping Hermes and removing the old watchdog are not done by
   repository code.

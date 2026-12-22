@@ -294,6 +294,18 @@ func TestHealthStatusMapping(t *testing.T) {
 			wantStatus: 200, wantOK: true, wantState: "UNKNOWN", wantReason: "state_changing", wantPhase: "unknown",
 		},
 		{
+			name: "UNKNOWN chain_unvouched is unhealthy",
+			health: Health{OK: true, State: HealthStateUnknown, Reason: HealthReasonChainUnvouched,
+				JournalPhase: HealthJournalNone, CheckedAt: checked},
+			wantStatus: 503, wantOK: false, wantState: "UNKNOWN", wantReason: "chain_unvouched", wantPhase: "none",
+		},
+		{
+			name: "contradictory OK with corrupt journal fails closed",
+			health: Health{OK: true, State: HealthStateOK,
+				JournalPhase: HealthJournalCorrupt, CheckedAt: checked},
+			wantStatus: 503, wantOK: false, wantState: "OK", wantPhase: "corrupt",
+		},
+		{
 			name: "UNKNOWN authority_absent is unhealthy",
 			health: Health{OK: false, State: HealthStateUnknown, Reason: HealthReasonAuthorityAbsent,
 				JournalPhase: HealthJournalNone, CheckedAt: checked},

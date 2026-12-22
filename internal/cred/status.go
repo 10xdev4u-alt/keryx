@@ -39,6 +39,7 @@ const (
 	ReasonNone                 StatusReason = ""
 	ReasonJournalSent          StatusReason = "journal_sent"
 	ReasonJournalPossiblySpent StatusReason = "journal_possibly_spent"
+	ReasonChainUnvouched       StatusReason = "chain_unvouched"
 	ReasonJournalCorrupt       StatusReason = "journal_corrupt"
 	ReasonJournalUnreplayable  StatusReason = "journal_unreplayable"
 	ReasonAuthorityAbsent      StatusReason = "authority_absent"
@@ -111,6 +112,7 @@ type StatusSnapshot struct {
 //	authority absent/unreadable           -> UNKNOWN
 //	witness unreadable                    -> UNKNOWN
 //	witness ahead of authority            -> REGRESSED (a restored snapshot)
+//	witness cannot vouch for chain        -> UNKNOWN chain_unvouched (login needed)
 //	quarantine unreadable                 -> UNKNOWN
 //	quarantine for this chain             -> QUARANTINED
 //	journal corrupt                       -> UNKNOWN
@@ -249,6 +251,11 @@ func readStatusLocked(authPath, stateDir string, now time.Time) StatusSnapshot {
 		}
 		if regressed {
 			snap.State = StateRegressed
+			return snap
+		}
+		if !chainWitnessVouches(c, hw, true, j, journalOK && journalErr == nil) {
+			snap.State = StateUnknown
+			snap.Reason = ReasonChainUnvouched
 			return snap
 		}
 	}

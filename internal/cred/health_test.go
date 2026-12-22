@@ -10,6 +10,44 @@ import (
 	"time"
 )
 
+func TestReadHealthChainUnvouchedIsUnhealthyUntilValidatedRepair(t *testing.T) {
+	now := testNow()
+	refreshFP := Fingerprint("refresh-secret")
+	chain := testChainID("refresh-secret")
+
+	t.Run("unvouched chain is 503", func(t *testing.T) {
+		dir := t.TempDir()
+		auth := writeAuth(t, dir, "access", "refresh-secret", now.Add(time.Hour), 2)
+		state := filepath.Join(dir, "state")
+		writeStatusWitnessChainless(t, state, 2, refreshFP)
+		h := ReadHealth(auth, state, now)
+		if h.OK || h.State != StateUnknown || h.Reason != ReasonChainUnvouched {
+			t.Fatalf("health = %+v, want unhealthy UNKNOWN chain_unvouched", h)
+		}
+	})
+
+	t.Run("validated partial-apply repair journal is healthy", func(t *testing.T) {
+		dir := t.TempDir()
+		auth := writeAuth(t, dir, "access", "refresh-secret", now.Add(time.Hour), 2)
+		state := filepath.Join(dir, "state")
+		writeStatusWitnessChainless(t, state, 1, refreshFP)
+		writeStatusJournal(t, state, Journal{
+			Phase:              PhaseAnswered,
+			Epoch:              1,
+			SentAt:             now,
+			AnsweredAt:         now,
+			RefreshFingerprint: refreshFP,
+			Status:             200,
+			Body:               `{"access_token":"new-access"}`,
+			ChainID:            chain,
+		})
+		h := ReadHealth(auth, state, now)
+		if !h.OK || h.State != StateOK {
+			t.Fatalf("health = %+v, want healthy OK for validated repair journal", h)
+		}
+	})
+}
+
 func TestReadHealthStateMapping(t *testing.T) {
 	now := testNow()
 	refreshFP := Fingerprint("refresh")
