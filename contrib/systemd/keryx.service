@@ -26,8 +26,10 @@ ProtectSystem=strict
 # journal/witness/quarantine live in the state directory. Both directories must
 # exist before start (no "-" prefix); keryx login or the runbook creates them.
 # If XDG_STATE_HOME or KERYX_STATE_DIR overrides the state directory, add a
-# matching ReadWritePaths drop-in (docs/runbook/unit.md "Host prerequisites
-# and state-directory overrides"); this unit only whitelists the defaults.
+# matching ReadWritePaths drop-in here AND give keryx-health.service the same
+# environment in its own drop-in (it runs `keryx status --json` and must read
+# the same state directory). See docs/runbook/unit.md "Host prerequisites and
+# state-directory overrides"; this unit only whitelists the defaults.
 ReadWritePaths=%h/.hermes %h/.local/state/keryx
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 

@@ -64,20 +64,24 @@ five-minute timer/watchdog replacing the port probe. Three facts shaped the impl
   `RestartPreventExitStatus=2`, `TimeoutStopSec=110s`. `keryx-health.timer` fires `OnCalendar=*:0/5`, `Persistent=true`;
   `keryx-health.service` is a oneshot running `scripts/keryx-healthcheck.sh`.
 - **Healthcheck.** `curl` loopback `/health` asks for the exact HTTP status and body with
-  `--noproxy '*' --connect-timeout 2 --max-time 5`; healthy requires HTTP 200, the closed keryx
-  health JSON (`ok:true` with closed enums) and `systemctl --user is-active keryx.service` saying
-  `active`, so another local listener/redirect/plain 200 cannot conceal a failed unit. A valid
-  keryx health 200 while the unit is inactive warns and exits 1 without restarting, because a
-  manual `keryx serve` trial or leftover process already holds the port and an explicit restart
-  would only loop on `EADDRINUSE`. On a failed `/health` it reads `keryx status --json`: status
-  exit 0 restarts the service (`try-restart` when active, `restart` otherwise); status exit 2 or
-  any other exit does not restart. The script logs only closed state/reason words and a
-  three-digit HTTP status, never disables or stops the timer or daemon, and exits non-zero
-  whenever `/health` failed or the unit identity check failed. The units carry no `OnFailure=`,
-  `Conflicts=`, `Requires=` or `BindsTo=` coupling between health and timer. Host prerequisites
-  (systemd 262 verified, user-namespace sandbox proof, state-dir override drop-in, rollback that
-  stops timer + health oneshot + daemon and verifies no refresh) are recorded in
-  `docs/runbook/unit.md`.
+  `--noproxy '*' --connect-timeout 2 --max-time 5`; healthy requires HTTP 200, one of the proxy's
+  healthy normalized bodies, and `systemctl --user is-active keryx.service` saying `active`, so
+  another local listener/redirect/plain 200 cannot conceal a failed unit. The accepted healthy
+  bodies are `OK`/`EXPIRING` with no reason and phase `none`/`sent`/`answered`, or `UNKNOWN` with
+  reason `journal_sent`/`journal_possibly_spent`/`state_changing` and matching phase
+  `sent`/`answered`/`unknown`; all require `ok:true` and an RFC 3339 `checked_at`. Arbitrary
+  reasons, unhealthy or contradictory combinations, and `ok:false` are rejected. A valid keryx
+  health 200 while the unit is inactive warns and exits 1 without restarting, because a manual
+  `keryx serve` trial or leftover process already holds the port and an explicit restart would
+  only loop on `EADDRINUSE`. On a failed `/health` it reads `keryx status --json`: status exit 0
+  restarts the service (`try-restart` when active, `restart` otherwise); status exit 2 or any
+  other exit does not restart. The script logs only closed state/reason words and a three-digit
+  HTTP status, never disables or stops the timer or daemon, and exits non-zero whenever `/health`
+  failed or the unit identity check failed. The units carry no `OnFailure=`, `Conflicts=`,
+  `Requires=` or `BindsTo=` coupling between health and timer. Host prerequisites (systemd 262
+  verified, user-namespace sandbox proof, matching state-dir drop-ins for both `keryx.service`
+  and `keryx-health.service`, rollback that disables the units and stops timer + health oneshot
+  + daemon and verifies no refresh) are recorded in `docs/runbook/unit.md`.
 - **Watchdog overlap.** The old `ss`-based watchdog stays for 24 h past the cutover as a human
   runbook step. Installing units, stopping Hermes and removing the old watchdog are not done by
   repository code.

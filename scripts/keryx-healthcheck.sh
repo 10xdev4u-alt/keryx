@@ -46,9 +46,21 @@ response=$(curl -sS --noproxy '*' --connect-timeout 2 --max-time "$CURL_TIMEOUT"
 code=$(printf '%s\n' "$response" | tail -n 1)
 body=$(printf '%s\n' "$response" | sed '$d' | tr -d '\n')
 
+# A healthy /health body is one of the proxy's normalized 200 shapes. Validate
+# the closed contract here rather than trusting any listener that looks roughly
+# like keryx: reason on OK/EXPIRING must be absent, UNKNOWN may carry only a
+# healthy reason, the journal phase must match that state/reason, and
+# checked_at must be an RFC 3339 timestamp. `ok:false` and unhealthy or
+# contradictory combinations (for example UNKNOWN chain_unvouched, corrupt
+# journal with OK, or an arbitrary reason) are not healthy.
+TS_RE='[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})'
+
 health_ok=0
 if [ "$code" = "200" ] && printf '%s\n' "$body" | grep -Eq \
-    '^\{"ok":true,"state":"(OK|EXPIRING|UNKNOWN)"(,"reason":"[a-z_]+")?,"journal_phase":"(none|sent|answered|corrupt|unknown)","checked_at":"[^"]+"\}$'; then
+    -e '^\{"ok":true,"state":"(OK|EXPIRING)","journal_phase":"(none|sent|answered)","checked_at":"'"$TS_RE"'"\}$' \
+    -e '^\{"ok":true,"state":"UNKNOWN","reason":"journal_sent","journal_phase":"sent","checked_at":"'"$TS_RE"'"\}$' \
+    -e '^\{"ok":true,"state":"UNKNOWN","reason":"journal_possibly_spent","journal_phase":"answered","checked_at":"'"$TS_RE"'"\}$' \
+    -e '^\{"ok":true,"state":"UNKNOWN","reason":"state_changing","journal_phase":"unknown","checked_at":"'"$TS_RE"'"\}$'; then
     health_ok=1
 fi
 

@@ -600,3 +600,84 @@ func TestHealthcheckBehavior(t *testing.T) {
 		})
 	}
 }
+
+// TestHealthcheckClosedHealthContract pins the /health body the script accepts
+// as healthy: only the proxy's normalized 200 shapes with a closed reason,
+// matching journal phase and RFC 3339 timestamp. A listener that merely looks
+// like keryx, or returns an unhealthy/contradictory combination, must not be
+// treated as a healthy managed daemon.
+func TestHealthcheckClosedHealthContract(t *testing.T) {
+	valid := []struct {
+		name string
+		body string
+	}{
+		{"OK none", `{"ok":true,"state":"OK","journal_phase":"none","checked_at":"2026-12-21T00:00:00Z"}`},
+		{"EXPIRING answered fractional timestamp", `{"ok":true,"state":"EXPIRING","journal_phase":"answered","checked_at":"2026-12-21T12:34:56.123456789Z"}`},
+		{"UNKNOWN journal_sent", `{"ok":true,"state":"UNKNOWN","reason":"journal_sent","journal_phase":"sent","checked_at":"2026-12-21T00:00:00Z"}`},
+		{"UNKNOWN journal_possibly_spent", `{"ok":true,"state":"UNKNOWN","reason":"journal_possibly_spent","journal_phase":"answered","checked_at":"2026-12-21T00:00:00Z"}`},
+		{"UNKNOWN state_changing", `{"ok":true,"state":"UNKNOWN","reason":"state_changing","journal_phase":"unknown","checked_at":"2026-12-21T00:00:00Z"}`},
+		{"UNKNOWN state_changing offset timestamp", `{"ok":true,"state":"UNKNOWN","reason":"state_changing","journal_phase":"unknown","checked_at":"2026-12-21T00:00:00+00:00"}`},
+	}
+	for _, tc := range valid {
+		t.Run("accepts "+tc.name, func(t *testing.T) {
+			f := newHealthcheckFixture(t)
+			f.curlBody = tc.body
+			code, output := f.run(t)
+			if code != 0 {
+				t.Fatalf("exit = %d, want 0 for healthy body\noutput:\n%s", code, output)
+			}
+			if got := f.lines(t, f.keryxCalls); len(got) != 0 {
+				t.Fatalf("keryx calls = %v, want none on a healthy /health", got)
+			}
+			if got := f.lines(t, f.ctlCalls); strings.Join(got, "|") != "--user is-active keryx.service" {
+				t.Fatalf("systemctl calls = %v, want only is-active", got)
+			}
+			f.assertTimerUntouched(t)
+		})
+	}
+
+	invalid := []struct {
+		name string
+		body string
+	}{
+		{"ok true with chain_unvouched", `{"ok":true,"state":"UNKNOWN","reason":"chain_unvouched","journal_phase":"none","checked_at":"2026-12-21T00:00:00Z"}`},
+		{"arbitrary lowercase reason", `{"ok":true,"state":"UNKNOWN","reason":"banana","journal_phase":"none","checked_at":"2026-12-21T00:00:00Z"}`},
+		{"OK with corrupt journal phase", `{"ok":true,"state":"OK","journal_phase":"corrupt","checked_at":"2026-12-21T00:00:00Z"}`},
+		{"OK with unknown journal phase", `{"ok":true,"state":"OK","journal_phase":"unknown","checked_at":"2026-12-21T00:00:00Z"}`},
+		{"non-timestamp checked_at", `{"ok":true,"state":"OK","journal_phase":"none","checked_at":"yesterday"}`},
+		{"missing checked_at", `{"ok":true,"state":"OK","journal_phase":"none"}`},
+		{"journal_sent with wrong phase", `{"ok":true,"state":"UNKNOWN","reason":"journal_sent","journal_phase":"none","checked_at":"2026-12-21T00:00:00Z"}`},
+		{"journal_possibly_spent with wrong phase", `{"ok":true,"state":"UNKNOWN","reason":"journal_possibly_spent","journal_phase":"sent","checked_at":"2026-12-21T00:00:00Z"}`},
+		{"state_changing with wrong phase", `{"ok":true,"state":"UNKNOWN","reason":"state_changing","journal_phase":"none","checked_at":"2026-12-21T00:00:00Z"}`},
+		{"reason on OK", `{"ok":true,"state":"OK","reason":"journal_sent","journal_phase":"none","checked_at":"2026-12-21T00:00:00Z"}`},
+		{"ok false", `{"ok":false,"state":"UNKNOWN","reason":"authority_absent","journal_phase":"none","checked_at":"2026-12-21T00:00:00Z"}`},
+	}
+	for _, tc := range invalid {
+		t.Run("rejects "+tc.name, func(t *testing.T) {
+			f := newHealthcheckFixture(t)
+			f.curlBody = tc.body
+			f.statusExit = "2"
+			f.statusJSON = `{"state":"UNKNOWN","reason":"state_changing","journal_phase":"unknown"}`
+			code, output := f.run(t)
+			if code != 1 {
+				t.Fatalf("exit = %d, want 1 for invalid body\noutput:\n%s", code, output)
+			}
+			// Calling status proves health_ok stayed 0 instead of accepting the body.
+			if got := f.lines(t, f.keryxCalls); len(got) != 1 || got[0] != "status --json" {
+				t.Fatalf("keryx calls = %v, want exactly [status --json] after rejecting the body", got)
+			}
+			if got := f.lines(t, f.ctlCalls); strings.Join(got, "|") != "--user is-active keryx.service" {
+				t.Fatalf("systemctl calls = %v, want only is-active (status exit 2 must not restart)", got)
+			}
+			for _, want := range []string{"HTTP 200", "not restarting"} {
+				if !strings.Contains(output, want) {
+					t.Fatalf("output = %q, want substring %q", output, want)
+				}
+			}
+			if strings.Contains(output, tc.body) {
+				t.Fatalf("output leaked the /health body: %q", output)
+			}
+			f.assertTimerUntouched(t)
+		})
+	}
+}

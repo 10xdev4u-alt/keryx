@@ -39,11 +39,11 @@ durations only, so no token, body, header or fingerprint can reach a rendered su
 Precedence follows the refresher, so status cannot call a state healthy that `Refresh` or `Replay`
 would refuse: absent or unreadable authority is `UNKNOWN` (`reason` names which); unreadable witness
 is `UNKNOWN`; an authority epoch below the witness (or an epochless authority carrying the witnessed
-refresh chain) is `REGRESSED`; unreadable quarantine is `UNKNOWN`; a quarantine for the current
-refresh chain is `QUARANTINED`; unreadable journal is `UNKNOWN`; a matching journal ahead of the
-authority is `REGRESSED`; a witness whose chain id cannot vouch for the authority's chain (no
+refresh chain) is `REGRESSED`; a witness whose chain id cannot vouch for the authority's chain (no
 matching chain id and no validated current-build partial-apply journal) is `UNKNOWN` with reason
-`chain_unvouched` (run `keryx login`); a matching answered non-200 journal is classified with the refresher's
+`chain_unvouched` (run `keryx login`); unreadable quarantine is `UNKNOWN`; a quarantine for the
+current refresh chain is `QUARANTINED`; unreadable journal is `UNKNOWN`; a matching journal ahead of
+the authority is `REGRESSED`; a matching answered non-200 journal is classified with the refresher's
 `terminalOrRetryable`, so a challenge (`428`, or `challenge_required` on a non-5xx answer;
 `x-vercel-mitigated` makes only 403/428/429 an edge-retryable answer) is `CHALLENGE`, a terminal
 refusal that kept its journal because the quarantine write failed is `QUARANTINED`, and a matching

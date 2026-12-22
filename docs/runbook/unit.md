@@ -90,12 +90,33 @@ on a status exit 2.
   `PrivateTmp=yes`; it needs no `ReadWritePaths`. The repository does not set `PrivateUsers=yes`
   because some hosts run without user namespaces; the probe above is the host-side proof.
 - **State directory override.** The unit's `ReadWritePaths=%h/.hermes %h/.local/state/keryx`
-  matches keryx's default state directory. If the daemon is configured with a non-default
-  `XDG_STATE_HOME` or `KERYX_STATE_DIR`, its owner lock and state writes need that directory
-  writable too: add a drop-in such as
-  `~/.config/systemd/user/keryx.service.d/state-dir.conf` setting the matching environment and
-  `ReadWritePaths=%h/.hermes <your-state-dir>` (directories, not files), and recreate the
-  directories before start. If `--addr` changes the port, set `KERYX_HEALTH_URL` for
+  matches keryx's default state directory. `cred.StateDir` resolves `KERYX_STATE_DIR` first, then
+  `$XDG_STATE_HOME/keryx`, then `~/.local/state/keryx`. If the daemon uses a non-default
+  directory, **both** services must point at it: `keryx.service` needs it writable (its owner lock
+  and journal/witness/quarantine writes), and `keryx-health.service` runs `keryx status --json`,
+  which must read the same journal/witness/quarantine. If the health service keeps reading the
+  empty default directory it can report `OK` while the daemon's own directory holds a quarantine
+  or corrupt journal, and the timer would keep requesting fruitless restarts. Give both services
+  the same environment with drop-ins, for example:
+
+  ```ini
+  # ~/.config/systemd/user/keryx.service.d/state-dir.conf
+  [Service]
+  Environment=KERYX_STATE_DIR=%h/.local/state/keryx-alt
+  ReadWritePaths=%h/.hermes %h/.local/state/keryx-alt
+  ```
+
+  ```ini
+  # ~/.config/systemd/user/keryx-health.service.d/state-dir.conf
+  [Service]
+  Environment=KERYX_STATE_DIR=%h/.local/state/keryx-alt
+  ```
+
+  `ReadWritePaths` entries are directories, not files, and must exist before start. If you set
+  `XDG_STATE_HOME` instead, set the same `XDG_STATE_HOME` in both drop-ins and whitelist
+  `$XDG_STATE_HOME/keryx` (the `/keryx` subdirectory `cred.StateDir` appends), not the parent
+  unless that is the directory you mean to allow. `keryx-health.service` only reads, so it needs
+  no `ReadWritePaths`. If `--addr` changes the port, set `KERYX_HEALTH_URL` for
   `keryx-health.service` to the same address.
 - **Service path.** `keryx` and `keryx-healthcheck.sh` are installed at `%h/.local/bin/...` as in
   the install commands above; `systemd-analyze verify` runs against a staged throwaway HOME so it
@@ -168,10 +189,16 @@ downtime). `keryx-health.service` is a `Type=oneshot` that runs `keryx-healthche
 
 1. `curl -sS --noproxy '*' --connect-timeout 2 --max-time 5 -w '\n%{http_code}'
    http://127.0.0.1:8686/health` (redirects are not followed). The check is healthy only when the
-   exact HTTP status is `200`, the body is the closed keryx health JSON (`ok:true`, closed
-   `state`/optional `reason`/`journal_phase`, `checked_at`) and `systemctl --user is-active
-   keryx.service` says `active`. That prevents another local service on 8686, a redirect, a plain
-   200 or a stale listener from hiding a failed keryx unit. On success exit `0`; nothing else runs.
+   exact HTTP status is `200`, the body is one of the proxy's healthy normalized shapes and
+   `systemctl --user is-active keryx.service` says `active`. Those shapes are `OK`/`EXPIRING` with
+   no `reason` and `journal_phase` `none`, `sent` or `answered`; or `UNKNOWN` with `reason`
+   `journal_sent`/`journal_possibly_spent`/`state_changing` and the matching `journal_phase`
+   `sent`/`answered`/`unknown`; in all cases `checked_at` must be an RFC 3339 timestamp and `ok`
+   must be `true`. Arbitrary reasons, unhealthy or contradictory combinations (for example
+   `UNKNOWN chain_unvouched`, `journal_phase:"corrupt"` with `OK`, `ok:false`) and non-timestamp
+   `checked_at` values are not healthy. This prevents another local service on 8686, a redirect, a
+   plain 200 or a stale listener from hiding a failed keryx unit. On success exit `0`; nothing
+   else runs.
 2. If a valid keryx health `200` answers while `keryx.service` is not `active`, the script logs
    that a keryx listener already holds the port and exits `1` **without restarting** (and without
    calling `keryx status`). A manual `keryx serve` trial or a leftover process owns the port;
@@ -224,14 +251,19 @@ watchdog.
 - **Before enabling:** nothing changed; leave the units disabled.
 - **Units enabled, before the first refresh rotation:** stopping only the timer or daemon is not
   enough: an in-flight `keryx-health.service` oneshot can still observe status exit 0 and issue an
-  explicit restart after the operator stops the daemon. Stop in this order:
-  `systemctl --user stop keryx-health.timer keryx-health.service keryx.service`, then wait for
-  `systemctl --user list-jobs` to empty and verify `systemctl --user is-active` reports both units
-  inactive (stopping the health service terminates its check; stopping the daemon releases
-  `auth.lock`). Re-check that no new refresh landed (`keryx status --json` / authority epoch and
-  journal unchanged) before allowing Hermes to resume on 8645, because the old Hermes proxy can
-  still be started on 8645 while the refresh token is unspent. Keep the old `ss` watchdog running
-  during this window.
+  explicit restart after the operator stops the daemon, and stopped-but-enabled units start again
+  when the user manager restarts (next login or reboot). Disable both units, then stop in this
+  order:
+  `systemctl --user disable keryx-health.timer keryx.service`, then
+  `systemctl --user stop keryx-health.timer keryx-health.service keryx.service`. Wait for
+  `systemctl --user list-jobs` to empty and verify `systemctl --user is-active` reports
+  `keryx.service` and `keryx-health.service` inactive (and the timer inactive), and
+  `systemctl --user is-enabled` reports `keryx.service` and `keryx-health.timer` disabled
+  (stopping the health service terminates its check; stopping the daemon releases `auth.lock`).
+  Re-check that no new refresh landed (`keryx status --json` / authority epoch and journal
+  unchanged) before allowing Hermes to resume on 8645, because the old Hermes proxy can still be
+  started on 8645 while the refresh token is unspent. Keep the old `ss` watchdog running during
+  this window.
 - **After the first rotation:** stopping `keryx.service` does not make Hermes's credential usable
   again (Hermes's refresh token is spent); the real recovery is `keryx login` and starting
   `keryx.service` again. `/health` and `status` remain read-only, so they are safe to run at any
