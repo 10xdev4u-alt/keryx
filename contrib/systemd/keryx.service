@@ -25,6 +25,9 @@ ProtectSystem=strict
 # Directories, not files: Write renames a temp file beside the target and the
 # journal/witness/quarantine live in the state directory. Both directories must
 # exist before start (no "-" prefix); keryx login or the runbook creates them.
+# If XDG_STATE_HOME or KERYX_STATE_DIR overrides the state directory, add a
+# matching ReadWritePaths drop-in (docs/runbook/unit.md "Host prerequisites
+# and state-directory overrides"); this unit only whitelists the defaults.
 ReadWritePaths=%h/.hermes %h/.local/state/keryx
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 
