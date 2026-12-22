@@ -72,7 +72,10 @@ type Health struct {
 type HealthFunc func(ctx context.Context) Health
 
 // healthPayload is the exact JSON wire schema. Keep it in step with
-// docs/subsystems/proxy.md and docs/runbook/unit.md.
+// docs/subsystems/proxy.md and docs/runbook/unit.md, and with the byte-exact
+// healthy-body patterns in scripts/keryx-healthcheck.sh: a new field or
+// reordering makes the watchdog reject this daemon and restart it every tick
+// until the script ships alongside.
 type healthPayload struct {
 	OK           bool               `json:"ok"`
 	State        HealthState        `json:"state"`

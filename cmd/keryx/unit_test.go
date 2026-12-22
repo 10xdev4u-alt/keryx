@@ -650,7 +650,7 @@ func TestHealthcheckClosedHealthContract(t *testing.T) {
 		{"journal_possibly_spent with wrong phase", `{"ok":true,"state":"UNKNOWN","reason":"journal_possibly_spent","journal_phase":"sent","checked_at":"2026-12-21T00:00:00Z"}`},
 		{"state_changing with wrong phase", `{"ok":true,"state":"UNKNOWN","reason":"state_changing","journal_phase":"none","checked_at":"2026-12-21T00:00:00Z"}`},
 		{"reason on OK", `{"ok":true,"state":"OK","reason":"journal_sent","journal_phase":"none","checked_at":"2026-12-21T00:00:00Z"}`},
-		{"ok false", `{"ok":false,"state":"UNKNOWN","reason":"authority_absent","journal_phase":"none","checked_at":"2026-12-21T00:00:00Z"}`},
+		{"ok false with OK shape", `{"ok":false,"state":"OK","journal_phase":"none","checked_at":"2026-12-21T00:00:00Z"}`},
 	}
 	for _, tc := range invalid {
 		t.Run("rejects "+tc.name, func(t *testing.T) {
