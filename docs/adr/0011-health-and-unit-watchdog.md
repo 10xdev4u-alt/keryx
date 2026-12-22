@@ -30,7 +30,9 @@ five-minute timer/watchdog replacing the port probe. Three facts shaped the impl
   only when `ok` is true; 503 otherwise. The proxy re-validates the closed enums and forces `ok`
   false for any pair outside the allowlist, so a wiring bug cannot publish a quarantined credential
   as healthy.
-- **Healthy allowlist.** `OK` and `EXPIRING` are healthy. `UNKNOWN journal_sent` and
+- **Healthy allowlist.** `OK` and `EXPIRING` are healthy. `EXPIRING` includes an already-expired
+  access token when no journal blocks refresh: `/health` reports daemon/credential ownership and an
+  open refresh path, not upstream reachability. `UNKNOWN journal_sent` and
   `UNKNOWN journal_possibly_spent` are healthy while the snapshot shows an authority and an
   unexpired access token (the token still serves; once it expires they answer 503).
   `UNKNOWN state_changing` is healthy when a direct read-only probe finds a parsable authority, no
@@ -55,7 +57,7 @@ five-minute timer/watchdog replacing the port probe. Three facts shaped the impl
   `NoNewPrivileges=yes`, `PrivateTmp=yes`, `ProtectSystem=strict`,
   `ReadWritePaths=%h/.hermes %h/.local/state/keryx` (directories, because writes are temp+rename),
   `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX`, `Restart=on-failure`, `RestartSec=5`,
-  `RestartPreventExitStatus=2`. `keryx-health.timer` fires `OnCalendar=*:0/5`, `Persistent=true`;
+  `RestartPreventExitStatus=2`, `TimeoutStopSec=110s`. `keryx-health.timer` fires `OnCalendar=*:0/5`, `Persistent=true`;
   `keryx-health.service` is a oneshot running `scripts/keryx-healthcheck.sh`.
 - **Healthcheck.** `curl` loopback `/health` with `--noproxy '*' --connect-timeout 2 --max-time 5`;
   200 exits 0. On failure it reads `keryx status --json` and `systemctl --user is-active

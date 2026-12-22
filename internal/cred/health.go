@@ -38,8 +38,10 @@ type HealthSnapshot struct {
 // the clock for expiry comparisons; zero means time.Now().UTC().
 //
 // Healthy (OK true, HTTP 200):
-//   - OK or EXPIRING: the normal snapshot says the credential is servable and
-//     the ticker owns refresh;
+//   - OK or EXPIRING: the normal snapshot says the credential is readable and
+//     the refresh path/ticker owns the grant (EXPIRING includes an already-
+//     expired access token when no blocking journal exists; health reports
+//     credential ownership and an open refresh path, not upstream reachability);
 //   - UNKNOWN journal_sent or journal_possibly_spent with a present authority
 //     and an access token whose expires_at is after now: the unexpired token
 //     still serves; once it expires those states answer 503;

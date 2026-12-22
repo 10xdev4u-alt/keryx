@@ -14,6 +14,9 @@ ExecStart=%h/.local/bin/keryx serve
 Restart=on-failure
 RestartSec=5
 RestartPreventExitStatus=2
+# Shutdown can wait 10 s for connections plus 75 s for an in-flight refresh
+# answer (cmd/keryx/serve.go); leave margin above that within systemd's default.
+TimeoutStopSec=110s
 # Sandbox: the daemon needs loopback sockets, reads ~/.hermes/auth.json and
 # writes only ~/.hermes (atomic temp beside auth.json) and its own state dir.
 NoNewPrivileges=yes

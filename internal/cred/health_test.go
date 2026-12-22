@@ -39,6 +39,18 @@ func TestReadHealthStateMapping(t *testing.T) {
 			wantOK: true, wantState: StateExpiring, wantPhase: JournalPhaseNone,
 		},
 		{
+			// EXPIRING is a status/ticker state, not a promise that expires_at is
+			// in the future: with no blocking journal the refresh path and
+			// ticker still own the grant, so /health stays 200 and reports
+			// daemon/credential ownership rather than upstream reachability.
+			name: "EXPIRING with an already-expired token stays healthy (refresh path open)",
+			setup: func(t *testing.T, auth, state string) {
+				writeAuth(t, filepath.Dir(auth), "access", "refresh", now.Add(-time.Hour), 7)
+				writeStatusWitness(t, state, 7, refreshFP)
+			},
+			wantOK: true, wantState: StateExpiring, wantPhase: JournalPhaseNone,
+		},
+		{
 			name: "sent journal with unexpired token is healthy",
 			setup: func(t *testing.T, auth, state string) {
 				writeAuth(t, filepath.Dir(auth), "access", "refresh", now.Add(5*time.Minute), 7)

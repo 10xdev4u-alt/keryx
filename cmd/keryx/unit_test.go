@@ -108,6 +108,9 @@ func TestSystemdUnitSandboxAndRestartPolicy(t *testing.T) {
 	if got := keryx.one(t, "Service", "RestartPreventExitStatus"); got != "2" {
 		t.Errorf("keryx.service RestartPreventExitStatus = %q, want 2 (exit 2 must not restart-loop)", got)
 	}
+	if got := keryx.one(t, "Service", "TimeoutStopSec"); got != "110s" {
+		t.Errorf("keryx.service TimeoutStopSec = %q, want 110s (10s drain + 75s refresh wait + margin)", got)
+	}
 	if got := keryx.one(t, "Service", "NoNewPrivileges"); got != "yes" {
 		t.Errorf("keryx.service NoNewPrivileges = %q, want yes", got)
 	}
@@ -465,9 +468,9 @@ func TestHealthcheckBehavior(t *testing.T) {
 			}
 			if c.wantCurl {
 				call := strings.Join(curlCalls, " ")
-				for _, want := range []string{"--noproxy", "*", "--max-time", "http://127.0.0.1:8686/health"} {
+				for _, want := range []string{"-fsS", "--noproxy", "*", "--connect-timeout", "2", "--max-time", "http://127.0.0.1:8686/health"} {
 					if !strings.Contains(call, want) {
-						t.Fatalf("curl call %q missing %q (short timeout + direct loopback)", call, want)
+						t.Fatalf("curl call %q missing %q (fail on non-2xx + short direct loopback timeout)", call, want)
 					}
 				}
 			}

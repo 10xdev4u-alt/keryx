@@ -151,7 +151,7 @@ detects that and appends the frame **only** on a clean EOF with no `[DONE]` seen
 - A response body never appears in a log, a UI event, or an error.
 - `/health` passes the Host/Origin/Sec-Fetch-Site/body gates, refuses wrong methods with `404`,
   makes zero upstream requests and zero token/rotator calls, and answers `200` only for `OK`,
-  `EXPIRING`, `journal_sent`/`journal_possibly_spent` with an unexpired token, or `state_changing`
+  `EXPIRING` (including expired token with open refresh path), `journal_sent`/`journal_possibly_spent` with an unexpired token, or `state_changing`
   with `ok:true`; `QUARANTINED`, `REGRESSED`, `CHALLENGE`, corrupt/unreplayable journal, absent or
   unreadable authority and a nil checker are `503`. The body carries only the closed fields and
   never echoes request headers, body or tokens (`internal/proxy/health_test.go`).

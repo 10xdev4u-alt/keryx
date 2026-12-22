@@ -211,7 +211,8 @@ with unknown presences; `ReadHealth` then asks the same read-only readiness ques
 path asks (`cred.Read`, `cred.CheckQuarantine`, unexpired `expires_at`) and reports `ok:true` with
 `state:"UNKNOWN", reason:"state_changing", journal_phase:"unknown"` only if an unexpired token can
 still serve. That avoids a false 503 during the ticker's 75 s refresh POST while keeping `status`
-conservative. `OK`/`EXPIRING` are healthy; `journal_sent`/`journal_possibly_spent` are healthy only
+conservative. `OK`/`EXPIRING` are healthy (`EXPIRING` includes an expired token with an open refresh path);
+`journal_sent`/`journal_possibly_spent` are healthy only
 while the snapshot's access token is unexpired; absent/unreadable authority, witness/quarantine
 problems, `REGRESSED`, `QUARANTINED`, `CHALLENGE`, corrupt/unreplayable journal, `lock_unverifiable`
 and an expired token blocked by a sent/possibly-spent journal are `503`.

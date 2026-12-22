@@ -65,6 +65,7 @@ have `systemd-analyze`; the Go tests pin the unit directives and healthcheck dec
 | `ProtectSystem=strict` | the whole filesystem is read-only to the daemon except the two paths below |
 | `ReadWritePaths=%h/.hermes %h/.local/state/keryx` | **directories, not files**: `Write` creates a temp file beside `auth.json` and `rename`s it, and the journal, witness and quarantine live in the state dir; a file entry would make every refresh `EROFS` |
 | `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX` | loopback listeners/outbound HTTPS and the local sockets only |
+| `TimeoutStopSec=110s` | shutdown may drain 10 s plus wait 75 s for an in-flight refresh answer; 110 s leaves margin inside systemd's default |
 
 Restart policy: `Restart=on-failure`, `RestartSec=5`, `RestartPreventExitStatus=2`. Exit 5 (lock
 contended at boot / listener failure) and exit 3 (already running or port busy) restart after five
@@ -104,7 +105,7 @@ object, and the checker never receives request data. Unknown enum values or a co
 
 | Snapshot | `ok` / HTTP | Why |
 |---|---|---|
-| `OK`, `EXPIRING` | `true` / `200` | credential readable, servable; ticker owns refresh |
+| `OK`, `EXPIRING` | `true` / `200` | credential readable and the refresh path/ticker owns the grant. `EXPIRING` includes an already-expired access token when no journal blocks refresh: `/health` reports daemon/credential ownership and an open refresh path, not upstream reachability |
 | `UNKNOWN` `journal_sent` or `journal_possibly_spent` with authority present and an **unexpired** access token | `true` / `200` | the on-disk token still serves; nothing may re-POST |
 | `UNKNOWN` `state_changing` (auth.lock held) with a readable authority, no matching quarantine and an **unexpired** access token | `true` / `200` | the serving path reads the authority without `auth.lock`; the token still serves |
 | `UNKNOWN` `journal_sent` / `journal_possibly_spent` with an expired token | `false` / `503` | expired and forbidden to refresh |
