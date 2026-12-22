@@ -172,8 +172,14 @@ downtime). `keryx-health.service` is a `Type=oneshot` that runs `keryx-healthche
    `state`/optional `reason`/`journal_phase`, `checked_at`) and `systemctl --user is-active
    keryx.service` says `active`. That prevents another local service on 8686, a redirect, a plain
    200 or a stale listener from hiding a failed keryx unit. On success exit `0`; nothing else runs.
-2. On any failure (including a keryx-shaped 200 while `keryx.service` is not active), run
-   `keryx status --json` and use the service state already read:
+2. If a valid keryx health `200` answers while `keryx.service` is not `active`, the script logs
+   that a keryx listener already holds the port and exits `1` **without restarting** (and without
+   calling `keryx status`). A manual `keryx serve` trial or a leftover process owns the port;
+   restarting the managed unit would only hit `EADDRINUSE` and, with `Restart=on-failure`, loop
+   every five seconds, with each tick resetting the start-rate limiter. Stop the manual run or fix
+   the unit. If you run a manual trial on 8686 anyway, stop `keryx-health.timer` for its duration.
+3. On a failed `/health` (non-200 status, redirect, any body other than the closed keryx health
+   JSON), run `keryx status --json` and use the service state already read:
 
 | `status --json` exit | Service state | Action |
 |---|---|---|
@@ -198,10 +204,10 @@ failed-health runs that assert no `disable`/`stop`/`mask` call and no restart on
 ## Exit-2 no restart loop
 
 `keryx.service` has `RestartPreventExitStatus=2` so a credential that needs a human (absent,
-unreadable, quarantined, regressed, challenge, corrupt journal) leaves the unit failed instead of
-restarting every five seconds. The timer keeps firing, `/health` keeps saying `503`, `status --json`
-says `2`, and the healthcheck logs `status exit 2 ... human action required; not restarting` without
-touching the service. A human runs `keryx status` and follows [login.md](login.md); `keryx login`
+unreadable, quarantined, regressed, challenge, corrupt journal, `chain_unvouched`) leaves the unit
+failed instead of restarting every five seconds. The timer keeps firing, `/health` keeps saying
+`503`, `status --json` says `2`, and the healthcheck logs `status exit 2 ... human action required;
+not restarting` without touching the service. A human runs `keryx status` and follows [login.md](login.md); `keryx login`
 replaces the grant, `/health` recovers to `200`, and the next timer tick is a no-op.
 
 ## Keeping the old `ss`-based watchdog for 24 h past the swap

@@ -5,7 +5,11 @@
 #    HTTP 200 whose body is the closed keryx health JSON (ok:true with closed
 #    enums) AND keryx.service is active: a different local service on the port
 #    or a redirect must not look like a healthy managed daemon. On success exit
-#    0 and touch nothing.
+#    0 and touch nothing. If a keryx health 200 answers while the managed unit
+#    is not active (for example a manual `keryx serve` trial or a lingering
+#    process), warn and exit 1 without restarting: a restart would only collide
+#    with the listener already holding the port (EADDRINUSE), and starting the
+#    unit on every tick would loop.
 # 2. Otherwise ask `keryx status --json` for the disk credential state (we
 #    already read systemctl --user is-active keryx.service):
 #      - status exit 0 (OK/EXPIRING): the credential is not human-blocked. If
@@ -58,11 +62,22 @@ if [ "$health_ok" = 1 ] && [ "$service_state" = "active" ]; then
     exit 0
 fi
 
+# A real keryx /health 200 with an inactive unit means something else (a manual
+# run or a leftover process) already serves the port. Do not restart: the
+# managed unit cannot bind while that listener holds the port, and Restart=
+# would turn every tick into an EADDRINUSE loop.
 if [ "$health_ok" = 1 ]; then
-    log "GET $HEALTH_URL returned keryx health 200 but keryx.service is $service_state; treating as failed"
-else
-    log "GET $HEALTH_URL failed (HTTP ${code:-none}); checking keryx status --json and service state"
+    log "GET $HEALTH_URL returned keryx health 200 but keryx.service is $service_state; not restarting (a keryx listener already holds the port; stop the manual run or fix the unit)"
+    exit 1
 fi
+
+# Only a three-digit HTTP status from curl may reach the log; never arbitrary
+# bytes a foreign listener might have placed on loopback.
+log_code=none
+case "$code" in
+    [0-9][0-9][0-9]) log_code="$code" ;;
+esac
+log "GET $HEALTH_URL failed (HTTP $log_code); checking keryx status --json and service state"
 
 status_out=$("$KERYX_BIN" status --json 2>/dev/null)
 status_code=$?

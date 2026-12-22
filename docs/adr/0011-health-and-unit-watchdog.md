@@ -66,14 +66,18 @@ five-minute timer/watchdog replacing the port probe. Three facts shaped the impl
 - **Healthcheck.** `curl` loopback `/health` asks for the exact HTTP status and body with
   `--noproxy '*' --connect-timeout 2 --max-time 5`; healthy requires HTTP 200, the closed keryx
   health JSON (`ok:true` with closed enums) and `systemctl --user is-active keryx.service` saying
-  `active`, so another local listener/redirect/plain 200 cannot conceal a failed unit. On failure
-  it reads `keryx status --json`: status exit 0 restarts the service (`try-restart` when active,
-  `restart` otherwise); status exit 2 or any other exit does not restart. The script logs only
-  closed state/reason words, never disables or stops the timer or daemon, and exits non-zero
-  whenever `/health` failed. The units carry no `OnFailure=`, `Conflicts=`, `Requires=` or
-  `BindsTo=` coupling between health and timer. Host prerequisites (systemd 262 verified,
-  user-namespace sandbox proof, state-dir override drop-in, rollback that stops timer + health
-  oneshot + daemon and verifies no refresh) are recorded in `docs/runbook/unit.md`.
+  `active`, so another local listener/redirect/plain 200 cannot conceal a failed unit. A valid
+  keryx health 200 while the unit is inactive warns and exits 1 without restarting, because a
+  manual `keryx serve` trial or leftover process already holds the port and an explicit restart
+  would only loop on `EADDRINUSE`. On a failed `/health` it reads `keryx status --json`: status
+  exit 0 restarts the service (`try-restart` when active, `restart` otherwise); status exit 2 or
+  any other exit does not restart. The script logs only closed state/reason words and a
+  three-digit HTTP status, never disables or stops the timer or daemon, and exits non-zero
+  whenever `/health` failed or the unit identity check failed. The units carry no `OnFailure=`,
+  `Conflicts=`, `Requires=` or `BindsTo=` coupling between health and timer. Host prerequisites
+  (systemd 262 verified, user-namespace sandbox proof, state-dir override drop-in, rollback that
+  stops timer + health oneshot + daemon and verifies no refresh) are recorded in
+  `docs/runbook/unit.md`.
 - **Watchdog overlap.** The old `ss`-based watchdog stays for 24 h past the cutover as a human
   runbook step. Installing units, stopping Hermes and removing the old watchdog are not done by
   repository code.
