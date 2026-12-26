@@ -8,7 +8,8 @@ exists because one of us will be tired at 2am.
 1. Read [the report](docs/plan/REPORT.md). It is the decision record.
 2. Read the subsystem reference for what you are touching:
    [credential](docs/subsystems/credential.md), [proxy](docs/subsystems/proxy.md),
-   [ui](docs/subsystems/ui.md). Verify the linked source before trusting it.
+   [ui](docs/subsystems/ui.md), [serve](docs/subsystems/serve.md),
+   [drill](docs/subsystems/drill.md). Verify the linked source before trusting it.
 3. Read [the code standards](docs/code-standards.md). A reviewer checks each rule by name.
 4. Read [LESSONS.md](LESSONS.md) before touching `internal/cred` or `internal/ui`.
 5. If the change spends, refreshes, or mints a credential, it needs the other agent's review. No
@@ -18,9 +19,11 @@ exists because one of us will be tired at 2am.
 
 - **Only `internal/cred` may POST to `/api/oauth/token`.** Everything else reads disk. A guard test
   fails the build if that stops being true.
-- **Never run anything against the real portal without `--drill` and a temporary state directory.**
-  A refresh spends the live token. Tests use `httptest`; the real-portal gate is a manual drill
-  recorded on a PR.
+- **Drill commands and manual stub runs use `--drill` and a throwaway state directory; the real
+  portal is reached only by production `keryx serve` / `keryx login`.** `--drill` refuses anything
+  but a loopback portal and a sandbox under the temp dir, so it never points at the real host. A
+  refresh spends the live token. Tests use `httptest`; the real-portal gate is a manual, human-run
+  procedure recorded on a PR.
 - **Unknown is not empty.** A failed read, parse or hash yields `unknown` and refuses the action; it
   never yields "no credential" and it never writes.
 - **Fail closed on the mutate path, never on the serve path.** A lock timeout must not take down a
