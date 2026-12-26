@@ -15,8 +15,9 @@ can make it correct.
 
 Everything here runs against the stub portal in `internal/drill/` (#34), in one temporary directory
 holding a temporary `HOME` and a temporary state directory. **No case touches `portal.nousresearch.com`.**
-`AGENTS.md` forbids the real portal without `--drill` and a temporary state directory. Both drill
-commands write — the journal and, on replay, the authority — so both refuse with exit 4 unless
+`AGENTS.md` requires `--drill` and a throwaway state directory for drill commands and manual stub
+runs. Both drill commands write — the journal and, on replay, the authority — so both refuse with exit
+4 unless
 `KERYX_STATE_DIR` is a directory of its own under the temp dir and `HOME` is inside that directory's
 parent ([PLAN.md §7](../plan/PLAN.md)). The root is the parent of `KERYX_STATE_DIR`, not `TMPDIR`:
 `TMPDIR=/` contains every home and every authority, so a root read from the environment cannot tell a

@@ -10,11 +10,11 @@ magpie's `internal/signinpage/signinpage.go` (63 lines) and its row grammar
 |---|---|---|
 | Text | `keryx status` | stable enough to grep; ≤ 12 lines |
 | JSON | `keryx status --json` | the watchdog and tests read this, not the text |
-| Watch | `keryx watch` | 80×24, 1 Hz, alternate screen, no TUI framework |
-| Card | `keryx ui` | loopback, read-only, same HTML as the sign-in page |
+| Watch | `keryx watch` | 80×24, 1 Hz, alternate screen, no TUI framework (renderer only; the CLI subcommand is still a usage stub — see Watch rendering) |
+| Card | — (not implemented) | loopback, read-only, same HTML as the sign-in page; the CLI has no `ui` subcommand |
 
-All four are **read-only**: same snapshot as `status`, never refresh, never touch the journal, never
-write.
+All of these are **read-only**: same snapshot as `status`, never refresh, never touch the journal,
+never write.
 
 ## The six states
 
