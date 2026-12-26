@@ -124,7 +124,8 @@ refresh(why):                          # why = ticker | 401 | force
   journal sent, same chain, later epoch -> superseded: repair witness, unlink, continue (old POST not retried)
   journal sent, same credential      -> unresolved: never POST (re-login changes the token)
   journal answered 200, same chain, epoch = disk-1 -> already applied: repair witness, unlink, no POST
-  journal answered 200, same chain, older or unnamed -> history: repair witness, unlink, continue
+  journal answered 200, same chain older than disk-1, or unnamed with lower epoch -> history: repair witness, unlink, continue
+  journal answered 200, unnamed at current epoch -> apply the answer (epoch+1; authority chain kept)
   journal answered non-200, later epoch -> superseded: repair witness, unlink, continue
   journal answered non-200, same epoch -> classify:
       challenge (428 / challenge_required) -> keep answered journal as CHALLENGE, ErrChallenge
