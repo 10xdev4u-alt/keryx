@@ -558,10 +558,6 @@ func (r *Refresher) resolveJournalLocked(disk Credential, atBoot bool) (Credenti
 	if Fingerprint(disk.RefreshToken) != j.RefreshFingerprint {
 		return Credential{}, "", false, RemoveJournal(path)
 	}
-	// A journal that names another chain than the chain-carrying authority is
-	// stale even if its fingerprint happens to match: it cannot be this grant's
-	// applied answer, and must not reach the already-applied branch or drive a
-	// witness repair.
 	if disk.EpochSet && disk.Epoch < j.Epoch {
 		return Credential{}, "", false, fmt.Errorf(
 			"%w: the authority carries epoch %d but the journal is for epoch %d; a backup or snapshot was restored",
