@@ -120,10 +120,11 @@ refresh(why):                          # why = ticker | 401 | force
   high-water epoch > disk epoch     -> refuse (backup restore), runbook
   witness cannot vouch for authority chain marker (legacy writer) -> ErrChainUnknown, no POST
   quarantine names this grant       -> ErrTerminal, never POST (login clears)
-  journal for another credential     -> discard, it describes a session that is gone
-  journal sent, later disk epoch     -> discard: an accepted refresh rotates, so it never was
+  journal for another chain           -> discard, it describes a session that is gone
+  journal sent, same chain, later epoch -> superseded: repair witness, unlink, no POST
   journal sent, same credential      -> unresolved: never POST (re-login changes the token)
-  journal answered 200, same epoch+1 -> already applied: repair witness, unlink, no POST
+  journal answered 200, same chain, epoch = disk-1 -> already applied: repair witness, unlink, no POST
+  journal answered 200, same chain, older than disk-1 -> history: repair witness, unlink, continue
   journal answered non-200, same epoch -> classify:
       challenge (428 / challenge_required) -> keep answered journal as CHALLENGE, ErrChallenge
       endpoint 5xx / unrecognised non-2xx -> keep answered journal as durable possibly-spent,
@@ -147,14 +148,19 @@ refresh(why):                          # why = ticker | 401 | force
 ```
 
 Boot replays `answered` and discards it if the authority already carries its epoch — replay is
-idempotent, so a crash between the write and the unlink cannot apply a 200 twice. Before retiring an
-already-applied 200 journal it repairs the witness to the authority's epoch; a failed repair keeps the
-journal for a later replay. A `sent` journal is
-never re-POSTed; it stops blocking once a re-login or peer rotation replaces its refresh token, or
-once the authority's epoch moves past the epoch the POST was made at (an accepted refresh rotates, so
-the POST provably never was), which is why one failed attempt cannot latch refresh forever. An
-answered possibly-spent journal follows the same stale/superseded rules and is also never re-POSTed
-while it remains (see below). The
+idempotent, so a crash between the write and the unlink cannot apply a 200 twice. The journal records
+the **pre-refresh** refresh-token fingerprint, so after a rotating answer the authority's fingerprint
+no longer matches the journal even though the answer was already applied: on the same chain the epoch
+supersession is decided before the fingerprint-mismatch discard. Before retiring an already-applied
+200 journal (the authority is exactly one epoch ahead) it repairs the witness to the authority's
+epoch; a journal the authority has moved further past is history and is retired the same way after
+the witness repair, while Refresh continues. A failed repair keeps the journal for a later replay. A
+`sent` journal is never re-POSTed; it stops blocking once a re-login or peer rotation replaces its
+refresh token, or once the authority's later epoch on the same chain moves past the epoch the POST
+was made at, which is why one failed attempt cannot latch refresh forever; that supersession also
+repairs the witness before unlinking so a `.bak` from the journal's epoch stays refused. An answered
+possibly-spent journal follows the same stale/superseded rules and is also never re-POSTed while it
+remains (see below). The
 derived row is repaired from the authority. `~/.local/state/keryx/credential-epoch` records the last
 epoch this process applied: it moves forward within a chain and is replaced when the chain changes,
 so a restored `auth.json.bak` is refused even when no journal survives. The witness names the
