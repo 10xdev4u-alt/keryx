@@ -4,7 +4,8 @@ This page covers the repository-side unit artifacts: the sandboxed `keryx.servic
 the five-minute `keryx-health.timer`, the `keryx-health.service` oneshot, and
 `scripts/keryx-healthcheck.sh`. Installing them, stopping Hermes, moving OpenCode to 8686 and
 removing the old `ss`-based watchdog are **human cutover steps** (PLAN.md §10). Nothing in this
-repository installs, enables, stops or edits a unit on the host.
+repository installs, enables, stops or edits a unit on the host. The step-by-step human procedure
+is [cutover.md](cutover.md) (#18–#20) and [decommission.md](decommission.md) (#21).
 
 ## Shipped files and installed paths
 
