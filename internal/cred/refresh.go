@@ -402,6 +402,60 @@ func (r *Refresher) Replay() (Outcome, error) {
 	return outcome, err
 }
 
+// journalChainMatchesAuthority reports whether a journal can belong to the
+// authority's login chain. Two present chain ids must match. When either side
+// predates chain markers the epoch and fingerprint rules decide, and
+// repairWitnessForSupersededJournal refuses to create a chainless witness for
+// a chain-carrying authority: a legacy journal may repair an existing witness
+// but must never leave a new witness that the next reader would reject.
+func journalChainMatchesAuthority(disk Credential, j Journal) bool {
+	if j.ChainID != "" && disk.ChainID != "" {
+		return j.ChainID == disk.ChainID
+	}
+	return true
+}
+
+// authoritySupersedesJournal reports whether the authority has moved to a
+// later epoch on the journal's chain. A journal from another chain is stale,
+// not superseded, and must not drive a witness repair or report an applied
+// answer for the current chain.
+func authoritySupersedesJournal(disk Credential, j Journal) bool {
+	return disk.EpochSet && j.Epoch < disk.Epoch && journalChainMatchesAuthority(disk, j)
+}
+
+// repairWitnessForSupersededJournal advances the witness to the authority
+// before retiring a journal the authority already moved past. A rotating 200
+// answer replaces the refresh token (and a superseded rejection or sent POST
+// can be the last record before a later rotation), so the authority's
+// fingerprint no longer matches the journal's pre-refresh fingerprint; repairing
+// from the authority is what keeps a restored .bak refused when the witness
+// write after the authority rename failed. A failed repair keeps the journal
+// for a later replay. Only a journal that names the authority's chain may add
+// a chain marker; legacy journals never launder a chainless witness into a
+// chain voucher.
+func (r *Refresher) repairWitnessForSupersededJournal(disk Credential, j Journal) error {
+	healChain := j.ChainID != "" && disk.ChainID != "" && j.ChainID == disk.ChainID
+	// A journal that does not name the authority's chain may not create a
+	// witness from nothing for a chain-carrying authority: the next Replay or
+	// Refresh would see a chainless witness with no journal left to validate it
+	// and refuse ErrChainUnknown forever. Leaving the witness absent keeps the
+	// grant recoverable for the next apply, exactly as it was before this
+	// superseded journal arrived.
+	if !healChain && disk.ChainID != "" {
+		_, hasWitness, err := r.readWitness()
+		if err != nil {
+			return fmt.Errorf("repair witness before retiring superseded journal: %w", err)
+		}
+		if !hasWitness {
+			return nil
+		}
+	}
+	if err := r.recordHighWater(disk, healChain); err != nil {
+		return fmt.Errorf("repair witness before retiring superseded journal: %w", err)
+	}
+	return nil
+}
+
 // resolveJournalLocked consumes a journal that belongs to the credential on
 // disk. It returns handled=false when there is no journal, or when the journal
 // describes a credential that no longer exists — in which case it removes the
@@ -428,6 +482,18 @@ func (r *Refresher) resolveJournalLocked(disk Credential, atBoot bool) (Credenti
 	}
 
 	if j.Phase == PhaseSent {
+		// A later authority epoch on the journal's chain proves this POST was
+		// superseded: an accepted refresh advances the epoch. With a rotating
+		// answer the authority's fingerprint differs from the journal's
+		// pre-refresh fingerprint, so the epoch check has to come before the
+		// fingerprint-mismatch discard. Advance the witness first: the sent
+		// journal is the only record that the authority moved past it.
+		if authoritySupersedesJournal(disk, j) {
+			if err := r.repairWitnessForSupersededJournal(disk, j); err != nil {
+				return Credential{}, "", false, err
+			}
+			return Credential{}, "", false, RemoveJournal(path)
+		}
 		if Fingerprint(disk.RefreshToken) != j.RefreshFingerprint {
 			// A re-login replaced the credential after the unanswered POST; the
 			// journal describes a session that no longer exists.
@@ -457,9 +523,38 @@ func (r *Refresher) resolveJournalLocked(disk Credential, atBoot bool) (Credenti
 			ErrJournalPending, j.SentAt.UTC().Format(time.RFC3339))
 	}
 
+	// An answered journal records the PRE-refresh fingerprint. A rotating
+	// answer replaces the refresh token, so the authority's fingerprint no
+	// longer matches the journal even though the authority has moved past it.
+	// Decide supersession from the epoch first, on the same chain, and repair
+	// the witness before retiring the journal for every status: a superseded
+	// rejection (possibly-spent 5xx or a challenge) is as much the last record
+	// of the witness epoch as a 200 is, and a crash or failed recordHighWater
+	// between the authority rename and the witness write would otherwise lose
+	// the .bak restore guard. A journal from another chain is stale, not
+	// superseded. Only a 200 one epoch ahead that names the active chain is the
+	// answer the authority carries; everything else is history and Refresh
+	// continues.
+	if authoritySupersedesJournal(disk, j) {
+		if err := r.repairWitnessForSupersededJournal(disk, j); err != nil {
+			return Credential{}, "", false, err
+		}
+		if err := RemoveJournal(path); err != nil {
+			return Credential{}, "", false, err
+		}
+		// Exactly one epoch ahead is the answer the authority carries, but only
+		// a 200 journal that names the active chain proves it belongs to this
+		// grant; a chainless legacy journal is repaired and retired as history
+		// and must not stop a Refresh that is otherwise due.
+		if j.Status == http.StatusOK && disk.Epoch == j.Epoch+1 && j.ChainID != "" && disk.ChainID == j.ChainID {
+			return disk, OutcomeAlreadyApplied, true, nil
+		}
+		return Credential{}, OutcomeNone, false, nil
+	}
+
 	// An answered journal never outranks a newer authority. A different refresh
-	// token means a re-login or a peer rotation, and this file describes a
-	// session that no longer exists.
+	// token at the same epoch (or from another chain) means a re-login or a
+	// peer rotation, and this file describes a session that no longer exists.
 	if Fingerprint(disk.RefreshToken) != j.RefreshFingerprint {
 		return Credential{}, "", false, RemoveJournal(path)
 	}
@@ -473,6 +568,15 @@ func (r *Refresher) resolveJournalLocked(disk Credential, atBoot bool) (Credenti
 	// disk.Epoch because the equivalent j.Epoch+1 overflows to a negative and
 	// would call an unapplied answer "already applied".
 	if j.Epoch < disk.Epoch {
+		// A journal that names another chain than the chain-carrying authority
+		// is stale even if its fingerprint happens to match: it cannot be this
+		// grant's applied answer, and must not reach the already-applied
+		// branch or drive a witness repair. An equal-epoch journal from another
+		// chain stays in the apply path below, which refuses ErrChainUnknown
+		// and keeps the file as evidence.
+		if j.ChainID != "" && disk.ChainID != "" && j.ChainID != disk.ChainID {
+			return Credential{}, "", false, RemoveJournal(path)
+		}
 		// The authority already carries the answer, but its witness write may
 		// have failed after the authority was renamed (recordHighWater runs
 		// after Write). Repair the witness before retiring the journal; if the
@@ -480,11 +584,8 @@ func (r *Refresher) resolveJournalLocked(disk Credential, atBoot bool) (Credenti
 		// journal that names the authority's chain may add a chain marker;
 		// legacy journals repair the epoch without laundering a chainless
 		// witness into a chain voucher.
-		if j.Status == http.StatusOK {
-			healChain := j.ChainID != "" && disk.ChainID != "" && j.ChainID == disk.ChainID
-			if err := r.recordHighWater(disk, healChain); err != nil {
-				return Credential{}, "", false, fmt.Errorf("repair witness before retiring applied journal: %w", err)
-			}
+		if err := r.repairWitnessForSupersededJournal(disk, j); err != nil {
+			return Credential{}, "", false, err
 		}
 		if err := RemoveJournal(path); err != nil {
 			return Credential{}, "", false, err

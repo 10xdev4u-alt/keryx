@@ -586,9 +586,10 @@ func TestDrillBootAppliesTheJournalBeforeIt(t *testing.T) {
 	if snap["epoch"] != float64(1) {
 		t.Fatalf("epoch = %v, want 1", snap["epoch"])
 	}
-	// The resolver discards a journal whose chain the authority has moved past
-	// (refresh.go: "a different refresh token means a re-login or a peer
-	// rotation"), so the outcome is none, not already_applied.
+	// The journal is legacy/chainless, so the superseded branches repair the
+	// witness (already at epoch 1 here) and retire it without reporting
+	// already_applied: a chainless journal does not prove it names the active
+	// chain. The outcome is none and the authority is untouched.
 	if snap["outcome"] != string(cred.OutcomeNone) {
 		t.Fatalf("outcome = %v, want %q", snap["outcome"], cred.OutcomeNone)
 	}
