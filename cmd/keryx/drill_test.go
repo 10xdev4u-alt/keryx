@@ -586,12 +586,12 @@ func TestDrillBootAppliesTheJournalBeforeIt(t *testing.T) {
 	if snap["epoch"] != float64(1) {
 		t.Fatalf("epoch = %v, want 1", snap["epoch"])
 	}
-	// The authority at epoch 1 carries the answer's rotated token while the
-	// journal is still at epoch 0 with the pre-refresh fingerprint. That is an
-	// already-applied rotating answer: boot reports already_applied and retires
-	// the journal without rewriting the authority or losing the witness.
-	if snap["outcome"] != string(cred.OutcomeAlreadyApplied) {
-		t.Fatalf("outcome = %v, want %q", snap["outcome"], cred.OutcomeAlreadyApplied)
+	// The journal is legacy/chainless, so the superseded branches repair the
+	// witness (already at epoch 1 here) and retire it without reporting
+	// already_applied: a chainless journal does not prove it names the active
+	// chain. The outcome is none and the authority is untouched.
+	if snap["outcome"] != string(cred.OutcomeNone) {
+		t.Fatalf("outcome = %v, want %q", snap["outcome"], cred.OutcomeNone)
 	}
 	if _, err := os.Stat(cred.JournalPath(state)); !os.IsNotExist(err) {
 		t.Fatalf("the superseded journal survived: %v", err)

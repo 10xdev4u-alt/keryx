@@ -410,6 +410,7 @@ func TestReplayRepairsTheWitnessForAnAlreadyAppliedAnswer(t *testing.T) {
 		RefreshFingerprint: Fingerprint("old-refresh"),
 		Status:             http.StatusOK,
 		Body:               `{"access_token":"applied-access","expires_in":3600}`,
+		ChainID:            testChainID("old-refresh"),
 	}); err != nil {
 		t.Fatal(err)
 	}

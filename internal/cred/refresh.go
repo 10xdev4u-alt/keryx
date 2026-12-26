@@ -403,9 +403,11 @@ func (r *Refresher) Replay() (Outcome, error) {
 }
 
 // journalChainMatchesAuthority reports whether a journal can belong to the
-// authority's login chain. Two present chain ids must match; when either side
-// predates chain markers, the epoch and fingerprint rules decide, and
-// verifyChainWitness still guards a chain-carrying authority.
+// authority's login chain. Two present chain ids must match. When either side
+// predates chain markers the epoch and fingerprint rules decide, and
+// repairWitnessForSupersededJournal refuses to create a chainless witness for
+// a chain-carrying authority: a legacy journal may repair an existing witness
+// but must never leave a new witness that the next reader would reject.
 func journalChainMatchesAuthority(disk Credential, j Journal) bool {
 	if j.ChainID != "" && disk.ChainID != "" {
 		return j.ChainID == disk.ChainID
@@ -436,6 +438,21 @@ func (r *Refresher) repairWitnessForSupersededJournal(disk Credential, j Journal
 		return nil
 	}
 	healChain := j.ChainID != "" && disk.ChainID != "" && j.ChainID == disk.ChainID
+	// A journal that does not name the authority's chain may not create a
+	// witness from nothing for a chain-carrying authority: the next Replay or
+	// Refresh would see a chainless witness with no journal left to validate it
+	// and refuse ErrChainUnknown forever. Leaving the witness absent keeps the
+	// grant recoverable for the next apply, exactly as it was before this
+	// superseded journal arrived.
+	if !healChain && disk.ChainID != "" {
+		_, hasWitness, err := r.readWitness()
+		if err != nil {
+			return fmt.Errorf("repair witness before retiring superseded journal: %w", err)
+		}
+		if !hasWitness {
+			return nil
+		}
+	}
 	if err := r.recordHighWater(disk, healChain); err != nil {
 		return fmt.Errorf("repair witness before retiring superseded journal: %w", err)
 	}
@@ -523,12 +540,12 @@ func (r *Refresher) resolveJournalLocked(disk Credential, atBoot bool) (Credenti
 		if err := RemoveJournal(path); err != nil {
 			return Credential{}, "", false, err
 		}
-		// Exactly one epoch ahead is the answer the authority carries. Further
-		// ahead is history from a credential that was refreshed again later:
-		// the witness repair still belongs to the authority, but this is not
-		// the answer's already-applied outcome and must not stop a Refresh
-		// that is otherwise due.
-		if disk.Epoch == j.Epoch+1 {
+		// Exactly one epoch ahead is the answer the authority carries, but only
+		// a journal that names the active chain proves it belongs to this grant;
+		// a chainless legacy journal is repaired and retired as history and must
+		// not stop a Refresh that is otherwise due. The witness repair above
+		// still belongs to the authority in both cases.
+		if disk.Epoch == j.Epoch+1 && j.ChainID != "" && disk.ChainID == j.ChainID {
 			return disk, OutcomeAlreadyApplied, true, nil
 		}
 		return Credential{}, OutcomeNone, false, nil

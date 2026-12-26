@@ -249,3 +249,138 @@ func TestOlderJournalFromAnotherChainIsStaleNotApplied(t *testing.T) {
 		t.Fatalf("witness = %+v, want it left as %+v", got, want)
 	}
 }
+
+// TestLegacyJournalDoesNotCreateChainlessWitnessForMarkedAuthority: a new login
+// stores the authority with a chain marker but fails before writing its witness,
+// while an older chainless journal remains. Boot replay must discard that stale
+// journal without creating a chainless witness beside the marked authority: the
+// next reader would reject it as chain_unvouched with no journal left to
+// validate a legacy repair. The next refresh of the new grant must work.
+func TestLegacyJournalDoesNotCreateChainlessWitnessForMarkedAuthority(t *testing.T) {
+	for _, phase := range []Phase{PhaseSent, PhaseAnswered} {
+		t.Run(string(phase), func(t *testing.T) {
+			dir := t.TempDir()
+			state := filepath.Join(dir, "state")
+			now := testNow()
+			// New login authority: epoch 4, R2, chain C2; witness write failed (absent).
+			auth := writeAuth(t, dir, "new-access", "R2", now.Add(time.Hour), 4)
+			path := JournalPath(state)
+			j := Journal{
+				Phase:              phase,
+				Epoch:              3,
+				SentAt:             now.Add(-time.Minute),
+				RefreshFingerprint: Fingerprint("R1"), // legacy journal, no ChainID
+			}
+			if phase == PhaseAnswered {
+				j.AnsweredAt = now.Add(-time.Minute)
+				j.Status = http.StatusOK
+				j.Body = tokenAnswer("legacy-access", "legacy-next", 3600)
+			}
+			if err := WriteJournal(path, j); err != nil {
+				t.Fatal(err)
+			}
+			var posted string
+			portal := newPortal(t, func(w http.ResponseWriter, r *http.Request) {
+				posted = r.Header.Get("x-nous-refresh-token")
+				fmt.Fprint(w, tokenAnswer("next-access", "R3", 3600))
+			})
+			r := testRefresher(auth, state, portal.srv.URL)
+			outcome, err := r.Replay()
+			if err != nil || outcome != OutcomeNone {
+				t.Fatalf("Replay = %q, %v; want none for a stale legacy journal", outcome, err)
+			}
+			if _, ok, err := ReadJournal(path); ok || err != nil {
+				t.Fatalf("journal ok=%v err=%v, want the stale legacy journal removed", ok, err)
+			}
+			if _, err := os.Stat(WitnessPath(state)); !os.IsNotExist(err) {
+				t.Fatalf("a chainless journal created a witness beside the marked authority: %v", err)
+			}
+			got, outcome, err := r.Refresh(context.Background(), WhyForce, TokenHandle{})
+			if err != nil || outcome != OutcomeRefreshed {
+				t.Fatalf("Refresh after Replay = %q, %v; want the new grant refreshed", outcome, err)
+			}
+			if got.RefreshToken != "R3" || posted != "R2" || portal.posts.Load() != 1 {
+				t.Fatalf("refresh got %q posted %q posts %d; want R3 from one POST of the new grant R2", got.RefreshToken, posted, portal.posts.Load())
+			}
+			hw := readWitness(t, state)
+			want := highWater{Epoch: 5, Fingerprint: Fingerprint("R3"), ChainID: testChainID("R2")}
+			if hw != want {
+				t.Fatalf("witness = %+v, want %+v after the new grant's refresh", hw, want)
+			}
+		})
+	}
+}
+
+// TestChainlessSupersededAnsweredJournalIsHistoryNotAlreadyApplied: a chainless
+// legacy 200 journal one epoch behind an unmarked authority still repairs the
+// witness and retires, but it cannot name the active chain, so it is history
+// (OutcomeNone) and Refresh continues rather than claiming already_applied.
+func TestChainlessSupersededAnsweredJournalIsHistoryNotAlreadyApplied(t *testing.T) {
+	dir := t.TempDir()
+	state := filepath.Join(dir, "state")
+	now := testNow()
+	auth := filepath.Join(dir, "auth.json")
+	if err := Create(auth, Credential{
+		AccessToken: "new-access", RefreshToken: "R2", TokenType: "Bearer", Scope: "inference:invoke",
+		ExpiresAt: now.Add(time.Hour), Epoch: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	path := JournalPath(state)
+	if err := WriteJournal(path, Journal{
+		Phase: PhaseAnswered, Epoch: 0, SentAt: now.Add(-time.Minute), AnsweredAt: now.Add(-time.Minute),
+		RefreshFingerprint: Fingerprint("R1"), Status: http.StatusOK,
+		Body: tokenAnswer("new-access", "R2", 3600),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r := testRefresher(auth, state, "http://127.0.0.1:1")
+	outcome, err := r.Replay()
+	if err != nil || outcome != OutcomeNone {
+		t.Fatalf("Replay = %q, %v; want none for a chainless journal (history, not already_applied)", outcome, err)
+	}
+	if _, ok, err := ReadJournal(path); ok || err != nil {
+		t.Fatalf("journal ok=%v err=%v, want it retired after the witness repair", ok, err)
+	}
+	want := highWater{Epoch: 1, Fingerprint: Fingerprint("R2")}
+	if got := readWitness(t, state); got != want {
+		t.Fatalf("witness = %+v, want %+v repaired from the unmarked authority", got, want)
+	}
+}
+
+// TestLegacyChainlessJournalWithMatchingFingerprintDoesNotCreateChainlessWitness:
+// even when the fingerprint matches, a chainless legacy 200 journal repairs and
+// retires as history (OutcomeNone, Refresh continues), never reports
+// already_applied, and must not initialize a chainless witness beside a
+// chain-carrying authority. Leaving the witness absent keeps the authority
+// readable (verifyChainWitness trusts a missing witness) instead of turning it
+// into chain_unvouched after the journal is gone.
+func TestLegacyChainlessJournalWithMatchingFingerprintDoesNotCreateChainlessWitness(t *testing.T) {
+	dir := t.TempDir()
+	state := filepath.Join(dir, "state")
+	now := testNow()
+	auth := writeAuth(t, dir, "new-access", "R2", now.Add(time.Hour), 4)
+	path := JournalPath(state)
+	if err := WriteJournal(path, Journal{
+		Phase: PhaseAnswered, Epoch: 3, SentAt: now.Add(-time.Minute), AnsweredAt: now.Add(-time.Minute),
+		RefreshFingerprint: Fingerprint("R2"), Status: http.StatusOK,
+		Body: tokenAnswer("new-access", "R2", 3600),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r := testRefresher(auth, state, "http://127.0.0.1:1")
+	outcome, err := r.Replay()
+	if err != nil || outcome != OutcomeNone {
+		t.Fatalf("Replay = %q, %v; want none for the chainless legacy journal (history, not already_applied)", outcome, err)
+	}
+	if _, ok, err := ReadJournal(path); ok || err != nil {
+		t.Fatalf("journal ok=%v err=%v, want it retired", ok, err)
+	}
+	if _, err := os.Stat(WitnessPath(state)); !os.IsNotExist(err) {
+		t.Fatalf("a chainless witness was created beside the marked authority: %v", err)
+	}
+	got, outcome, err := r.Refresh(context.Background(), WhyTicker, TokenHandle{})
+	if err != nil || outcome != OutcomeNone || got.RefreshToken != "R2" {
+		t.Fatalf("Refresh after Replay = %q, %v, token %q; want none with the authority readable (no chain_unvouched)", outcome, err, got.RefreshToken)
+	}
+}

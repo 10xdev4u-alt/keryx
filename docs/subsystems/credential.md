@@ -121,10 +121,10 @@ refresh(why):                          # why = ticker | 401 | force
   witness cannot vouch for authority chain marker (legacy writer) -> ErrChainUnknown, no POST
   quarantine names this grant       -> ErrTerminal, never POST (login clears)
   journal for another chain           -> discard, it describes a session that is gone
-  journal sent, same chain, later epoch -> superseded: repair witness, unlink, no POST
+  journal sent, same chain, later epoch -> superseded: repair witness, unlink, continue (old POST not retried)
   journal sent, same credential      -> unresolved: never POST (re-login changes the token)
   journal answered 200, same chain, epoch = disk-1 -> already applied: repair witness, unlink, no POST
-  journal answered 200, same chain, older than disk-1 -> history: repair witness, unlink, continue
+  journal answered 200, same chain, older or unnamed -> history: repair witness, unlink, continue
   journal answered non-200, same epoch -> classify:
       challenge (428 / challenge_required) -> keep answered journal as CHALLENGE, ErrChallenge
       endpoint 5xx / unrecognised non-2xx -> keep answered journal as durable possibly-spent,
