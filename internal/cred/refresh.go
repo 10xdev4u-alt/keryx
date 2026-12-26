@@ -558,6 +558,10 @@ func (r *Refresher) resolveJournalLocked(disk Credential, atBoot bool) (Credenti
 	if Fingerprint(disk.RefreshToken) != j.RefreshFingerprint {
 		return Credential{}, "", false, RemoveJournal(path)
 	}
+	// A journal that names another chain than the chain-carrying authority is
+	// stale even if its fingerprint happens to match: it cannot be this grant's
+	// applied answer, and must not reach the already-applied branch or drive a
+	// witness repair.
 	if disk.EpochSet && disk.Epoch < j.Epoch {
 		return Credential{}, "", false, fmt.Errorf(
 			"%w: the authority carries epoch %d but the journal is for epoch %d; a backup or snapshot was restored",
@@ -568,6 +572,15 @@ func (r *Refresher) resolveJournalLocked(disk Credential, atBoot bool) (Credenti
 	// disk.Epoch because the equivalent j.Epoch+1 overflows to a negative and
 	// would call an unapplied answer "already applied".
 	if j.Epoch < disk.Epoch {
+		// A journal that names another chain than the chain-carrying authority
+		// is stale even if its fingerprint happens to match: it cannot be this
+		// grant's applied answer, and must not reach the already-applied
+		// branch or drive a witness repair. An equal-epoch journal from another
+		// chain stays in the apply path below, which refuses ErrChainUnknown
+		// and keeps the file as evidence.
+		if j.ChainID != "" && disk.ChainID != "" && j.ChainID != disk.ChainID {
+			return Credential{}, "", false, RemoveJournal(path)
+		}
 		// The authority already carries the answer, but its witness write may
 		// have failed after the authority was renamed (recordHighWater runs
 		// after Write). Repair the witness before retiring the journal; if the

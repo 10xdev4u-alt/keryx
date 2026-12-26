@@ -425,3 +425,101 @@ func TestSupersededAnsweredRejectionRepairsWitness(t *testing.T) {
 		})
 	}
 }
+
+// TestSameFingerprintForeignChainJournalIsStaleNotApplied: even when the
+// refresh-token fingerprint happens to match, a journal naming another login
+// chain is stale for a chain-carrying authority. It must be discarded without
+// being reported as an applied answer.
+func TestSameFingerprintForeignChainJournalIsStaleNotApplied(t *testing.T) {
+	dir := t.TempDir()
+	state := filepath.Join(dir, "state")
+	now := testNow()
+	auth := writeAuth(t, dir, "new-access", "R2", now.Add(time.Hour), 4)
+	path := JournalPath(state)
+	if err := WriteJournal(path, Journal{
+		Phase: PhaseAnswered, Epoch: 3, SentAt: now.Add(-time.Minute), AnsweredAt: now.Add(-time.Minute),
+		RefreshFingerprint: Fingerprint("R2"), Status: http.StatusOK,
+		Body: tokenAnswer("old-access", "old-next", 3600), ChainID: testChainID("R1"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r := testRefresher(auth, state, "http://127.0.0.1:1")
+	outcome, err := r.Replay()
+	if err != nil || outcome != OutcomeNone {
+		t.Fatalf("Replay = %q, %v; want none for a foreign-chain journal", outcome, err)
+	}
+	if _, ok, err := ReadJournal(path); ok || err != nil {
+		t.Fatalf("journal ok=%v err=%v, want the stale foreign-chain journal removed", ok, err)
+	}
+	if _, err := os.Stat(WitnessPath(state)); !os.IsNotExist(err) {
+		t.Fatalf("a foreign-chain journal created a witness: %v", err)
+	}
+}
+
+// TestLegacyChainlessJournalRepairsExistingWitness: a chainless legacy journal
+// beside an existing same-chain witness must still advance that witness before
+// it is retired. Skipping the repair because the journal does not name the
+// chain would reopen the .bak restore hole whenever the witness is stale.
+func TestLegacyChainlessJournalRepairsExistingWitness(t *testing.T) {
+	auth, state, path, chain := seedRotatingAppliedState(t, PhaseAnswered)
+	now := testNow()
+	// Replace the current-build journal with a legacy chainless one: same
+	// authority E+1/R2/C, existing witness E/R1/C, but the journal does not name C.
+	if err := WriteJournal(path, Journal{
+		Phase: PhaseAnswered, Epoch: 3, SentAt: now.Add(-time.Minute), AnsweredAt: now.Add(-time.Minute),
+		RefreshFingerprint: Fingerprint("R1"), Status: http.StatusOK,
+		Body: tokenAnswer("new-access", "R2", 3600),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	portal := newPortal(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Error("Replay POSTed")
+		fmt.Fprint(w, tokenAnswer("should-not-exist", "should-not-exist", 3600))
+	})
+	r := testRefresher(auth, state, portal.srv.URL)
+	outcome, err := r.Replay()
+	if err != nil || outcome != OutcomeNone {
+		t.Fatalf("Replay = %q, %v; want none for the chainless legacy journal", outcome, err)
+	}
+	if _, ok, err := ReadJournal(path); ok || err != nil {
+		t.Fatalf("journal ok=%v err=%v, want it retired", ok, err)
+	}
+	want := highWater{Epoch: 4, Fingerprint: Fingerprint("R2"), ChainID: chain}
+	if got := readWitness(t, state); got != want {
+		t.Fatalf("witness = %+v, want %+v repaired before retiring the legacy journal", got, want)
+	}
+	assertRestoreRefusedAfterRepair(t, auth, state, portal)
+}
+
+// TestSupersededAnsweredJournalFurtherAheadIsHistory: a same-chain 200 journal
+// more than one epoch behind the authority repairs the witness and retires as
+// history (OutcomeNone), never as the answer the authority carries
+// (OutcomeAlreadyApplied).
+func TestSupersededAnsweredJournalFurtherAheadIsHistory(t *testing.T) {
+	dir := t.TempDir()
+	state := filepath.Join(dir, "state")
+	now := testNow()
+	auth := writeAuth(t, dir, "newer-access", "R3", now.Add(time.Hour), 6)
+	chain := testChainID("R3")
+	seedWitness(t, state, highWater{Epoch: 4, Fingerprint: Fingerprint("R2"), ChainID: chain})
+	path := JournalPath(state)
+	if err := WriteJournal(path, Journal{
+		Phase: PhaseAnswered, Epoch: 3, SentAt: now.Add(-time.Minute), AnsweredAt: now.Add(-time.Minute),
+		RefreshFingerprint: Fingerprint("R1"), Status: http.StatusOK,
+		Body: tokenAnswer("applied-access", "R2", 3600), ChainID: chain,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r := testRefresher(auth, state, "http://127.0.0.1:1")
+	outcome, err := r.Replay()
+	if err != nil || outcome != OutcomeNone {
+		t.Fatalf("Replay = %q, %v; want none for a journal more than one epoch behind", outcome, err)
+	}
+	if _, ok, err := ReadJournal(path); ok || err != nil {
+		t.Fatalf("journal ok=%v err=%v, want it retired after the witness repair", ok, err)
+	}
+	want := highWater{Epoch: 6, Fingerprint: Fingerprint("R3"), ChainID: chain}
+	if got := readWitness(t, state); got != want {
+		t.Fatalf("witness = %+v, want %+v repaired from the authority", got, want)
+	}
+}
