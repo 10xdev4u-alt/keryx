@@ -384,3 +384,44 @@ func TestLegacyChainlessJournalWithMatchingFingerprintDoesNotCreateChainlessWitn
 		t.Fatalf("Refresh after Replay = %q, %v, token %q; want none with the authority readable (no chain_unvouched)", outcome, err, got.RefreshToken)
 	}
 }
+
+// TestSupersededAnsweredRejectionRepairsWitness: a non-200 answered journal
+// (possibly-spent 500 or an unanswered browser challenge) superseded by a later
+// authority epoch on the same chain must still repair the witness before it is
+// retired. Otherwise a restored .bak from the journal's epoch passes the
+// restore check and POSTs the spent token, just as with an answered 200.
+func TestSupersededAnsweredRejectionRepairsWitness(t *testing.T) {
+	for _, status := range []int{http.StatusInternalServerError, 428 /* challenge_required */} {
+		t.Run(fmt.Sprintf("status %d", status), func(t *testing.T) {
+			auth, state, journalPath, chain := seedRotatingAppliedState(t, PhaseAnswered)
+			now := testNow()
+			if err := WriteJournal(journalPath, Journal{
+				Phase: PhaseAnswered, Epoch: 3, SentAt: now.Add(-time.Minute), AnsweredAt: now.Add(-time.Minute),
+				RefreshFingerprint: Fingerprint("R1"), Status: status, Body: `{"error":"superseded"}`,
+				ChainID: chain,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			portal := newPortal(t, func(w http.ResponseWriter, r *http.Request) {
+				t.Error("Replay POSTed from a superseded rejected journal")
+				fmt.Fprint(w, tokenAnswer("should-not-exist", "should-not-exist", 3600))
+			})
+			r := testRefresher(auth, state, portal.srv.URL)
+			outcome, err := r.Replay()
+			if err != nil || outcome != OutcomeNone {
+				t.Fatalf("Replay = %q, %v; want none from the superseded rejection", outcome, err)
+			}
+			if _, ok, err := ReadJournal(journalPath); ok || err != nil {
+				t.Fatalf("journal ok=%v err=%v, want it retired", ok, err)
+			}
+			want := highWater{Epoch: 4, Fingerprint: Fingerprint("R2"), ChainID: chain}
+			if got := readWitness(t, state); got != want {
+				t.Fatalf("witness = %+v, want %+v repaired before the journal was retired", got, want)
+			}
+			if got := portal.posts.Load(); got != 0 {
+				t.Fatalf("POSTs = %d, want 0", got)
+			}
+			assertRestoreRefusedAfterRepair(t, auth, state, portal)
+		})
+	}
+}

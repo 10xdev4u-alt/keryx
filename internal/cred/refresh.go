@@ -425,18 +425,15 @@ func authoritySupersedesJournal(disk Credential, j Journal) bool {
 
 // repairWitnessForSupersededJournal advances the witness to the authority
 // before retiring a journal the authority already moved past. A rotating 200
-// answer replaces the refresh token, so the authority's fingerprint no longer
-// matches the journal's pre-refresh fingerprint; repairing from the authority
-// is what keeps a restored .bak refused when the witness write after the
-// authority rename failed. A failed repair keeps the journal for a later
-// replay. Only a 200 answer or a sent POST on the same chain may carry the
-// chain marker forward; an answered non-200 has no applied credential to
-// record, and a legacy journal never launders a chainless witness into a
+// answer replaces the refresh token (and a superseded rejection or sent POST
+// can be the last record before a later rotation), so the authority's
+// fingerprint no longer matches the journal's pre-refresh fingerprint; repairing
+// from the authority is what keeps a restored .bak refused when the witness
+// write after the authority rename failed. A failed repair keeps the journal
+// for a later replay. Only a journal that names the authority's chain may add
+// a chain marker; legacy journals never launder a chainless witness into a
 // chain voucher.
 func (r *Refresher) repairWitnessForSupersededJournal(disk Credential, j Journal) error {
-	if j.Phase == PhaseAnswered && j.Status != http.StatusOK {
-		return nil
-	}
 	healChain := j.ChainID != "" && disk.ChainID != "" && j.ChainID == disk.ChainID
 	// A journal that does not name the authority's chain may not create a
 	// witness from nothing for a chain-carrying authority: the next Replay or
@@ -526,14 +523,19 @@ func (r *Refresher) resolveJournalLocked(disk Credential, atBoot bool) (Credenti
 			ErrJournalPending, j.SentAt.UTC().Format(time.RFC3339))
 	}
 
-	// An answered 200 journal records the PRE-refresh fingerprint. A rotating
+	// An answered journal records the PRE-refresh fingerprint. A rotating
 	// answer replaces the refresh token, so the authority's fingerprint no
-	// longer matches the journal even though the answer was already applied.
-	// Decide that from the epoch first, on the same chain, and repair the
-	// witness before retiring the journal: a crash (or failed recordHighWater)
-	// between the authority rename and the witness write otherwise loses the
-	// .bak restore guard. A journal from another chain is stale, not applied.
-	if j.Status == http.StatusOK && authoritySupersedesJournal(disk, j) {
+	// longer matches the journal even though the authority has moved past it.
+	// Decide supersession from the epoch first, on the same chain, and repair
+	// the witness before retiring the journal for every status: a superseded
+	// rejection (possibly-spent 5xx or a challenge) is as much the last record
+	// of the witness epoch as a 200 is, and a crash or failed recordHighWater
+	// between the authority rename and the witness write would otherwise lose
+	// the .bak restore guard. A journal from another chain is stale, not
+	// superseded. Only a 200 one epoch ahead that names the active chain is the
+	// answer the authority carries; everything else is history and Refresh
+	// continues.
+	if authoritySupersedesJournal(disk, j) {
 		if err := r.repairWitnessForSupersededJournal(disk, j); err != nil {
 			return Credential{}, "", false, err
 		}
@@ -541,11 +543,10 @@ func (r *Refresher) resolveJournalLocked(disk Credential, atBoot bool) (Credenti
 			return Credential{}, "", false, err
 		}
 		// Exactly one epoch ahead is the answer the authority carries, but only
-		// a journal that names the active chain proves it belongs to this grant;
-		// a chainless legacy journal is repaired and retired as history and must
-		// not stop a Refresh that is otherwise due. The witness repair above
-		// still belongs to the authority in both cases.
-		if disk.Epoch == j.Epoch+1 && j.ChainID != "" && disk.ChainID == j.ChainID {
+		// a 200 journal that names the active chain proves it belongs to this
+		// grant; a chainless legacy journal is repaired and retired as history
+		// and must not stop a Refresh that is otherwise due.
+		if j.Status == http.StatusOK && disk.Epoch == j.Epoch+1 && j.ChainID != "" && disk.ChainID == j.ChainID {
 			return disk, OutcomeAlreadyApplied, true, nil
 		}
 		return Credential{}, OutcomeNone, false, nil

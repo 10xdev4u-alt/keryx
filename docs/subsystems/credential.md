@@ -125,6 +125,7 @@ refresh(why):                          # why = ticker | 401 | force
   journal sent, same credential      -> unresolved: never POST (re-login changes the token)
   journal answered 200, same chain, epoch = disk-1 -> already applied: repair witness, unlink, no POST
   journal answered 200, same chain, older or unnamed -> history: repair witness, unlink, continue
+  journal answered non-200, later epoch -> superseded: repair witness, unlink, continue
   journal answered non-200, same epoch -> classify:
       challenge (428 / challenge_required) -> keep answered journal as CHALLENGE, ErrChallenge
       endpoint 5xx / unrecognised non-2xx -> keep answered journal as durable possibly-spent,
@@ -153,12 +154,15 @@ the **pre-refresh** refresh-token fingerprint, so after a rotating answer the au
 no longer matches the journal even though the answer was already applied: on the same chain the epoch
 supersession is decided before the fingerprint-mismatch discard. Before retiring an already-applied
 200 journal (the authority is exactly one epoch ahead) it repairs the witness to the authority's
-epoch; a journal the authority has moved further past is history and is retired the same way after
-the witness repair, while Refresh continues. A failed repair keeps the journal for a later replay. A
-`sent` journal is never re-POSTed; it stops blocking once a re-login or peer rotation replaces its
-refresh token, or once the authority's later epoch on the same chain moves past the epoch the POST
-was made at, which is why one failed attempt cannot latch refresh forever; that supersession also
-repairs the witness before unlinking so a `.bak` from the journal's epoch stays refused. An answered
+epoch; a journal the authority has moved further past, or a superseded non-200 rejection (5xx
+possibly-spent or a challenge), is history and is retired the same way after the witness repair,
+while Refresh continues. A failed repair keeps the journal for a later replay. A `sent` journal is
+never re-POSTed; it stops blocking once a re-login or peer rotation replaces its refresh token, or
+once the authority's later epoch on the same chain moves past the epoch the POST was made at, which
+is why one failed attempt cannot latch refresh forever; that supersession also repairs the witness
+before unlinking so a `.bak` from the journal's epoch stays refused. A journal that does not name a
+chain-carrying authority's chain never creates a missing witness (that would leave a chainless
+witness the next reader rejects); it may only advance an existing witness. An answered
 possibly-spent journal follows the same stale/superseded rules and is also never re-POSTed while it
 remains (see below). The
 derived row is repaired from the authority. `~/.local/state/keryx/credential-epoch` records the last
