@@ -62,11 +62,14 @@ it.
 Normal keryx writes preserve every provider other than `nous` (`internal/cred/write.go`), and
 `keryx login` inserts `providers.nous` beside them when `auth.json` stays in place. Both removal
 options in this runbook move or delete the whole `auth.json`, so inventory its contents first —
-without printing tokens:
+without printing tokens. Run this from the transcript shell; first export the state directory the
+unit uses (the same `KERYX_STATE_DIR`/`XDG_STATE_HOME` override as its drop-ins, if any):
 
 ```sh
-jq -r '.providers | keys[]' ~/.hermes/auth.json   # provider names only
-jq -r 'keys[]' ~/.hermes/auth.json                # top-level keys (e.g. version, active_provider, credential_pool)
+# If the units use paired drop-in overrides, export the same KERYX_STATE_DIR (or XDG_STATE_HOME) first.
+export STATE="${KERYX_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/keryx}"
+jq -r '(.providers // {}) | keys[]' ~/.hermes/auth.json   # provider names only
+jq -r 'keys[]' ~/.hermes/auth.json                        # top-level keys (e.g. version, active_provider, credential_pool)
 ```
 
 - If the only provider is `nous` (and you have no other top-level data to keep), proceed with the
@@ -77,18 +80,19 @@ jq -r 'keys[]' ~/.hermes/auth.json                # top-level keys (e.g. version
   install -d -m 700 "$STATE/forensics"
   BACKUP="$STATE/forensics/auth.json.full-pre-decommission-$(date -u +%Y%m%dT%H%M%SZ)"
   cp -p ~/.hermes/auth.json "$BACKUP"
-  jq 'del(.providers.nous)' "$BACKUP" > "$STATE/forensics/auth.json.other-providers"
+  jq 'del(.providers.nous) | del(.credential_pool.nous)' "$BACKUP" > "$STATE/forensics/auth.json.other-providers"
   chmod 600 "$BACKUP" "$STATE/forensics/auth.json.other-providers"
-  jq -r '.providers | keys[]' "$STATE/forensics/auth.json.other-providers"   # confirm nous is gone, others remain
+  jq -r '(.providers // {}) | keys[]' "$STATE/forensics/auth.json.other-providers"   # confirm nous is gone, others remain
   ```
   - **Preserve (recommended):** use the stripped `auth.json.other-providers` file in §3.2 instead
     of leaving the old authority in place: it keeps the other providers/top-level data and removes
-    only the old Nous credential. `keryx login` then inserts the new `providers.nous` beside them;
-    status still reports `authority_absent` before login because `providers.nous` is absent.
+    only the old Nous credential and the stale `credential_pool.nous` row. `keryx login` then
+    inserts the new `providers.nous` beside them; status still reports `authority_absent` before
+    login because `providers.nous` is absent.
   - **Discard explicitly:** record the decision (provider names only) on #21 and keep the full
     backup for forensics. Never restore the old `providers.nous` credential over the new one.
 
-The two commands above only read/copy the file; placing the stripped file into `~/.hermes/auth.json`
+These commands only read/copy the file; placing the stripped file into `~/.hermes/auth.json`
 happens in §3.2 after keryx is stopped, never before.
 
 ---
