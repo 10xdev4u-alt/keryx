@@ -19,10 +19,11 @@ exists because one of us will be tired at 2am.
 
 - **Only `internal/cred` may POST to `/api/oauth/token`.** Everything else reads disk. A guard test
   fails the build if that stops being true.
-- **Drill commands and manual stub runs use `--drill` and a throwaway state directory; the real
-  portal is reached only by production `keryx serve` / `keryx login`.** `--drill` refuses anything
-  but a loopback portal and a sandbox under the temp dir, so it never points at the real host. A
-  refresh spends the live token. Tests use `httptest`; the real-portal gate is a manual, human-run
+- **`keryx drill refresh` and manual stub runs use `--drill` and a throwaway state directory;
+  `keryx drill boot` takes only the throwaway state directory (no `--drill` flag); the real portal
+  is reached only by production `keryx serve` / `keryx login`.** `--drill` refuses anything but a
+  loopback portal and a sandbox under the temp dir, so it never points at the real host. A refresh
+  spends the live token. Tests use `httptest`; the real-portal gate is a manual, human-run
   procedure recorded on a PR.
 - **Unknown is not empty.** A failed read, parse or hash yields `unknown` and refuses the action; it
   never yields "no credential" and it never writes.

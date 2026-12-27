@@ -8,7 +8,7 @@ reviewed against `5a71430` (PR #74). Nothing here has been run on the host. Comm
 
 **Run every code block in `bash`** (the blocks use `local`/arrays/`PIPESTATUS`/process substitution,
 which `sh`/`dash`/`zsh`/`fish` do not all support). Keep `$W`, `$STATE` and any helper variables in
-the same transcript shell; blocks marked self-contained do not use them.
+the same transcript shell; blocks marked self-contained use none of them.
 
 Related: [cutover.md](cutover.md) (#18–#20), [unit.md](unit.md), [login.md](login.md),
 [PLAN.md §10](../plan/PLAN.md), [REPORT.md](../plan/REPORT.md). Issue: #21.
@@ -56,6 +56,40 @@ keeps all `~/.hermes` deletion in §3.2 for that reason.
 `credential_pool.nous[0]` is not maintained by keryx — `providers.nous` is the authority (see
 [cutover.md](cutover.md) §0.1). Decommission removes the pool row with Hermes; keryx does not need
 it.
+
+### 0.1 Other providers in `auth.json`
+
+Normal keryx writes preserve every provider other than `nous` (`internal/cred/write.go`), and
+`keryx login` inserts `providers.nous` beside them when `auth.json` stays in place. Both removal
+options in this runbook move or delete the whole `auth.json`, so inventory its contents first —
+without printing tokens:
+
+```sh
+jq -r '.providers | keys[]' ~/.hermes/auth.json   # provider names only
+jq -r 'keys[]' ~/.hermes/auth.json                # top-level keys (e.g. version, active_provider, credential_pool)
+```
+
+- If the only provider is `nous` (and you have no other top-level data to keep), proceed with the
+  chosen option.
+- If another provider or top-level data exists, make a private full backup and then choose
+  explicitly:
+  ```sh
+  install -d -m 700 "$STATE/forensics"
+  BACKUP="$STATE/forensics/auth.json.full-pre-decommission-$(date -u +%Y%m%dT%H%M%SZ)"
+  cp -p ~/.hermes/auth.json "$BACKUP"
+  jq 'del(.providers.nous)' "$BACKUP" > "$STATE/forensics/auth.json.other-providers"
+  chmod 600 "$BACKUP" "$STATE/forensics/auth.json.other-providers"
+  jq -r '.providers | keys[]' "$STATE/forensics/auth.json.other-providers"   # confirm nous is gone, others remain
+  ```
+  - **Preserve (recommended):** use the stripped `auth.json.other-providers` file in §3.2 instead
+    of leaving the old authority in place: it keeps the other providers/top-level data and removes
+    only the old Nous credential. `keryx login` then inserts the new `providers.nous` beside them;
+    status still reports `authority_absent` before login because `providers.nous` is absent.
+  - **Discard explicitly:** record the decision (provider names only) on #21 and keep the full
+    backup for forensics. Never restore the old `providers.nous` credential over the new one.
+
+The two commands above only read/copy the file; placing the stripped file into `~/.hermes/auth.json`
+happens in §3.2 after keryx is stopped, never before.
 
 ---
 
@@ -288,19 +322,28 @@ the login rule for `unknown` is to wait until `access_expires_at` passes).
   `list-jobs` is empty and no journal is in flight:
   ```sh
   rm -rf ~/.hermes   # removes Hermes install + keryx auth.json/auth.lock/auth.json.bak
+  # Only if §0.1 preserves other providers (the stripped file has no providers.nous):
+  # install -d -m 700 ~/.hermes && install -m 600 "$STATE/forensics/auth.json.other-providers" ~/.hermes/auth.json
   keryx status --json; echo "status exit=$?"   # expect UNKNOWN authority_absent, exit 2
   du -sh ~/.hermes 2>/dev/null || echo "~/.hermes absent"
   ```
-  `~/.hermes` must be recreated by `keryx login` before `keryx.service` can start (both the
-  authority path and the unit's `ReadWritePaths=%h/.hermes` need the directory).
+  `~/.hermes` must be recreated by `keryx login` (or by the optional stripped-file placement above
+  when preserving other providers) before `keryx.service` can start (both the authority path and the
+  unit's `ReadWritePaths=%h/.hermes` need the directory). Either way `providers.nous` is absent
+  until the new login.
 - **Option "Keep authority":** move `auth.json` aside deliberately (the program will not decide
   this for you; do not delete it before the new login has been proven):
   ```sh
   install -d -m 700 "$STATE/forensics"
   mv ~/.hermes/auth.json "$STATE/forensics/auth.json.pre-decommission-$(date -u +%Y%m%dT%H%M%SZ)"
+  # Only if §0.1 preserves other providers (the stripped file has no providers.nous):
+  # install -m 600 "$STATE/forensics/auth.json.other-providers" ~/.hermes/auth.json
   # auth.lock and auth.json.bak stay in ~/.hermes; never restore the old auth.json over the new one.
   keryx status --json; echo "status exit=$?"    # expect UNKNOWN authority_absent, exit 2
   ```
+  The optional stripped file keeps every other provider/top-level field while removing only
+  `providers.nous`, so status still reports `authority_absent` and `keryx login` inserts the new
+  Nous entry beside them. Never restore the old `providers.nous`.
 
 Confirm the environment is clean before logging in (`KERYX_STATE_DIR`/`XDG_STATE_HOME` unset unless
 the units use the matched drop-ins; `KERYX_DRILL_PAUSE` unset). Record `command -v hermes` → empty,

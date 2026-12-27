@@ -103,7 +103,8 @@ on a status exit 2.
   (user namespaces/systemd) before trusting the unit. Also verify `keryx-health.service` has the same
   `ProtectSystem=strict` and `PrivateTmp=yes`; it needs no `ReadWritePaths`. The repository does not
   set `PrivateUsers=yes`; the probe above is the host-side proof. With a non-default state directory,
-  substitute that directory in `ReadWritePaths` and the probe path.
+  substitute that directory in `ReadWritePaths` **only**; keep the negative probe target outside
+  both allowed directories (for example `$HOME/.keryx-sandbox-probe`).
 - **State directory override.** The unit's `ReadWritePaths=%h/.hermes %h/.local/state/keryx`
   matches keryx's default state directory. `cred.StateDir` resolves `KERYX_STATE_DIR` first, then
   `$XDG_STATE_HOME/keryx`, then `~/.local/state/keryx`. If the daemon uses a non-default

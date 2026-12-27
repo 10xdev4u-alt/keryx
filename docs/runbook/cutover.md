@@ -11,7 +11,9 @@ the host by itself.
 **Run every code block in `bash`** (the helpers use `local`, process substitution, `PIPESTATUS`
 and arrays, which `sh`/`dash`/`zsh`/`fish` do not all support). Run the blocks that use `$W`, `$STATE`,
 `fp`, `snap_fp` or `MODEL` in the same transcript shell where they were defined, unless a block says
-it is self-contained (the poll loop and `/health` samples are).
+it is self-contained. The §3.4 poll loop uses no transcript variables but, like every `keryx status`
+command, needs the same `KERYX_STATE_DIR`/`XDG_STATE_HOME` export as the unit when §2.3 overrides
+the state directory; `/health` and `curl` samples are self-contained.
 
 Related: [unit.md](unit.md) (unit facts, `/health` contract, rollback order),
 [login.md](login.md) (recovery), [decommission.md](decommission.md) (after 30 clean days),
@@ -300,7 +302,8 @@ daemon starting. If it is `OK`, rotation 1 lands between 9 and 10 minutes before
 `cred.Fingerprint` = `"sha256:" + first 16 hex chars of sha256(token)`
 (`internal/cred/refresh.go:843-846`). `jq -j` writes the raw string with no trailing newline.
 Run this block and the later recording blocks in the transcript shell (they use `$W`, `$STATE`,
-`fp` and `snap_fp` defined there; the poll loop in §3.4 is self-contained).
+`fp` and `snap_fp` defined there; the §3.4 poll loop needs no transcript variables but does need the
+same state-dir export from §2.3).
 
 ```sh
 fp() { if [ -z "${1:-}" ]; then printf 'MISSING'; else printf 'sha256:%s' "$(printf '%s' "$1" | sha256sum | cut -c1-16)"; fi; }
@@ -365,10 +368,14 @@ rotation is observed by `keryx status --json` (read-only): `epoch` increments by
 a crash or failed unlink can leave a `sent`/`answered` journal on disk, so trust `journal_phase:
 none` in the gate.
 
-Poll in a second terminal (read-only, self-contained — it uses no variables from the transcript
-shell and never restarts anything):
+Poll in a second terminal (read-only; it never restarts anything). It uses no transcript `$W`/
+helper variables, so it can run in any `bash` terminal — but **that terminal must have the same
+state-dir export as the unit** when §2.3 sets a non-default directory (`export KERYX_STATE_DIR=...`
+or `export XDG_STATE_HOME=...`); otherwise `keryx status` reads the default directory and may not
+match the daemon:
 
 ```sh
+# If §2.3 uses a non-default state directory, export the same KERYX_STATE_DIR (or XDG_STATE_HOME) here first.
 while :; do
   printf '%s ' "$(date -u +%FT%TZ)"
   poll=$(keryx status --json 2>/dev/null); rc=$?
@@ -639,9 +646,14 @@ treat it as §5.2: Hermes's old refresh token is spent; do not start Hermes on i
 - Stopping `keryx.service` does not make Hermes's credential usable again — Hermes's refresh token
   was spent by the keryx rotation. Do not restore `~/.hermes/auth.json.bak` (older, spent) and do
   not try to "put Hermes back" on 8645 with it.
-- If `keryx status --json` exits 0 with `journal_phase: none`, the credential is healthy: just
-  `systemctl --user start keryx.service` again after stopping it (use the disable-then-stop order
-  above if the timer/service were enabled). **No login is needed.** `/health` and `status` remain
+- If `keryx status --json` exits 0 with `journal_phase: none`, the credential is healthy and
+  **no login is needed**. Resume with automatic startup and health recovery restored:
+  - If §5.1's disable-then-stop order was used, re-enable **both** units and start them:
+    `systemctl --user enable --now keryx.service keryx-health.timer`.
+  - If only `keryx.service` was stopped while the units stayed enabled, start it and confirm the
+    timer is still active:
+    `systemctl --user start keryx.service && systemctl --user is-active keryx.service keryx-health.timer`.
+  Then confirm `/health` is 200 and `keryx status --json` exits 0. `/health` and `status` remain
   read-only and safe at any point. Run `keryx login` ([login.md](login.md) §When) only when the
   credential itself needs a human — absent/unreadable authority, quarantine, `CHALLENGE`,
   `REGRESSED`, `chain_unvouched`, an unknown state whose access token has expired, or an unreadable
