@@ -1,11 +1,17 @@
 # Cutover runbook — #18 units, #19 cutover gate, #20 OpenCode swap
 
-Status: **DRAFT for human execution.** Drafted 2026-12-26 against `main` @ `fccddce` (PR #72).
-Nothing in this file has been run against the host, the real credential, the real portal, systemd,
-Hermes or OpenCode. Commands are derived from `docs/runbook/unit.md`, `scripts/keryx-healthcheck.sh`,
-`contrib/systemd/`, `cmd/keryx/`, `internal/cred/` and `PLAN.md` §10. Anything the repository cannot
-prove is marked **verify on host**. Every live step is a human step. Nothing here installs, starts,
-stops or edits anything on the host by itself.
+Status: **DRAFT for human execution.** Drafted 2026-12-26 against `main` @ `fccddce` (PR #72),
+reviewed and rebased onto `5a71430` (PR #74, witness-repair docs). Nothing in this file has been run
+against the host, the real credential, the real portal, systemd, Hermes or OpenCode. Commands are
+derived from `docs/runbook/unit.md`, `scripts/keryx-healthcheck.sh`, `contrib/systemd/`, `cmd/keryx/`,
+`internal/cred/` and `PLAN.md` §10. Anything the repository cannot prove is marked **verify on
+host**. Every live step is a human step. Nothing here installs, starts, stops or edits anything on
+the host by itself.
+
+**Run every code block in `bash`** (the helpers use `local`, process substitution, `PIPESTATUS`
+and arrays, which `sh`/`dash`/`zsh`/`fish` do not all support). Run the blocks that use `$W`, `$STATE`,
+`fp`, `snap_fp` or `MODEL` in the same transcript shell where they were defined, unless a block says
+it is self-contained (the poll loop and `/health` samples are).
 
 Related: [unit.md](unit.md) (unit facts, `/health` contract, rollback order),
 [login.md](login.md) (recovery), [decommission.md](decommission.md) (after 30 clean days),
@@ -23,9 +29,10 @@ The #19 gate asks for a hashed fingerprint match across `providers.nous` **and**
 `credential_pool.nous[0]`. At `fccddce` no production code in `internal/cred` mentions
 `credential_pool`: `Write`/`renderAuthority` rewrites only `providers.nous` and preserves every other
 key (`internal/cred/write.go:144-224`), and `internal/cred/write_test.go:54-56` asserts the pool row
-is **untouched**. `docs/runbook/drill.md:497` says the same ("Replay and refresh do not touch it
-yet"). `docs/subsystems/credential.md:22` and ADR 0002 line 14 still claim it is re-seeded/repaired
-— those docs are wrong.
+is **untouched**. `docs/runbook/drill.md` says the same ("Replay and refresh do not touch it yet").
+`docs/subsystems/credential.md:22` now records this correctly; only immutable ADR 0002 line 14 still
+says the row is "repaired on every start" (historical — resolve it with a follow-up ADR, or Option A
+below).
 
 Consequence: after keryx's first real rotation, `providers.nous` holds the new tokens and
 `credential_pool.nous[0]` holds the old ones. The cross-store fingerprint check **will fail** on
@@ -102,14 +109,21 @@ Therefore steps 1–2 below (install, verify, sandbox probe) can be done ahead o
   keryx; a hand edit can trigger `REGRESSED`, `chain_unvouched` or a spent-token re-POST.
 - **Do not run drills in the same shell as live commands.** `keryx drill *` refuses a non-sandbox
   anyway, but a leftover `export KERYX_STATE_DIR` / `KERYX_DRILL_PAUSE` would pair the live
-  authority with drill state. Before any live command:
-  `unset KERYX_STATE_DIR XDG_STATE_HOME KERYX_DRILL_PAUSE` (unless drop-ins override state; see
-  §2.3), then confirm the resolved state dir with
+  authority with drill state. Before any live command unset drill leftovers
+  (`unset KERYX_DRILL_PAUSE`; unset `KERYX_STATE_DIR XDG_STATE_HOME` too unless the paired drop-ins
+  in §2.3 deliberately override state — then export the same override in this shell). Confirm the
+  resolved state dir with
   `printf '%s\n' "${KERYX_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/keryx}"` → must be
-  `$HOME/.local/state/keryx` on a default host.
+  `$HOME/.local/state/keryx` on a default host (or the drop-in path), then set `STATE` from it.
 - **The unit does not see your shell environment.** `ExecStart=%h/.local/bin/keryx serve` inherits
   the systemd user manager's environment, not your terminal's. State-dir overrides for the unit are
-  drop-ins only (§2.3).
+  drop-ins only (§2.3). If you use a non-default state directory, **export the same
+  `KERYX_STATE_DIR` (or `XDG_STATE_HOME`) in your operator shell too** for every `keryx status`,
+  `snap_fp` and `ls` command: the shell does not read the unit's `Environment=` drop-in, and a
+  mismatch makes `status` read an empty default directory (it can report `OK`/no journal while the
+  daemon's real directory holds a quarantine or journal — a false "safe to roll back"). Define
+  `export STATE="${KERYX_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/keryx}"` and use `$STATE`
+  below.
 - **`/health` and `status` are read-only** and safe at any time, including mid-refresh. During a
   refresh `status` may briefly report `UNKNOWN state_changing` (exit 2) while `/health` may answer
   `200 UNKNOWN state_changing` — that is expected, not a failure. Wait for the tick to finish; do not
@@ -150,8 +164,11 @@ install -Dm644 contrib/systemd/keryx.service        ~/.config/systemd/user/keryx
 install -Dm644 contrib/systemd/keryx-health.service ~/.config/systemd/user/keryx-health.service
 install -Dm644 contrib/systemd/keryx-health.timer   ~/.config/systemd/user/keryx-health.timer
 # ReadWritePaths has no "-" prefix: both directories must exist before first start.
-mkdir -p ~/.hermes ~/.local/state/keryx
+# Use 0700 like keryx login does (substitute a non-default state dir if §2.3 sets one).
+install -d -m 700 ~/.hermes ~/.local/state/keryx
 systemctl --user daemon-reload
+# In this transcript shell, set STATE to the directory the unit and shell both use:
+export STATE="${KERYX_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/keryx}"
 ```
 
 Do **not** run `enable --now` yet unless you are starting the trial now (§0.3).
@@ -185,6 +202,13 @@ only one of the two services: the healthcheck's `keryx status --json` must read 
 journal/witness/quarantine as the daemon. If `--addr` changed the port, `keryx-health.service` needs
 `KERYX_HEALTH_URL`; the shipped unit and script default to `http://127.0.0.1:8686/health`.
 
+If you add drop-ins, **also export the same state-dir variable in this transcript shell** before
+running any `keryx status`/`snap_fp`/`ls` command below (for example
+`export KERYX_STATE_DIR="$HOME/.local/state/keryx-alt"`), then re-run
+`export STATE="${KERYX_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/keryx}"`. The unit does not
+export its `Environment=` into your terminal; without this, the shell reads the empty default
+directory and can falsely report `OK`/no journal while the daemon's real state dir is blocked.
+
 ### 2.4 Sandbox verification (human; verify on host)
 
 ```sh
@@ -192,21 +216,32 @@ systemctl --user show -p ProtectSystem -p PrivateTmp keryx.service keryx-health.
 # Expect: ProtectSystem=strict and PrivateTmp=yes for both.
 
 # From unit.md §Host prerequisites: an ordinary write outside the two allowed directories
-# in the same sandbox MUST fail with a read-only filesystem error.
-systemd-run --user --wait --pipe \
+# in the same sandbox MUST fail with a read-only filesystem error, not a startup failure.
+# (With a non-default state dir, substitute it in ReadWritePaths.)
+set +e
+probe_out=$(systemd-run --user --wait --pipe \
   -p ProtectSystem=strict \
   -p ReadWritePaths=%h/.hermes -p ReadWritePaths=%h/.local/state/keryx \
-  /bin/sh -c 'touch "$HOME/.keryx-sandbox-probe"'
-echo "probe exit=$?"     # non-zero, and the file must not exist
+  /bin/sh -c 'touch "$HOME/.keryx-sandbox-probe"' 2>&1)
+probe_rc=$?
+set -e
+printf '%s\n' "$probe_out"
+echo "probe exit=$probe_rc"
 ls -la "$HOME/.keryx-sandbox-probe" 2>&1   # must be "No such file or directory"
 ```
 
-If the touch succeeds, stop here: sandboxing is not active on this host (user namespaces/systemd);
-fix that before trusting the unit (`unit.md` §Host prerequisites). `PrivateUsers=yes` is
-intentionally not set by the repo.
+The probe **passes** only when `probe_rc` is non-zero, the file does not exist, **and** the output
+contains a read-only filesystem error such as `Read-only file system` (or `EROFS`). If the output
+says `Failed to set up mount namespacing`, `status=226/NAMESPACE`, or another unit-start failure,
+the sandbox did not run at all — that is **not** proof; if the touch succeeds, sandboxing is not
+active. In either failure case stop and fix the host (user namespaces/systemd) before trusting the
+unit (`unit.md` §Host prerequisites). `PrivateUsers=yes` is intentionally not set by the repo; some
+systemd versions only make filesystem namespacing available to user services with it — verify the
+actual probe output on the host.
 
 Optional positive probe (not from `unit.md`; verify on host): the two allowed directories must be
-writable inside the sandbox. Touching a file in the state directory and removing it is harmless:
+writable inside the sandbox. Touching a file in the state directory and removing it is harmless
+(substitute a non-default state dir in `ReadWritePaths` and the probe path):
 
 ```sh
 systemd-run --user --wait --pipe \
@@ -246,9 +281,14 @@ ss -ltn 'sport = :8645 or sport = :8686'
 systemctl --user is-active hermes-proxy.service keryx.service keryx-health.timer
 ```
 
-Proceed only when `status` exits 0 (`OK` or `EXPIRING`), `journal_phase` is `none`, `witness` is
-`present`, and 8645 is listening for Hermes. If `status` exits 2, do not start the trial; resolve
-per `login.md` / `docs/subsystems/ui.md`.
+Proceed when `status` exits 0 (`OK` or `EXPIRING`), `journal_phase` is `none`, and 8645 is listening
+for Hermes. On a host where keryx has never written the authority — the expected Hermes-era
+pre-cutover state — `witness` is `absent` and `epoch_set` is `false` (`epoch: 0`; `chain_present:
+false` in `snap_fp`). **That is normal:** the first keryx rotation creates the witness and the chain
+marker. Do **not** run `keryx login` just to create a witness; a real login mints a new grant/chain
+and can retire the live one. Require `witness: present` (usually `witness_epoch == epoch`) only when
+re-running the gate after a keryx write has already happened. If `status` exits 2, do not start the
+trial; resolve per `login.md` / `docs/subsystems/ui.md`.
 
 Note `access_expires_at`. If `state` is `EXPIRING`, rotation 1 will happen within ~1 minute of the
 daemon starting. If it is `OK`, rotation 1 lands between 9 and 10 minutes before `access_expires_at`.
@@ -257,6 +297,8 @@ daemon starting. If it is `OK`, rotation 1 lands between 9 and 10 minutes before
 
 `cred.Fingerprint` = `"sha256:" + first 16 hex chars of sha256(token)`
 (`internal/cred/refresh.go:843-846`). `jq -j` writes the raw string with no trailing newline.
+Run this block and the later recording blocks in the transcript shell (they use `$W`, `$STATE`,
+`fp` and `snap_fp` defined there; the poll loop in §3.4 is self-contained).
 
 ```sh
 fp() { if [ -z "${1:-}" ]; then printf 'MISSING'; else printf 'sha256:%s' "$(printf '%s' "$1" | sha256sum | cut -c1-16)"; fi; }
@@ -300,7 +342,8 @@ Expected: `keryx.service` active; log line `keryx: serving http://127.0.0.1:8686
 8645 still listening; `keryx-health.service` exits 0 (it requires HTTP 200, an accepted healthy body
 **and** `systemctl --user is-active keryx.service` = `active`). If `keryx.service` is failed, read
 `journalctl` and `keryx status --json`: exit 2 (human required) does not restart by design
-(`RestartPreventExitStatus=2`); exit 3 (owner/port) and exit 5 (lock contention) restart every 5 s.
+(`RestartPreventExitStatus=2`); any other exit that reaches systemd restarts every 5 s (including 3
+owner/port, 4 misuse, 5 lock contention).
 
 While the trial runs, **quiesce OpenCode traffic to Hermes on 8645** if possible (human: stop using
 OpenCode or point it at nothing). The gate needs Hermes *serving* 8645, not carrying traffic. Reason:
@@ -316,16 +359,18 @@ rotation window; when in doubt, keep 8645 idle until the gate is done.
 The ticker logs only failures (`ticker: ...`); a successful rotation is silent on `journalctl`. The
 rotation is observed by `keryx status --json` (read-only): `epoch` increments by 1,
 `access_expires_at` jumps forward about an hour, `journal_phase` returns to `none`,
-`witness_epoch` catches up. `refresh-inflight.json` in the state dir appears only while a POST is in
-flight (`sent`/`answered`).
+`witness_epoch` catches up. `refresh-inflight.json` is normally transient while a POST is in flight;
+a crash or failed unlink can leave a `sent`/`answered` journal on disk, so trust `journal_phase:
+none` in the gate.
 
-Poll in a second terminal (read-only; never restarts anything):
+Poll in a second terminal (read-only, self-contained — it uses no variables from the transcript
+shell and never restarts anything):
 
 ```sh
 while :; do
   printf '%s ' "$(date -u +%FT%TZ)"
-  keryx status --json > "$W/poll.json"; rc=$?
-  jq -c '{state,reason,epoch,access_expires_at,journal_phase,witness_epoch}' "$W/poll.json" 2>/dev/null || true
+  poll=$(keryx status --json 2>/dev/null); rc=$?
+  printf '%s\n' "$poll" | jq -c '{state,reason,epoch,access_expires_at,journal_phase,witness_epoch}' 2>/dev/null || true
   printf '  status_exit=%s\n' "$rc"
   sleep 20
 done
@@ -348,7 +393,7 @@ When `epoch` first increments, that is **rotation 1** (commit point). Immediatel
 date -u +%FT%TZ
 keryx status --json | tee "$W/status-after-rotation-1.json"
 snap_fp "$W/fp-after-rotation-1.txt"
-ls -l ~/.hermes/auth.json ~/.hermes/auth.json.bak ~/.hermes/auth.lock "$HOME/.local/state/keryx"
+ls -l ~/.hermes/auth.json ~/.hermes/auth.json.bak ~/.hermes/auth.lock "$STATE"
 journalctl --user -u keryx.service --since '10 min ago' --no-pager
 ```
 
@@ -391,21 +436,27 @@ journalctl --user -u keryx.service -n 10 --no-pager
 No `Authorization` header is needed from the client: the proxy drops the client's `authorization`
 and uses the disk token (`internal/proxy/server.go` header policy; `docs/subsystems/proxy.md` §Headers).
 Host must be `127.0.0.1:8686` (the bound port) and no `Origin` header is sent by curl. Expected log
-line: `keryx: ... POST /v1/chat/completions -> 200, <n> bytes`. If the completion returns 401 and the
-log shows `401, refresh: ...` / `retried once with a rotated token`, that is the 401 path firing
-unexpectedly — record it and expect an epoch increment; if it returns 503 `credential_unavailable`,
-read the log reason and stop (do not retry blindly).
+line: `keryx: ... POST /v1/chat/completions -> 200, <n> bytes`. If the client receives 401 and the log
+shows `401, refresh: ...` or `401, the credential has no newer token`, the 401 path failed — record
+the state and stop/investigate. If the log shows `401, retried once with a rotated token` while the
+client received the retried response (normally 200), record it and expect an epoch increment. If the
+completion returns 503 `credential_unavailable`, read the log reason and stop (do not retry
+blindly).
 
 ### 3.6 One SSE stream crossing a refresh
 
 Goal: a streaming completion in flight while the ticker rotates the token in the background. Start
-the stream just after `access_expires_at - now` drops below ~10 m 15 s (so the next 1-minute tick
-triggers the refresh), with a prompt long enough to outlast the refresh POST. 3.4's polling loop kept
-running in the other terminal; you need to see `epoch` increment between stream start and stream end.
+the stream when remaining time is a little over 10 minutes (state `OK`, e.g. ~10 m 10 s) so the next
+1-minute ticker tick fires during the stream; if it is already under 10 minutes (`EXPIRING`), that is
+also fine as long as the tick has not fired yet. Use a prompt long enough to outlast the refresh
+POST. 3.4's polling loop keeps running in the other terminal; you need to see `epoch` increment
+between stream start and stream end.
 
 ```sh
-# 1. Confirm the window: seconds until expiry should be ~615 or slightly less, state EXPIRING.
-keryx status --json | jq -c '{state, epoch, access_expires_at}'
+# 1. Confirm the window (state OK with remaining_s ~605-615 triggers on the next 1-minute tick;
+#    EXPIRING means remaining_s < 600 and is also fine if the tick has not fired yet).
+keryx status --json | jq -c '{state, epoch, access_expires_at,
+  remaining_s: (((.access_expires_at | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) - now) | floor)}'
 
 # 2. Start the stream; record UTC start/end and epoch before/after.
 E0=$(keryx status --json | jq -r .epoch)
@@ -417,7 +468,7 @@ curl -sS --noproxy '*' -N -o "$W/sse.raw" -w 'sse HTTP %{http_code}\n' \
 date -u +%FT%TZ >> "$W/sse.txt"
 E1=$(keryx status --json | jq -r .epoch); printf 'epoch_after=%s\n' "$E1" >> "$W/sse.txt"
 printf 'data_frames=%s done_frames=%s bytes=%s\n' "$(grep -c '^data:' "$W/sse.raw")" "$(grep -c '^data: *\[DONE\]' "$W/sse.raw")" "$(wc -c < "$W/sse.raw")" | tee -a "$W/sse.txt"
-tail -c 200 "$W/sse.raw" | tr '\n' ' '; echo | tee -a "$W/sse.txt"
+tail -c 200 "$W/sse.raw" | tr '\n' ' '; echo   # private check for [DONE]; never paste into the record
 journalctl --user -u keryx.service -n 15 --no-pager
 ```
 
@@ -440,9 +491,11 @@ Write `cutover-gate-<date>.md` and attach it as a PR comment/record. Include:
 
 - Date/time UTC, host, `keryx version`, commit (`fccddce` or later), `systemd-analyze --version`,
   `make check` / `make unit-check` result, sandbox probe result (exit + file absent).
-- Preconditions: `status-before.json` selected fields, 8645/8686 listeners, units state.
+- Preconditions: `status-before.json` selected fields (before the first keryx write, `witness` may
+  be `absent` with `epoch_set: false` — see §3.1), 8645/8686 listeners, units state.
 - Rotation table from §3.4 (fingerprints only — never tokens), plus `agent_key_matches_access_token:
-  true`, `chain_present: true`, `witness_epoch == epoch`, `journal_phase: none`, `/health` HTTP 200.
+  true`, `chain_present: true` after the first rotation, `witness_epoch == epoch` after each
+  rotation, `journal_phase: none`, `/health` HTTP 200.
 - Whether the pool row matched (and which §0.1 option was chosen).
 - Completion record: model, HTTP status, response id, finish_reason, log line.
 - SSE record: model, stream start/end UTC, `epoch_before`/`epoch_after`, HTTP status, data frame
@@ -460,6 +513,7 @@ Do this only after the #19 gate record is attached and accepted. If keryx.servic
 enabled+active from the trial, **do not** start a manual `keryx serve` (owner lock exit 3; manual
 listener makes the healthcheck exit 1). If the trial was run as a manual `keryx serve`, stop it and
 wait until 8686 is free **before** enabling the units; then start via units and repeat §3.3 checks.
+Run steps 1, 4 and 6 in the transcript shell (they use `$W`/`$STATE`).
 
 1. **Confirm keryx is healthy and serving.** `systemctl --user is-active keryx.service
    keryx-health.timer` → active; `curl -sS --noproxy '*' -i http://127.0.0.1:8686/health` → 200;
@@ -556,14 +610,17 @@ systemctl --user is-enabled keryx.service keryx-health.timer                    
 ```
 
 Stopping `keryx-health.service` terminates a running check; stopping `keryx.service` releases
-`owner.lock` (and any in-flight refresh gets 10 s connection drain + up to 75 s to record its answer
-within `TimeoutStopSec=110s`; SIGTERM exit is 0).
+`owner.lock` (SIGTERM exit is 0). A counted refresh can take up to 30 s waiting for `auth.lock` plus
+10 s connection drain plus 75 s to record its answer — worst case 115 s, which can exceed
+`TimeoutStopSec=110s`; if systemd kills the process first, the journal still stops the successor
+from re-posting. Let `list-jobs` drain before judging the directory.
 
-Then prove no rotation landed before letting Hermes serve again:
+Then prove no rotation landed before letting Hermes serve again (run in the transcript shell; its
+`KERYX_STATE_DIR`/`XDG_STATE_HOME`/`STATE` must match the unit's drop-in environment):
 
 ```sh
 keryx status --json; echo "status exit=$?"        # want exit 0, journal_phase none
-ls -l "$HOME/.local/state/keryx/refresh-inflight.json" 2>&1   # must be "No such file or directory"
+ls -l "$STATE/refresh-inflight.json" 2>&1   # must be "No such file or directory"
 snap_fp "$W/fp-after-rollback.txt"
 ```
 
@@ -578,9 +635,13 @@ treat it as §5.2: Hermes's old refresh token is spent; do not start Hermes on i
 - Stopping `keryx.service` does not make Hermes's credential usable again — Hermes's refresh token
   was spent by the keryx rotation. Do not restore `~/.hermes/auth.json.bak` (older, spent) and do
   not try to "put Hermes back" on 8645 with it.
-- The real recovery is `keryx login` ([login.md](login.md)), then start `keryx.service` again.
-  `/health` and `status` remain read-only and safe at any point during recovery. Once a new login is
-  stored, `keryx.service` starts cleanly and `/health` returns to 200.
+- If `keryx status --json` exits 0 with `journal_phase: none`, the credential is healthy: just
+  `systemctl --user start keryx.service` again after stopping it (use the disable-then-stop order
+  above if the timer/service were enabled). **No login is needed.** `/health` and `status` remain
+  read-only and safe at any point. Run `keryx login` ([login.md](login.md) §When) only when the
+  credential itself needs a human — absent/unreadable authority, quarantine, `CHALLENGE`,
+  `REGRESSED`, `chain_unvouched`, an unknown state whose access token has expired, or an unreadable
+  witness. Re-logging in early is not a harmless retry.
 - If you need the daemon stopped while recovering: use the same disable-then-stop order above. If
   OpenCode is pointed at 8686 and keryx is down, the user-visible failure is a closed port; there is
   no safe fallback to Hermes after rotation.
@@ -600,15 +661,15 @@ loop, and escalate to the human decision recorded in REPORT §8.
 
 | Thing | Path / unit | Source |
 |---|---|---|
-| binary, healthcheck script | `~/.local/bin/keryx`, `~/.local/bin/keryx-healthcheck.sh` | `unit.md:11-17` |
+| binary, healthcheck script | `~/.local/bin/keryx`, `~/.local/bin/keryx-healthcheck.sh` | `unit.md:11-18` |
 | units | `~/.config/systemd/user/keryx.service`, `keryx-health.service`, `keryx-health.timer` | `contrib/systemd/` |
 | authority (shared with Hermes) | `~/.hermes/auth.json` → `providers.nous`; lock `~/.hermes/auth.lock`; backup `auth.json.bak` | `internal/cred/write.go`, `docs/subsystems/credential.md` |
-| state dir (default) | `~/.local/state/keryx/`: `refresh-inflight.json`, `credential-epoch` (witness), `credential-quarantine.json`, `owner.lock` | `internal/cred/state.go`, `internal/owner/owner.go` |
-| state-dir override | `KERYX_STATE_DIR` → `$XDG_STATE_HOME/keryx` → default; unit needs paired drop-ins | `unit.md:92-120` |
+| state dir (default = `$STATE` on a default host) | `~/.local/state/keryx/`: `refresh-inflight.json`, `credential-epoch` (witness), `credential-quarantine.json`, `owner.lock` | `internal/cred/state.go`, `internal/owner/owner.go` |
+| state-dir override | `KERYX_STATE_DIR` → `$XDG_STATE_HOME/keryx` → default; unit needs paired drop-ins and the operator shell needs the same export | `unit.md` §Host prerequisites |
 | healthcheck env | `KERYX_BIN`, `KERYX_HEALTH_URL`, `KERYX_CURL_TIMEOUT` (default 5 s) | `scripts/keryx-healthcheck.sh:31-35` |
 | exit codes | `0` ok/clean stop; `2` human required (no restart); `3` owner held / port busy; `4` misuse; `5` lock contended at boot / listener failed (restartable) | `cmd/keryx/serve.go`, `docs/subsystems/serve.md` |
 | healthy `/health` | HTTP 200 + `ok:true` + closed enums + unit `active` | `unit.md` §`/health` contract |
-| old watchdog | host-only; **verify on host** | `unit.md:240-247` |
+| old watchdog | host-only; **verify on host** | `unit.md` §Keeping the old `ss`-based watchdog |
 
 ## 7. Open items the human must decide before #19/#20
 

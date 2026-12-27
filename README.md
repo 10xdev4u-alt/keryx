@@ -65,7 +65,7 @@ For a live host, follow [docs/runbook/cutover.md](docs/runbook/cutover.md) rathe
 ## Safety
 
 The stored `access_token` is the inference bearer. Refresh tokens rotate. `keryx status`, `/health`
-and the `watch` renderer never refresh; there is no web card (`keryx ui`) in the CLI. The
+and the `watch` renderer never refreshes; there is no web card (`keryx ui`) in the CLI. The
 single-writer rule is enforced by a test, not a comment.
 
 ## License

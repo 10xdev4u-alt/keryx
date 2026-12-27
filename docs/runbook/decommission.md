@@ -1,10 +1,14 @@
 # Decommission Hermes — #21 (after 30 clean days on keryx)
 
-Status: **DRAFT for human execution.** Drafted 2026-12-26 against `main` @ `fccddce` (PR #72).
-Nothing here has been run on the host. Commands are derived from `PLAN.md` §10 step 6,
-`docs/runbook/unit.md`, `docs/runbook/login.md`, `internal/cred/login.go`, `cmd/keryx/serve.go` and
-`cmd/keryx/status.go`. Items the repository cannot prove are marked **verify on host**. Every live
-step is a human step.
+Status: **DRAFT for human execution.** Drafted 2026-12-26 against `main` @ `fccddce` (PR #72) and
+reviewed against `5a71430` (PR #74). Nothing here has been run on the host. Commands are derived from
+`PLAN.md` §10 step 6, `docs/runbook/unit.md`, `docs/runbook/login.md`, `internal/cred/login.go`,
+`cmd/keryx/serve.go` and `cmd/keryx/status.go`. Items the repository cannot prove are marked
+**verify on host**. Every live step is a human step.
+
+**Run every code block in `bash`** (the blocks use `local`/arrays/`PIPESTATUS`/process substitution,
+which `sh`/`dash`/`zsh`/`fish` do not all support). Keep `$W`, `$STATE` and any helper variables in
+the same transcript shell; blocks marked self-contained do not use them.
 
 Related: [cutover.md](cutover.md) (#18–#20), [unit.md](unit.md), [login.md](login.md),
 [PLAN.md §10](../plan/PLAN.md), [REPORT.md](../plan/REPORT.md). Issue: #21.
@@ -45,9 +49,13 @@ previous authority (whichever option) is superseded and must never be restored. 
 what OpenCode does while 8686 is down (it will surface connection errors, not fall back to Hermes —
 Hermes is stopped/disabled).
 
-> Note for the main agent: `docs/subsystems/credential.md:22` and ADR 0002 line 14 claim keryx
-> re-seeds `credential_pool.nous[0]`; current code does not (see [cutover.md](cutover.md) §0.1).
-> Decommission removes the pool row together with Hermes; it is not needed by keryx.
+**Ordering rule: never delete `auth.json` or `~/.hermes` while `keryx.service` is running.** Stop the
+units first (§3.1), confirm no refresh is in flight, then remove the authority (§3.2). This runbook
+keeps all `~/.hermes` deletion in §3.2 for that reason.
+
+`credential_pool.nous[0]` is not maintained by keryx — `providers.nous` is the authority (see
+[cutover.md](cutover.md) §0.1). Decommission removes the pool row with Hermes; keryx does not need
+it.
 
 ---
 
@@ -56,28 +64,36 @@ Hermes is stopped/disabled).
 - [ ] **30 consecutive clean days** since #20 (OpenCode served by keryx on 8686; record the date and
       link the 30-day log summary in the #21 record).
 - [ ] **24 h overlap done:** the old `ss`-based Hermes watchdog was removed after 24 h of green
-      checks (or is removed in §2.6 now; **verify on host** whether it is still enabled anywhere).
+      checks (or is removed in §2.2 now; **verify on host** whether it is still enabled anywhere).
 - [ ] `keryx.service` and `keryx-health.timer` are **enabled and active**; `hermes-proxy.service` is
       **inactive and disabled** (and no other `hermes*` unit/timer is running).
-- [ ] `keryx status --json` exits **0** with `state: "OK"` (not `EXPIRING`/`UNKNOWN`), `journal_phase:
-      "none"`, `witness: "present"`, `witness_epoch == epoch`. `/health` returns HTTP 200.
+- [ ] `keryx status --json` exits **0** with `state: "OK"` or `"EXPIRING"` (both healthy; if
+      `EXPIRING`, wait for the next ticker rotation — at most 10 minutes — and re-check `OK` for a
+      quiescent gate), `journal_phase: "none"`, `witness: "present"`, `witness_epoch == epoch`.
+      `/health` returns HTTP 200. (At day 30 keryx has written the authority many times, so a
+      present witness is expected here; an absent witness means the wrong state directory.)
 - [ ] No unresolved `unknown`/quarantine/regression in the last 30 days; the number of `keryx login`
       events in the first month is within the PLAN §9 budget (≤ 2 otherwise-unexplained forced
       logins; more is a kill criterion, not a cleanup task).
-- [ ] **No drill environment exported** in the shell that will run live commands:
-      `unset KERYX_STATE_DIR XDG_STATE_HOME KERYX_DRILL_PAUSE`, then
-      `printf '%s\n' "${KERYX_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/keryx}"` must print
-      `$HOME/.local/state/keryx` (or the drop-in path you configured for both units).
+- [ ] **No drill environment exported** in the shell that will run live commands: unset
+      `KERYX_DRILL_PAUSE`; unset `KERYX_STATE_DIR`/`XDG_STATE_HOME` too unless the units use paired
+      drop-ins (then export the **same** override here). Confirm
+      `printf '%s\n' "${KERYX_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/keryx}"` prints
+      `$HOME/.local/state/keryx` on a default host (or the drop-in path), and export
+      `STATE` from it. If the shell and the unit disagree, `keryx status` reads an empty default
+      directory and can falsely look healthy.
 - [ ] Human has approved a maintenance window for the login proof (OpenCode completion on 8686
       fails while keryx is stopped or has no authority) and is ready to approve a device login.
 - [ ] You have somewhere private (`chmod 700`, outside the repo) for the record and any forensic
       copy, and you will not paste tokens or `auth.json` into an issue/PR.
 
-Capture the pre-flight (read-only, private dir):
+Capture the pre-flight (read-only, private dir). If §2.3/units use a non-default state directory,
+export the same `KERYX_STATE_DIR` (or `XDG_STATE_HOME`) in this shell **before** this block:
 
 ```sh
 umask 077
 W="$(mktemp -d "${TMPDIR:-/tmp}/keryx-decommission.XXXXXX")"
+export STATE="${KERYX_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/keryx}"
 date -u +%FT%TZ | tee "$W/preflight.txt"
 keryx version | tee -a "$W/preflight.txt"
 systemctl --user is-active keryx.service keryx-health.timer hermes-proxy.service | tee -a "$W/preflight.txt"
@@ -86,7 +102,7 @@ keryx status --json > "$W/status-before.json"; echo "status exit=$?" | tee -a "$
 jq -c '{state,reason,authority,epoch,epoch_set,access_expires_at,journal_phase,witness,witness_epoch}' "$W/status-before.json" | tee -a "$W/preflight.txt"
 curl -sS --noproxy '*' -i http://127.0.0.1:8686/health | tee -a "$W/preflight.txt"
 du -sh ~/.hermes ~/.hermes/* 2>/dev/null | sort -h | tee -a "$W/preflight.txt"
-ls -la ~/.hermes "$HOME/.local/state/keryx" | tee -a "$W/preflight.txt"
+ls -la ~/.hermes "$STATE" | tee -a "$W/preflight.txt"
 ```
 
 Inventory the Hermes leftovers (**verify on host**; the repo does not name the old watchdog or the
@@ -114,15 +130,24 @@ Record each item with its size/path in `$W/removed.txt` as you go.
 
 ### 2.1 Hermes units and timers
 
+Use **bash arrays** filled with the exact unit/timer/file names you found in the §1 inventory. The
+values below are **examples only** — replace them before running. Do not use `<angle-bracket>`
+placeholders in shell commands (bash treats them as redirections; a trailing `|| true` can hide
+that nothing was disabled).
+
 ```sh
-# For each hermes* unit/timer found in §1 (names may differ; verify on host):
-systemctl --user disable --now <hermes-unit> <hermes-timer> 2>/dev/null || true
-# Examples only (verify before running):
-#   systemctl --user disable --now hermes-proxy.service
-#   systemctl --user disable --now hermes-proxy-watchdog.timer hermes-proxy-watchdog.service
-rm -f ~/.config/systemd/user/<hermes-unit>.service ~/.config/systemd/user/<hermes-timer>.timer
+# Examples only — replace with the exact names from §1 (never run with placeholders):
+HERMES_UNITS=(hermes-proxy.service hermes-proxy-watchdog.timer hermes-proxy-watchdog.service)
+HERMES_UNIT_FILES=(
+  "$HOME/.config/systemd/user/hermes-proxy.service"
+  "$HOME/.config/systemd/user/hermes-proxy-watchdog.timer"
+  "$HOME/.config/systemd/user/hermes-proxy-watchdog.service"
+)
+printf 'units: %s\n' "${HERMES_UNITS[*]}"; printf 'files: %s\n' "${HERMES_UNIT_FILES[*]}"
+systemctl --user disable --now "${HERMES_UNITS[@]}"
+rm -f "${HERMES_UNIT_FILES[@]}"
 systemctl --user daemon-reload
-systemctl --user reset-failed 2>/dev/null || true
+systemctl --user reset-failed "${HERMES_UNITS[@]}" 2>/dev/null || true
 ```
 
 Expected leftovers can include `hermes-proxy.service`, a watchdog unit/timer, and installed copies
@@ -148,6 +173,15 @@ script under `~/.local/bin` or wherever `grep` found it, and any logrotate/timer
 
 ### 2.4 `~/.hermes` — Hermes install vs keryx authority
 
+**Do not delete `auth.json`, `auth.lock`, `auth.json.bak` or the `~/.hermes` directory while
+`keryx.service` is running.** Stop the units first (§3.1), confirm no refresh is in flight, and only
+then remove the live authority in §3.2. In this section:
+
+- **Option "Keep authority":** removing the Hermes install subdirectories while keeping the keryx
+  auth files is safe with keryx running; defer it to the maintenance window if you prefer.
+- **Option "Remove `~/.hermes` entirely":** do **not** remove anything yet — the entire removal
+  happens in §3.2 after keryx is stopped. There is no `rm -rf ~/.hermes` in this section.
+
 Inspect before deleting; the layout is host state, not repo state:
 
 ```sh
@@ -168,14 +202,14 @@ is the 239 MB to remove.
   # Verify the names first; only then:
   rm -rf ~/.hermes/hermes-agent ~/.hermes/shared ...   # the Hermes install paths you listed
   ```
-- **Option "Remove `~/.hermes` entirely":** after §3.1 has stopped keryx and you are in the window:
-  ```sh
-  rm -rf ~/.hermes   # removes Hermes install + keryx auth.json/auth.lock/auth.json.bak
-  ```
-  `~/.hermes` must then be recreated by `keryx login` before `keryx.service` can start (both the
-  authority path and the unit's `ReadWritePaths=%h/.hermes` need the directory).
+- **Option "Remove `~/.hermes` entirely":** record the planned command and wait for §3.1/§3.2:
+  setup is `du -sh ~/.hermes` for the record; `rm -rf ~/.hermes` is executed in §3.2 after the
+  units are disabled, stopped and drained. `~/.hermes` must then be recreated by `keryx login` before
+  `keryx.service` can start (both the authority path and the unit's `ReadWritePaths=%h/.hermes` need
+  the directory).
 
-Confirm size reclaimed and leftovers:
+After the removal (here for Option "Keep authority", or in §3.2 for Option "Remove entirely"),
+confirm size reclaimed and leftovers:
 
 ```sh
 du -sh ~/.hermes 2>/dev/null || echo "~/.hermes absent"
@@ -198,20 +232,21 @@ ls -la ~/.hermes 2>/dev/null || true
 |---|---|
 | `~/.local/bin/keryx`, `~/.local/bin/keryx-healthcheck.sh` | the daemon and the watchdog script |
 | `~/.config/systemd/user/keryx.service`, `keryx-health.service`, `keryx-health.timer` | the managed daemon + 5-minute timer |
-| `~/.local/state/keryx/` (whole directory) | `credential-epoch` witness, `refresh-inflight.json`, `credential-quarantine.json`, `owner.lock` |
+| `~/.local/state/keryx/` (whole directory; `$STATE` if overridden) | `credential-epoch` witness, `refresh-inflight.json`, `credential-quarantine.json`, `owner.lock` |
 | `~/.hermes/auth.json`, `~/.hermes/auth.lock` (if Option "Keep authority") | the authority and its lock; hard-coded path |
 | `~/.hermes/auth.json.bak` | forensic evidence of the pre-login credential; never restore it. May be deleted deliberately after the new login has survived one refresh |
 
-Leftover state/locks — what to check and do:
+Leftover state/locks — check these under your resolved state directory `$STATE` (default
+`~/.local/state/keryx`):
 
-- `~/.local/state/keryx/refresh-inflight.json` **must not exist** at decommission time. If it does,
+- `$STATE/refresh-inflight.json` **must not exist** at decommission time. If it does,
   do not delete it: it is the record that forbids a re-POST. Stop and follow `login.md` /
   `credential.md` (a `sent` journal means wait until the access token expires before any login; an
   answered `possibly_spent` journal means login after expiry or when ready).
-- `~/.local/state/keryx/credential-quarantine.json`: should not exist after a healthy 30 days. A
+- `$STATE/credential-quarantine.json`: should not exist after a healthy 30 days. A
   successful `keryx login` removes it; if removal fails, move it aside as `login.md` §After it
   succeeds shows. Do not delete it before stopping the daemon.
-- `~/.local/state/keryx/owner.lock` and `~/.hermes/auth.lock`: lock files, never unlinked by design
+- `$STATE/owner.lock` and `~/.hermes/auth.lock`: lock files, never unlinked by design
   (`internal/owner/owner.go:35-38`). Leave them. `owner.lock` with the daemon stopped is a stale pid
   line, not an owner; the next start takes the flock and rewrites it.
 - `~/.hermes/.keryx-*` temp files: only after stopping keryx, and only if the daemon is confirmed
@@ -222,7 +257,10 @@ Leftover state/locks — what to check and do:
 ## 3. Prove `keryx login` restores the credential with no Hermes on disk
 
 This is the acceptance test for #21. It needs human approval of a real device login, so schedule it.
-Run it after §2.1–§2.5 (no Hermes binary, launcher, unit, watchdog or install left).
+Order: §2.1–§2.3 and §2.5 (units, watchdog, launcher, leftovers) plus Option "Keep authority"'s
+install-file cleanup can be done beforehand. Then run §3.1 (stop units), followed by §3.2, which
+removes the live authority — `rm -rf ~/.hermes` for Option "Remove entirely", or moving `auth.json`
+aside for Option "Keep authority". Never delete the live authority before §3.1 completes.
 
 ### 3.1 Stop the units in the safe order
 
@@ -237,22 +275,29 @@ systemctl --user is-active keryx.service keryx-health.service keryx-health.timer
 systemctl --user is-enabled keryx.service keryx-health.timer                       # both disabled
 ```
 
-Wait for the daemon to exit (it may take up to 10 s connection drain + 75 s to record an in-flight
-refresh answer; `TimeoutStopSec=110s`). Confirm no refresh is in flight:
-`ls -l "$HOME/.local/state/keryx/refresh-inflight.json"` → must not exist. If it exists after stop,
-record it and follow `login.md` before continuing (a `sent` journal means the token may have been
-spent; the login rule for `unknown` is to wait until `access_expires_at` passes).
+Wait for the daemon to exit. A counted refresh can take up to 30 s waiting for `auth.lock` plus 10 s
+connection drain plus 75 s to record an answer — worst case 115 s, beyond `TimeoutStopSec=110s`; if
+systemd kills it first, the journal still stops the successor from re-posting. Confirm no refresh is
+in flight: `ls -l "$STATE/refresh-inflight.json"` → must not exist. If it exists after stop, record
+it and follow `login.md` before continuing (a `sent` journal means the token may have been spent;
+the login rule for `unknown` is to wait until `access_expires_at` passes).
 
 ### 3.2 Remove the old authority deliberately
 
-- **Option "Remove `~/.hermes` entirely":** already done in §2.4 — `~/.hermes` is absent, so
-  `keryx status --json` now reports `UNKNOWN authority_absent` (exit 2). Good: this is the "no
-  Hermes, no credential" starting point.
+- **Option "Remove `~/.hermes` entirely":** only now, after §3.1 confirmed the units are inactive,
+  `list-jobs` is empty and no journal is in flight:
+  ```sh
+  rm -rf ~/.hermes   # removes Hermes install + keryx auth.json/auth.lock/auth.json.bak
+  keryx status --json; echo "status exit=$?"   # expect UNKNOWN authority_absent, exit 2
+  du -sh ~/.hermes 2>/dev/null || echo "~/.hermes absent"
+  ```
+  `~/.hermes` must be recreated by `keryx login` before `keryx.service` can start (both the
+  authority path and the unit's `ReadWritePaths=%h/.hermes` need the directory).
 - **Option "Keep authority":** move `auth.json` aside deliberately (the program will not decide
   this for you; do not delete it before the new login has been proven):
   ```sh
-  mkdir -p "$HOME/.local/state/keryx/forensics" && chmod 700 "$HOME/.local/state/keryx/forensics"
-  mv ~/.hermes/auth.json "$HOME/.local/state/keryx/forensics/auth.json.pre-decommission-$(date -u +%Y%m%dT%H%M%SZ)"
+  install -d -m 700 "$STATE/forensics"
+  mv ~/.hermes/auth.json "$STATE/forensics/auth.json.pre-decommission-$(date -u +%Y%m%dT%H%M%SZ)"
   # auth.lock and auth.json.bak stay in ~/.hermes; never restore the old auth.json over the new one.
   keryx status --json; echo "status exit=$?"    # expect UNKNOWN authority_absent, exit 2
   ```
@@ -273,7 +318,9 @@ keryx login 2>&1 | tee -a "$W/login-proof.txt"; echo "login exit=${PIPESTATUS[0]
   `keryx: stored <path> at epoch <N>; the access token expires <RFC3339>` and exits 0.
 - `--no-browser` never tries to open a browser; `--paste` stores an answer obtained elsewhere with
   no request from this machine ([login.md](login.md) §No browser at all: `--paste`) — use it if the
-  device flow cannot reach the portal.
+  device flow cannot reach the portal. Do not pipe `keryx login --paste` through `tee`: `--paste`
+  reads the pasted JSON from stdin. Run it directly, paste, then Ctrl-D. (The `keryx login | tee`
+  block above is for the device-flow form.)
 - Exit 2 = refused / nothing written (or stored with a witness/quarantine repair pending — the
   message says which; follow `login.md`); exit 4 = misuse; exit 5 = lock held or portal did not
   answer (safe to retry).
@@ -288,7 +335,7 @@ keryx login 2>&1 | tee -a "$W/login-proof.txt"; echo "login exit=${PIPESTATUS[0]
 ```sh
 keryx status --json > "$W/status-after-login.json"; echo "status exit=$?" | tee -a "$W/login-proof.txt"
 jq -c '{state,reason,authority,epoch,epoch_set,access_expires_at,journal_phase,witness,witness_epoch,scope_ok}' "$W/status-after-login.json" | tee -a "$W/login-proof.txt"
-ls -la ~/.hermes "$HOME/.local/state/keryx" | tee -a "$W/login-proof.txt"
+ls -la ~/.hermes "$STATE" | tee -a "$W/login-proof.txt"
 ```
 
 Expected: `status` exit 0; `authority: present`; `state: OK` or `EXPIRING`; `witness: present`;
@@ -337,7 +384,7 @@ delete it deliberately or leave it in the private forensics directory — never 
 
 Issue #21 asks for the report's recovery notes to be updated. `docs/plan/REPORT.md` is the decision
 record; propose a short dated addition (do not rewrite history). Suggested text to adapt after the
-proof passes, appended under `## 9. Open decisions for the human` or as a new section:
+proof passes, added as a new section after `## 10. What exists after this report` (numbering it 11):
 
 ```md
 ## 11. Decommission record (day 30, <YYYY-MM-DD>)
@@ -361,9 +408,10 @@ and `docs/runbook/cutover.md` for the unit/healthcheck/rollback rules.
 
 Also update:
 
-- Cross-references that would otherwise rot: the README documents table (link `cutover.md` and
-  `decommission.md` once they land in `docs/runbook/`), and `docs/runbook/unit.md` §Keeping the old
-  watchdog / Rollback if the old watchdog has now been removed on the host.
+- Cross-references that would otherwise rot: `README.md` and `docs/runbook/unit.md` already link
+  `cutover.md` and `decommission.md` (added in the same docs PR); update
+  `docs/runbook/unit.md` §Keeping the old watchdog / Rollback if the old watchdog has now been
+  removed on the host, and keep the README table in step if files move.
 - If `docs/plan/PLAN.md` is kept as the immutable historical plan (ADR 0008/0011 say it is not
   edited), put the recovery note in `REPORT.md` (as #21 says) and in `docs/runbook/login.md` /
   `decommission.md`, not by rewriting PLAN §10.
@@ -404,5 +452,6 @@ Also update:
       completion, OpenCode completion) and attached to #21.
 - [ ] `keryx-health.service` exits 0; `keryx-health.timer` active; `keryx.service` active and
       enabled; a post-login ticker rotation observed (epoch increments, journal none, `/health` 200).
-- [ ] `REPORT.md` recovery notes updated; README/runbook links updated in the follow-up docs PR.
+- [ ] `REPORT.md` recovery notes updated; README/runbook links remain current (both runbooks are
+      already linked).
 - [ ] Old `auth.json`/`.bak` handled deliberately (kept for forensics or deleted; never restored).
