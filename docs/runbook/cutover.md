@@ -88,7 +88,7 @@ and plan the trial window accordingly. **Human decision needed on #19.**
   (`scripts/keryx-healthcheck.sh:81-84`; `unit.md` §The five-minute timer, step 2). If units are
   enabled, use the unit-managed daemon; do not also start a manual one (owner lock gives exit 3).
 
-Therefore steps 1–2 below (install, verify, sandbox probe) can be done ahead of time, but
+Therefore Phase A below (§2.1–§2.5: install, verify, sandbox probe) can be done ahead of time, but
 `enable --now` is the start of #19, not a harmless pre-step. Decide the trial window first.
 
 ---
@@ -218,16 +218,18 @@ systemctl --user show -p ProtectSystem -p PrivateTmp keryx.service keryx-health.
 # From unit.md §Host prerequisites: an ordinary write outside the two allowed directories
 # in the same sandbox MUST fail with a read-only filesystem error, not a startup failure.
 # (With a non-default state dir, substitute it in ReadWritePaths.)
-set +e
-probe_out=$(systemd-run --user --wait --pipe \
+# Do not change set -e here: this shell is the transcript shell and must survive the probe.
+if probe_out=$(systemd-run --user --wait --pipe \
   -p ProtectSystem=strict \
   -p ReadWritePaths=%h/.hermes -p ReadWritePaths=%h/.local/state/keryx \
-  /bin/sh -c 'touch "$HOME/.keryx-sandbox-probe"' 2>&1)
-probe_rc=$?
-set -e
+  /bin/sh -c 'touch "$HOME/.keryx-sandbox-probe"' 2>&1); then
+  probe_rc=0
+else
+  probe_rc=$?
+fi
 printf '%s\n' "$probe_out"
 echo "probe exit=$probe_rc"
-ls -la "$HOME/.keryx-sandbox-probe" 2>&1   # must be "No such file or directory"
+ls -la "$HOME/.keryx-sandbox-probe" 2>&1 || true   # must be "No such file or directory"
 ```
 
 The probe **passes** only when `probe_rc` is non-zero, the file does not exist, **and** the output
@@ -445,16 +447,18 @@ blindly).
 
 ### 3.6 One SSE stream crossing a refresh
 
-Goal: a streaming completion in flight while the ticker rotates the token in the background. Start
-the stream when remaining time is a little over 10 minutes (state `OK`, e.g. ~10 m 10 s) so the next
-1-minute ticker tick fires during the stream; if it is already under 10 minutes (`EXPIRING`), that is
-also fine as long as the tick has not fired yet. Use a prompt long enough to outlast the refresh
-POST. 3.4's polling loop keeps running in the other terminal; you need to see `epoch` increment
-between stream start and stream end.
+Goal: a streaming completion in flight while the ticker rotates the token in the background. The
+ticker checks every minute. Start the stream when remaining time is a little over 10 minutes (state
+`OK`, e.g. ~10 m 10 s; if it is already under 10 minutes, `EXPIRING`, that is also fine as long as
+the tick has not fired yet) and make the prompt long enough to last across at least one tick
+interval — a tick that has just passed, or a daemon started mid-minute, can delay the rotation by
+up to a minute. 3.4's polling loop keeps running in the other terminal; you need to see `epoch`
+increment between stream start and stream end.
 
 ```sh
-# 1. Confirm the window (state OK with remaining_s ~605-615 triggers on the next 1-minute tick;
-#    EXPIRING means remaining_s < 600 and is also fine if the tick has not fired yet).
+# 1. Confirm the window: state OK with remaining_s ~605-615 should trigger on the next 1-minute
+#    tick (allow for a tick boundary; use a prompt that outlasts a tick interval).
+#    EXPIRING means remaining_s < 600 and is also fine if the tick has not fired yet.
 keryx status --json | jq -c '{state, epoch, access_expires_at,
   remaining_s: (((.access_expires_at | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) - now) | floor)}'
 

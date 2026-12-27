@@ -86,11 +86,15 @@ on a status exit 2.
   -p PrivateTmp keryx.service keryx-health.service`, then run an ordinary write outside the two
   allowed directories in the same sandbox, capturing its output:
   ```sh
-  out=$(systemd-run --user --wait --pipe -p ProtectSystem=strict \
+  if out=$(systemd-run --user --wait --pipe -p ProtectSystem=strict \
     -p ReadWritePaths=%h/.hermes -p ReadWritePaths=%h/.local/state/keryx \
-    /bin/sh -c 'touch "$HOME/.keryx-sandbox-probe"' 2>&1); rc=$?
+    /bin/sh -c 'touch "$HOME/.keryx-sandbox-probe"' 2>&1); then
+    rc=0
+  else
+    rc=$?
+  fi
   printf '%s\n' "$out"; echo "exit=$rc"
-  ls -la "$HOME/.keryx-sandbox-probe" 2>&1   # must be "No such file or directory"
+  ls -la "$HOME/.keryx-sandbox-probe" 2>&1 || true   # must be "No such file or directory"
   ```
   The probe passes only when the command fails, the file does not exist, **and** the output names a
   read-only filesystem error (for example `Read-only file system`). A startup failure such as
