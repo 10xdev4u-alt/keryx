@@ -234,7 +234,8 @@ re-authenticates. The same gate and wait run when the listener fails on its own 
 
 A refresh that was already counted can be waiting out the 30 s authority lock when the stop begins,
 and the POST after it gets its own 75 s budget. The ten-second drain plus the 75 s wait stays inside
-systemd's 90 s stop timeout for the common case, but lock wait plus POST can exceed it; if systemd's
+the unit's `TimeoutStopSec=110s` for the common case (systemd's default is 90 s), but lock wait
+plus POST can exceed it; if systemd's
 stop timeout ends the process first, the journal still keeps the successor from re-posting. The bound
 is a deliberate tradeoff: a counted refresh is waited for up to the budget so its answer can be
 recorded, but the daemon will not wait past the budget for an answer that never arrives; the `sent`
@@ -249,7 +250,7 @@ client that opens a connection and stalls the request line.
 | Exit | Meaning |
 |---|---|
 | `0` | stopped by a signal |
-| `2` | no credential, an unreadable authority, an unreadable credential witness, an unreadable quarantine, a quarantined grant, a terminal refusal, an epoch regression, a browser challenge, or a corrupt journal |
+| `2` | no credential, an unreadable authority, an unreadable credential witness, an unreadable quarantine, a quarantined grant, a terminal refusal, an epoch regression, an exhausted epoch counter, a chain the witness cannot vouch for (`ErrChainUnknown`), an unreplayable journal, a browser challenge, or a corrupt journal |
 | `3` | another keryx owns the state directory, or the port is already in use |
 | `4` | a non-loopback `--addr`, a `--portal-url` without `--drill`, an unsafe drill portal or sandbox, a filesystem without working `flock`, a missing portal URL, or a failed bind |
 | `5` | the authority lock was contended at boot, or the listener failed after it started |

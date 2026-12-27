@@ -51,8 +51,8 @@ A change is ready when all of these are true, and the PR says so:
 
 | Rule | Why |
 |---|---|
-| Only `internal/cred` may reference `/api/oauth/token`. | One owner. Enforced by `invariants_test.go`. |
-| `status`, `/health`, `watch`, `ui` never refresh. | A status surface that redeems is how this problem started. Enforced by import guards. |
+| Only `internal/cred` may reference `/api/oauth/token`. | One owner. Enforced by the one-owner guard (`internal/guard`, run in CI as `go test -v ./internal/guard`). |
+| `status`, `/health`, `watch`, `ui` never refresh. | A status surface that redeems is how this problem started. Enforced by the guard and `TestStatusImportsNoRefresh`. |
 | The journal is durable **before** the POST. | The only unrecoverable window is `recv() → journal write`. Never widen it. |
 | Adopt iff the refresh token on disk differs from the one this refresh was requested with. | The file is the coordination point. Expiry is not evidence. |
 | The epoch lives inside `providers.nous`. | It must be restored by the same backup that restores the credential. |

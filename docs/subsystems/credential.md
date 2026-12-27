@@ -19,7 +19,7 @@ is the derivation.
 | `~/.hermes/auth.json` → `providers.nous` | **the authority**: access token, refresh token, expiry, scope, `obtained_at`, `expires_in`, `credential_epoch`, `credential_chain` | keryx only, atomically |
 | `~/.hermes/auth.json.bak` | previous **valid** authority, renamed into place before each write | keryx, same write |
 | `~/.hermes/auth.lock` | the file Hermes also locks (`auth_path.with_suffix(".lock")`, `auth.py:729`); `flock(LOCK_EX)` held across the POST | keryx, Hermes |
-| `~/.hermes/auth.json` → `credential_pool.nous[0]` | **derived** row, re-seeded from the authority on every start | keryx best-effort |
+| `~/.hermes/auth.json` → `credential_pool.nous[0]` | **derived** duplicate Hermes keeps; keryx currently preserves it untouched and does not re-seed it (only `providers.nous` is written) | Hermes writes it; keryx leaves it |
 | `~/.local/state/keryx/refresh-inflight.json` | the journal: `phase: sent \| answered`, epoch, fingerprints, status, body, edge header, `credential_chain` | keryx, atomically |
 | `~/.local/state/keryx/credential-epoch` | the last epoch this process applied for one refresh-token chain (fingerprint) and its `credential_chain` marker, out of reach of an `auth.json` restore | keryx, atomically |
 | `~/.local/state/keryx/credential-quarantine.json` | a terminal refusal for one refresh-token chain (fingerprint, epoch, closed-set reason, time); refuses POSTs until a new login | keryx, atomically; removed by login |

@@ -4,7 +4,8 @@ This page covers the repository-side unit artifacts: the sandboxed `keryx.servic
 the five-minute `keryx-health.timer`, the `keryx-health.service` oneshot, and
 `scripts/keryx-healthcheck.sh`. Installing them, stopping Hermes, moving OpenCode to 8686 and
 removing the old `ss`-based watchdog are **human cutover steps** (PLAN.md §10). Nothing in this
-repository installs, enables, stops or edits a unit on the host.
+repository installs, enables, stops or edits a unit on the host. The step-by-step human procedure
+is [cutover.md](cutover.md) (#18–#20) and [decommission.md](decommission.md) (#21).
 
 ## Shipped files and installed paths
 
@@ -79,16 +80,31 @@ on a status exit 2.
 - **Systemd version and namespaces.** The units are verified with `systemd-analyze verify` on
   systemd 262 here. `ProtectSystem=strict` and `PrivateTmp=yes` in user services rely on the host's
   unprivileged user namespaces being enabled; systemd's behavior for user-service filesystem
-  sandboxing depends on that kernel feature. Before enabling on a host, run `make unit-check` and
-  verify the sandbox actually holds: `systemctl --user show -p ProtectSystem -p PrivateTmp
-  keryx.service keryx-health.service`, then run an ordinary write outside the two allowed
-  directories in the same sandbox, for example
-  `systemd-run --user --wait --pipe -p ProtectSystem=strict -p ReadWritePaths=%h/.hermes -p ReadWritePaths=%h/.local/state/keryx /bin/sh -c 'touch "$HOME/.keryx-sandbox-probe"'`.
-  It must fail with a read-only filesystem error; a successful touch means sandboxing is not
-  active on this host and must be fixed (enable user namespaces or upgrade systemd) before
-  trusting the unit. Also verify `keryx-health.service` has the same `ProtectSystem=strict` and
-  `PrivateTmp=yes`; it needs no `ReadWritePaths`. The repository does not set `PrivateUsers=yes`
-  because some hosts run without user namespaces; the probe above is the host-side proof.
+  sandboxing depends on that kernel feature (some versions only make filesystem namespacing
+  available to user services with `PrivateUsers=`). Before enabling on a host, run
+  `make unit-check` and verify the sandbox actually holds: `systemctl --user show -p ProtectSystem
+  -p PrivateTmp keryx.service keryx-health.service`, then run an ordinary write outside the two
+  allowed directories in the same sandbox, capturing its output:
+  ```sh
+  if out=$(systemd-run --user --wait --pipe -p ProtectSystem=strict \
+    -p ReadWritePaths=%h/.hermes -p ReadWritePaths=%h/.local/state/keryx \
+    /bin/sh -c 'touch "$HOME/.keryx-sandbox-probe"' 2>&1); then
+    rc=0
+  else
+    rc=$?
+  fi
+  printf '%s\n' "$out"; echo "exit=$rc"
+  ls -la "$HOME/.keryx-sandbox-probe" 2>&1 || true   # must be "No such file or directory"
+  ```
+  The probe passes only when the command fails, the file does not exist, **and** the output names a
+  read-only filesystem error (for example `Read-only file system`). A startup failure such as
+  `Failed to set up mount namespacing` or `status=226/NAMESPACE` is **not** proof — the sandbox did
+  not run; a successful touch means sandboxing is not active. In either failure case fix the host
+  (user namespaces/systemd) before trusting the unit. Also verify `keryx-health.service` has the same
+  `ProtectSystem=strict` and `PrivateTmp=yes`; it needs no `ReadWritePaths`. The repository does not
+  set `PrivateUsers=yes`; the probe above is the host-side proof. With a non-default state directory,
+  substitute that directory in `ReadWritePaths` **only**; keep the negative probe target outside
+  both allowed directories (for example `$HOME/.keryx-sandbox-probe`).
 - **State directory override.** The unit's `ReadWritePaths=%h/.hermes %h/.local/state/keryx`
   matches keryx's default state directory. `cred.StateDir` resolves `KERYX_STATE_DIR` first, then
   `$XDG_STATE_HOME/keryx`, then `~/.local/state/keryx`. If the daemon uses a non-default
