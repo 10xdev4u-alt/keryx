@@ -1,12 +1,13 @@
 # Cutover runbook — #18 units, #19 cutover gate, #20 OpenCode swap
 
 Status: **DRAFT for human execution.** Drafted 2026-12-26 against `main` @ `fccddce` (PR #72),
-reviewed and rebased onto `5a71430` (PR #74, witness-repair docs). Nothing in this file has been run
-against the host, the real credential, the real portal, systemd, Hermes or OpenCode. Commands are
-derived from `docs/runbook/unit.md`, `scripts/keryx-healthcheck.sh`, `contrib/systemd/`, `cmd/keryx/`,
-`internal/cred/` and `PLAN.md` §10. Anything the repository cannot prove is marked **verify on
-host**. Every live step is a human step. Nothing here installs, starts, stops or edits anything on
-the host by itself.
+reviewed and rebased onto `5a71430` (PR #74, witness-repair docs) and `d491c2d` (PR #76). The
+sandbox probe behavior in §2.4 was checked on the author's host (a separate `/home` btrfs mount
+needed `ProtectHome=read-only`); no live cutover, real credential, portal, Hermes or OpenCode step
+in this file was run by the author. Commands are derived from `docs/runbook/unit.md`,
+`scripts/keryx-healthcheck.sh`, `contrib/systemd/`, `cmd/keryx/`, `internal/cred/` and `PLAN.md`
+§10. Anything the repository cannot prove is marked **verify on host**. Every live step is a human
+step. Nothing here installs, starts, stops or edits anything on the host by itself.
 
 **Run every code block in `bash`** (the helpers use `local`, process substitution, `PIPESTATUS`
 and arrays, which `sh`/`dash`/`zsh`/`fish` do not all support). Run the blocks that use `$W`, `$STATE`,
@@ -244,11 +245,12 @@ succeeds, sandboxing is not active. In either failure case stop and fix the host
 (user namespaces/systemd) before trusting the unit (`unit.md` §Host prerequisites).
 `ProtectSystem=strict` alone does not cover a separately mounted `/home` on every host (on this
 host `/home` is its own btrfs mount and stayed writable until `ProtectHome=read-only` was added);
-the shipped units set both. `PrivateUsers=yes` is intentionally not set by the repo; some systemd
-versions only make filesystem namespacing available to user services with it — verify the actual
-probe output on the host.
+the shipped units set both. `PrivateUsers=yes` is not set explicitly by the repo; some systemd
+versions only make filesystem namespacing available to user services with it, and newer systemd may
+implicitly create a user namespace for `ProtectHome`/`ProtectSystem` in user units — verify the
+actual probe output on the host.
 
-Optional positive probe (not from `unit.md`; verify on host): the two allowed directories must be
+Optional positive probe (also in `unit.md`; verify on host): the two allowed directories must be
 writable inside the sandbox and `auth.json` readable. Touching a file in each allowed directory and
 removing it is harmless; every step is chained with `&&` so any failed write or cleanup fails the
 probe (substitute a non-default state dir in `ReadWritePaths` and the positive probe path; keep the

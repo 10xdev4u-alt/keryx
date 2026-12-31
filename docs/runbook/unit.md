@@ -118,10 +118,12 @@ on a status exit 2.
   Every step is chained with `&&`, so a failed state-dir write, `.hermes` write or cleanup
   fails the probe (test `auth.json` readability alone only proves reads). Also verify
   `keryx-health.service` has the same `ProtectSystem=strict`, `ProtectHome=read-only` and
-  `PrivateTmp=yes`; it needs no `ReadWritePaths`. The repository does not set `PrivateUsers=yes`; the
-  probe above is the host-side proof. With a non-default state directory, substitute that directory
-  in `ReadWritePaths` **and** in the positive probe's `touch`/`rm` paths; keep the negative probe
-  target outside both allowed directories (for example `$HOME/.keryx-sandbox-probe`).
+  `PrivateTmp=yes`; it needs no `ReadWritePaths`. The repository does not set `PrivateUsers=yes`
+  explicitly; newer systemd may create an implicit user namespace for `ProtectHome`/`ProtectSystem`
+  in user units, and the probe above is the host-side proof. With a non-default state directory,
+  substitute that directory in `ReadWritePaths` **and** in the positive probe's `touch`/`rm` paths;
+  keep the negative probe target outside both allowed directories (for example
+  `$HOME/.keryx-sandbox-probe`).
 - **State directory override.** The unit's `ReadWritePaths=%h/.hermes %h/.local/state/keryx`
   matches keryx's default state directory. `cred.StateDir` resolves `KERYX_STATE_DIR` first, then
   `$XDG_STATE_HOME/keryx`, then `~/.local/state/keryx`. If the daemon uses a non-default
