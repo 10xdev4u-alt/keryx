@@ -214,16 +214,18 @@ directory and can falsely report `OK`/no journal while the daemon's real state d
 ### 2.4 Sandbox verification (human; verify on host)
 
 ```sh
-systemctl --user show -p ProtectSystem -p PrivateTmp keryx.service keryx-health.service
-# Expect: ProtectSystem=strict and PrivateTmp=yes for both.
+systemctl --user show -p ProtectSystem -p ProtectHome -p PrivateTmp keryx.service keryx-health.service
+# Expect: ProtectSystem=strict, ProtectHome=read-only and PrivateTmp=yes for both.
 
 # From unit.md §Host prerequisites: an ordinary write outside the two allowed directories
 # in the same sandbox MUST fail with a read-only filesystem error, not a startup failure.
-# (With a non-default state dir, substitute it in ReadWritePaths.)
+# ProtectHome=read-only is required on hosts where /home is a separate mount; systemd-run -p
+# does not expand %h, so pass absolute paths. (With a non-default state dir, substitute it
+# in ReadWritePaths.)
 # Do not change set -e here: this shell is the transcript shell and must survive the probe.
 if probe_out=$(systemd-run --user --wait --pipe \
-  -p ProtectSystem=strict \
-  -p ReadWritePaths=%h/.hermes -p ReadWritePaths=%h/.local/state/keryx \
+  -p ProtectSystem=strict -p ProtectHome=read-only \
+  -p "ReadWritePaths=$HOME/.hermes" -p "ReadWritePaths=$HOME/.local/state/keryx" \
   /bin/sh -c 'touch "$HOME/.keryx-sandbox-probe"' 2>&1); then
   probe_rc=0
 else
@@ -236,22 +238,25 @@ ls -la "$HOME/.keryx-sandbox-probe" 2>&1 || true   # must be "No such file or di
 
 The probe **passes** only when `probe_rc` is non-zero, the file does not exist, **and** the output
 contains a read-only filesystem error such as `Read-only file system` (or `EROFS`). If the output
-says `Failed to set up mount namespacing`, `status=226/NAMESPACE`, or another unit-start failure,
-the sandbox did not run at all — that is **not** proof; if the touch succeeds, sandboxing is not
-active. In either failure case stop and fix the host (user namespaces/systemd) before trusting the
-unit (`unit.md` §Host prerequisites). `PrivateUsers=yes` is intentionally not set by the repo; some
-systemd versions only make filesystem namespacing available to user services with it — verify the
-actual probe output on the host.
+says `Failed to set up mount namespacing`, `status=226/NAMESPACE`, `Invalid ReadWritePaths`, or
+another unit-start failure, the sandbox did not run at all — that is **not** proof; if the touch
+succeeds, sandboxing is not active. In either failure case stop and fix the host
+(user namespaces/systemd) before trusting the unit (`unit.md` §Host prerequisites).
+`ProtectSystem=strict` alone does not cover a separately mounted `/home` on every host (on this
+host `/home` is its own btrfs mount and stayed writable until `ProtectHome=read-only` was added);
+the shipped units set both. `PrivateUsers=yes` is intentionally not set by the repo; some systemd
+versions only make filesystem namespacing available to user services with it — verify the actual
+probe output on the host.
 
 Optional positive probe (not from `unit.md`; verify on host): the two allowed directories must be
-writable inside the sandbox. Touching a file in the state directory and removing it is harmless
-(substitute a non-default state dir in `ReadWritePaths` and the probe path):
+writable inside the sandbox and `auth.json` readable. Touching a file in the state directory and
+removing it is harmless (substitute a non-default state dir in `ReadWritePaths` and the probe path):
 
 ```sh
 systemd-run --user --wait --pipe \
-  -p ProtectSystem=strict \
-  -p ReadWritePaths=%h/.hermes -p ReadWritePaths=%h/.local/state/keryx \
-  /bin/sh -c 'touch "$HOME/.local/state/keryx/.sandbox-probe" && rm "$HOME/.local/state/keryx/.sandbox-probe"'
+  -p ProtectSystem=strict -p ProtectHome=read-only \
+  -p "ReadWritePaths=$HOME/.hermes" -p "ReadWritePaths=$HOME/.local/state/keryx" \
+  /bin/sh -c 'touch "$HOME/.local/state/keryx/.sandbox-probe" && rm "$HOME/.local/state/keryx/.sandbox-probe"; test -r "$HOME/.hermes/auth.json"'
 echo "allowed-write probe exit=$?"   # expect 0
 ```
 

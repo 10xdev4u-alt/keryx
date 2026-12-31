@@ -22,6 +22,10 @@ TimeoutStopSec=110s
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
+# ProtectSystem=strict does not cover a separately mounted /home on every host.
+# Read-only home plus the ReadWritePaths carve-outs below keeps the daemon's
+# writes limited to the two allowed directories.
+ProtectHome=read-only
 # Directories, not files: Write renames a temp file beside the target and the
 # journal/witness/quarantine live in the state directory. Both directories must
 # exist before start (no "-" prefix); keryx login or the runbook creates them.
