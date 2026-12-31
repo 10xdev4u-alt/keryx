@@ -63,7 +63,8 @@ have `systemd-analyze`; the Go tests pin the unit directives and healthcheck dec
 |---|---|
 | `NoNewPrivileges=yes` | the daemon needs no privilege escalation |
 | `PrivateTmp=yes` | no shared `/tmp`; nothing in keryx uses it for state |
-| `ProtectSystem=strict` | the whole filesystem is read-only to the daemon except the two paths below |
+| `ProtectSystem=strict` | root and system filesystems are read-only to the daemon; does not cover a separately mounted `/home` on every host |
+| `ProtectHome=read-only` | makes `$HOME` read-only; the two `ReadWritePaths` below carve out the only writable directories |
 | `ReadWritePaths=%h/.hermes %h/.local/state/keryx` | **directories, not files**: `Write` creates a temp file beside `auth.json` and `rename`s it, and the journal, witness and quarantine live in the state dir; a file entry would make every refresh `EROFS` |
 | `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX` | loopback listeners/outbound HTTPS and the local sockets only |
 | `TimeoutStopSec=110s` | shutdown may drain 10 s plus wait 75 s for an in-flight refresh answer; 110 s leaves margin inside systemd's default |
@@ -78,16 +79,20 @@ on a status exit 2.
 ## Host prerequisites and state-directory overrides
 
 - **Systemd version and namespaces.** The units are verified with `systemd-analyze verify` on
-  systemd 262 here. `ProtectSystem=strict` and `PrivateTmp=yes` in user services rely on the host's
-  unprivileged user namespaces being enabled; systemd's behavior for user-service filesystem
-  sandboxing depends on that kernel feature (some versions only make filesystem namespacing
-  available to user services with `PrivateUsers=`). Before enabling on a host, run
-  `make unit-check` and verify the sandbox actually holds: `systemctl --user show -p ProtectSystem
-  -p PrivateTmp keryx.service keryx-health.service`, then run an ordinary write outside the two
-  allowed directories in the same sandbox, capturing its output:
+  systemd 262 here. `ProtectSystem=strict`, `ProtectHome=read-only` and `PrivateTmp=yes` in user
+  services rely on the host's unprivileged user namespaces being enabled; systemd's behavior for
+  user-service filesystem sandboxing depends on that kernel feature (some versions only make
+  filesystem namespacing available to user services with `PrivateUsers=`). `ProtectSystem=strict`
+  alone is not enough on hosts where `/home` is a separate mount: the shipped units also set
+  `ProtectHome=read-only`, and the `ReadWritePaths` carve-outs keep only `.hermes` and the state dir
+  writable. Before enabling on a host, run `make unit-check` and verify the sandbox actually holds:
+  `systemctl --user show -p ProtectSystem -p ProtectHome -p PrivateTmp keryx.service
+  keryx-health.service`, then run an ordinary write outside the two allowed directories in the same
+  sandbox, capturing its output. `systemd-run -p` does not expand `%h`, so pass absolute paths:
   ```sh
-  if out=$(systemd-run --user --wait --pipe -p ProtectSystem=strict \
-    -p ReadWritePaths=%h/.hermes -p ReadWritePaths=%h/.local/state/keryx \
+  if out=$(systemd-run --user --wait --pipe \
+    -p ProtectSystem=strict -p ProtectHome=read-only \
+    -p "ReadWritePaths=$HOME/.hermes" -p "ReadWritePaths=$HOME/.local/state/keryx" \
     /bin/sh -c 'touch "$HOME/.keryx-sandbox-probe"' 2>&1); then
     rc=0
   else
@@ -98,13 +103,27 @@ on a status exit 2.
   ```
   The probe passes only when the command fails, the file does not exist, **and** the output names a
   read-only filesystem error (for example `Read-only file system`). A startup failure such as
-  `Failed to set up mount namespacing` or `status=226/NAMESPACE` is **not** proof — the sandbox did
-  not run; a successful touch means sandboxing is not active. In either failure case fix the host
-  (user namespaces/systemd) before trusting the unit. Also verify `keryx-health.service` has the same
-  `ProtectSystem=strict` and `PrivateTmp=yes`; it needs no `ReadWritePaths`. The repository does not
-  set `PrivateUsers=yes`; the probe above is the host-side proof. With a non-default state directory,
-  substitute that directory in `ReadWritePaths` **only**; keep the negative probe target outside
-  both allowed directories (for example `$HOME/.keryx-sandbox-probe`).
+  `Failed to set up mount namespacing`, `status=226/NAMESPACE`, or `Invalid ReadWritePaths` is **not**
+  proof — the sandbox did not run; a successful touch means sandboxing is not active. In either
+  failure case fix the host (user namespaces/systemd) before trusting the unit. Also verify the
+  positive side — the two allowed directories stay writable and `auth.json` readable inside the same
+  sandbox (exit 0):
+  ```sh
+  systemd-run --user --wait --pipe \
+    -p ProtectSystem=strict -p ProtectHome=read-only \
+    -p "ReadWritePaths=$HOME/.hermes" -p "ReadWritePaths=$HOME/.local/state/keryx" \
+    /bin/sh -c 'touch "$HOME/.local/state/keryx/.sandbox-probe" && rm "$HOME/.local/state/keryx/.sandbox-probe" && touch "$HOME/.hermes/.keryx-sandbox-probe" && rm "$HOME/.hermes/.keryx-sandbox-probe" && test -r "$HOME/.hermes/auth.json"'
+  echo "allowed-dir probe exit=$?"
+  ```
+  Every step is chained with `&&`, so a failed state-dir write, `.hermes` write or cleanup
+  fails the probe (test `auth.json` readability alone only proves reads). Also verify
+  `keryx-health.service` has the same `ProtectSystem=strict`, `ProtectHome=read-only` and
+  `PrivateTmp=yes`; it needs no `ReadWritePaths`. The repository does not set `PrivateUsers=yes`
+  explicitly; newer systemd may create an implicit user namespace for `ProtectHome`/`ProtectSystem`
+  in user units, and the probe above is the host-side proof. With a non-default state directory,
+  substitute that directory in `ReadWritePaths` **and** in the positive probe's `touch`/`rm` paths;
+  keep the negative probe target outside both allowed directories (for example
+  `$HOME/.keryx-sandbox-probe`).
 - **State directory override.** The unit's `ReadWritePaths=%h/.hermes %h/.local/state/keryx`
   matches keryx's default state directory. `cred.StateDir` resolves `KERYX_STATE_DIR` first, then
   `$XDG_STATE_HOME/keryx`, then `~/.local/state/keryx`. If the daemon uses a non-default

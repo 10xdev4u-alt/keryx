@@ -15,3 +15,6 @@ TimeoutStartSec=120s
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
+# Read-only home covers hosts where /home is a separate mount; this unit only
+# reads the authority and state and has no ReadWritePaths carve-out.
+ProtectHome=read-only

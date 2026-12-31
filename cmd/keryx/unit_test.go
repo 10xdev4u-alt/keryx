@@ -120,6 +120,9 @@ func TestSystemdUnitSandboxAndRestartPolicy(t *testing.T) {
 	if got := keryx.one(t, "Service", "ProtectSystem"); got != "strict" {
 		t.Errorf("keryx.service ProtectSystem = %q, want strict", got)
 	}
+	if got := keryx.one(t, "Service", "ProtectHome"); got != "read-only" {
+		t.Errorf("keryx.service ProtectHome = %q, want read-only (ProtectSystem=strict does not cover a separate /home mount)", got)
+	}
 
 	// ReadWritePaths must name the two directories and only them. A file path
 	// here breaks atomic temp+rename and every refresh becomes EROFS.
@@ -152,6 +155,27 @@ func TestSystemdUnitSandboxAndRestartPolicy(t *testing.T) {
 		if strings.Contains(d.value, "keryx-health") {
 			t.Errorf("keryx.service [%s] %s=%s couples the daemon to the health units", d.section, d.key, d.value)
 		}
+	}
+}
+
+// TestSystemdHealthServiceSandbox pins the health oneshot's own hardening. It
+// executes a script and runs `keryx status --json` from the home directory, so
+// it needs the same ProtectSystem/ProtectHome restrictions as the daemon but
+// no ReadWritePaths carve-out.
+func TestSystemdHealthServiceSandbox(t *testing.T) {
+	health := parseUnit(t, repoFile(t, "contrib", "systemd", "keryx-health.service"))
+	for _, want := range []struct{ key, value string }{
+		{"NoNewPrivileges", "yes"},
+		{"PrivateTmp", "yes"},
+		{"ProtectSystem", "strict"},
+		{"ProtectHome", "read-only"},
+	} {
+		if got := health.one(t, "Service", want.key); got != want.value {
+			t.Errorf("keryx-health.service %s = %q, want %s", want.key, got, want.value)
+		}
+	}
+	if got := health.values("Service", "ReadWritePaths"); len(got) != 0 {
+		t.Errorf("keryx-health.service ReadWritePaths = %v, want none (status only reads)", got)
 	}
 }
 

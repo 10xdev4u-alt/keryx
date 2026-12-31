@@ -1,12 +1,13 @@
 # Cutover runbook — #18 units, #19 cutover gate, #20 OpenCode swap
 
 Status: **DRAFT for human execution.** Drafted 2026-12-26 against `main` @ `fccddce` (PR #72),
-reviewed and rebased onto `5a71430` (PR #74, witness-repair docs). Nothing in this file has been run
-against the host, the real credential, the real portal, systemd, Hermes or OpenCode. Commands are
-derived from `docs/runbook/unit.md`, `scripts/keryx-healthcheck.sh`, `contrib/systemd/`, `cmd/keryx/`,
-`internal/cred/` and `PLAN.md` §10. Anything the repository cannot prove is marked **verify on
-host**. Every live step is a human step. Nothing here installs, starts, stops or edits anything on
-the host by itself.
+reviewed and rebased onto `5a71430` (PR #74, witness-repair docs) and `d491c2d` (PR #76). The
+sandbox probe behavior in §2.4 was checked on the author's host (a separate `/home` btrfs mount
+needed `ProtectHome=read-only`); no live cutover, real credential, portal, Hermes or OpenCode step
+in this file was run by the author. Commands are derived from `docs/runbook/unit.md`,
+`scripts/keryx-healthcheck.sh`, `contrib/systemd/`, `cmd/keryx/`, `internal/cred/` and `PLAN.md`
+§10. Anything the repository cannot prove is marked **verify on host**. Every live step is a human
+step. Nothing here installs, starts, stops or edits anything on the host by itself.
 
 **Run every code block in `bash`** (the helpers use `local`, process substitution, `PIPESTATUS`
 and arrays, which `sh`/`dash`/`zsh`/`fish` do not all support). Run the blocks that use `$W`, `$STATE`,
@@ -214,16 +215,18 @@ directory and can falsely report `OK`/no journal while the daemon's real state d
 ### 2.4 Sandbox verification (human; verify on host)
 
 ```sh
-systemctl --user show -p ProtectSystem -p PrivateTmp keryx.service keryx-health.service
-# Expect: ProtectSystem=strict and PrivateTmp=yes for both.
+systemctl --user show -p ProtectSystem -p ProtectHome -p PrivateTmp keryx.service keryx-health.service
+# Expect: ProtectSystem=strict, ProtectHome=read-only and PrivateTmp=yes for both.
 
 # From unit.md §Host prerequisites: an ordinary write outside the two allowed directories
 # in the same sandbox MUST fail with a read-only filesystem error, not a startup failure.
-# (With a non-default state dir, substitute it in ReadWritePaths.)
+# ProtectHome=read-only is required on hosts where /home is a separate mount; systemd-run -p
+# does not expand %h, so pass absolute paths. (With a non-default state dir, substitute it
+# in ReadWritePaths.)
 # Do not change set -e here: this shell is the transcript shell and must survive the probe.
 if probe_out=$(systemd-run --user --wait --pipe \
-  -p ProtectSystem=strict \
-  -p ReadWritePaths=%h/.hermes -p ReadWritePaths=%h/.local/state/keryx \
+  -p ProtectSystem=strict -p ProtectHome=read-only \
+  -p "ReadWritePaths=$HOME/.hermes" -p "ReadWritePaths=$HOME/.local/state/keryx" \
   /bin/sh -c 'touch "$HOME/.keryx-sandbox-probe"' 2>&1); then
   probe_rc=0
 else
@@ -236,22 +239,28 @@ ls -la "$HOME/.keryx-sandbox-probe" 2>&1 || true   # must be "No such file or di
 
 The probe **passes** only when `probe_rc` is non-zero, the file does not exist, **and** the output
 contains a read-only filesystem error such as `Read-only file system` (or `EROFS`). If the output
-says `Failed to set up mount namespacing`, `status=226/NAMESPACE`, or another unit-start failure,
-the sandbox did not run at all — that is **not** proof; if the touch succeeds, sandboxing is not
-active. In either failure case stop and fix the host (user namespaces/systemd) before trusting the
-unit (`unit.md` §Host prerequisites). `PrivateUsers=yes` is intentionally not set by the repo; some
-systemd versions only make filesystem namespacing available to user services with it — verify the
+says `Failed to set up mount namespacing`, `status=226/NAMESPACE`, `Invalid ReadWritePaths`, or
+another unit-start failure, the sandbox did not run at all — that is **not** proof; if the touch
+succeeds, sandboxing is not active. In either failure case stop and fix the host
+(user namespaces/systemd) before trusting the unit (`unit.md` §Host prerequisites).
+`ProtectSystem=strict` alone does not cover a separately mounted `/home` on every host (on this
+host `/home` is its own btrfs mount and stayed writable until `ProtectHome=read-only` was added);
+the shipped units set both. `PrivateUsers=yes` is not set explicitly by the repo; some systemd
+versions only make filesystem namespacing available to user services with it, and newer systemd may
+implicitly create a user namespace for `ProtectHome`/`ProtectSystem` in user units — verify the
 actual probe output on the host.
 
-Optional positive probe (not from `unit.md`; verify on host): the two allowed directories must be
-writable inside the sandbox. Touching a file in the state directory and removing it is harmless
-(substitute a non-default state dir in `ReadWritePaths` and the probe path):
+Optional positive probe (also in `unit.md`; verify on host): the two allowed directories must be
+writable inside the sandbox and `auth.json` readable. Touching a file in each allowed directory and
+removing it is harmless; every step is chained with `&&` so any failed write or cleanup fails the
+probe (substitute a non-default state dir in `ReadWritePaths` and the positive probe path; keep the
+negative probe outside both allowed directories):
 
 ```sh
 systemd-run --user --wait --pipe \
-  -p ProtectSystem=strict \
-  -p ReadWritePaths=%h/.hermes -p ReadWritePaths=%h/.local/state/keryx \
-  /bin/sh -c 'touch "$HOME/.local/state/keryx/.sandbox-probe" && rm "$HOME/.local/state/keryx/.sandbox-probe"'
+  -p ProtectSystem=strict -p ProtectHome=read-only \
+  -p "ReadWritePaths=$HOME/.hermes" -p "ReadWritePaths=$HOME/.local/state/keryx" \
+  /bin/sh -c 'touch "$HOME/.local/state/keryx/.sandbox-probe" && rm "$HOME/.local/state/keryx/.sandbox-probe" && touch "$HOME/.hermes/.keryx-sandbox-probe" && rm "$HOME/.hermes/.keryx-sandbox-probe" && test -r "$HOME/.hermes/auth.json"'
 echo "allowed-write probe exit=$?"   # expect 0
 ```
 
