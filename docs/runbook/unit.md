@@ -112,14 +112,16 @@ on a status exit 2.
   systemd-run --user --wait --pipe \
     -p ProtectSystem=strict -p ProtectHome=read-only \
     -p "ReadWritePaths=$HOME/.hermes" -p "ReadWritePaths=$HOME/.local/state/keryx" \
-    /bin/sh -c 'touch "$HOME/.local/state/keryx/.sandbox-probe" && rm "$HOME/.local/state/keryx/.sandbox-probe"; test -r "$HOME/.hermes/auth.json"'
+    /bin/sh -c 'touch "$HOME/.local/state/keryx/.sandbox-probe" && rm "$HOME/.local/state/keryx/.sandbox-probe" && touch "$HOME/.hermes/.keryx-sandbox-probe" && rm "$HOME/.hermes/.keryx-sandbox-probe" && test -r "$HOME/.hermes/auth.json"'
   echo "allowed-dir probe exit=$?"
   ```
-  Also verify `keryx-health.service` has the same `ProtectSystem=strict`, `ProtectHome=read-only`
-  and `PrivateTmp=yes`; it needs no `ReadWritePaths`. The repository does not set `PrivateUsers=yes`;
-  the probe above is the host-side proof. With a non-default state directory, substitute that
-  directory in `ReadWritePaths` **only**; keep the negative probe target outside both allowed
-  directories (for example `$HOME/.keryx-sandbox-probe`).
+  Every step is chained with `&&`, so a failed state-dir write, `.hermes` write or cleanup
+  fails the probe (test `auth.json` readability alone only proves reads). Also verify
+  `keryx-health.service` has the same `ProtectSystem=strict`, `ProtectHome=read-only` and
+  `PrivateTmp=yes`; it needs no `ReadWritePaths`. The repository does not set `PrivateUsers=yes`; the
+  probe above is the host-side proof. With a non-default state directory, substitute that directory
+  in `ReadWritePaths` **and** in the positive probe's `touch`/`rm` paths; keep the negative probe
+  target outside both allowed directories (for example `$HOME/.keryx-sandbox-probe`).
 - **State directory override.** The unit's `ReadWritePaths=%h/.hermes %h/.local/state/keryx`
   matches keryx's default state directory. `cred.StateDir` resolves `KERYX_STATE_DIR` first, then
   `$XDG_STATE_HOME/keryx`, then `~/.local/state/keryx`. If the daemon uses a non-default

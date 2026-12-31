@@ -249,14 +249,16 @@ versions only make filesystem namespacing available to user services with it —
 probe output on the host.
 
 Optional positive probe (not from `unit.md`; verify on host): the two allowed directories must be
-writable inside the sandbox and `auth.json` readable. Touching a file in the state directory and
-removing it is harmless (substitute a non-default state dir in `ReadWritePaths` and the probe path):
+writable inside the sandbox and `auth.json` readable. Touching a file in each allowed directory and
+removing it is harmless; every step is chained with `&&` so any failed write or cleanup fails the
+probe (substitute a non-default state dir in `ReadWritePaths` and the positive probe path; keep the
+negative probe outside both allowed directories):
 
 ```sh
 systemd-run --user --wait --pipe \
   -p ProtectSystem=strict -p ProtectHome=read-only \
   -p "ReadWritePaths=$HOME/.hermes" -p "ReadWritePaths=$HOME/.local/state/keryx" \
-  /bin/sh -c 'touch "$HOME/.local/state/keryx/.sandbox-probe" && rm "$HOME/.local/state/keryx/.sandbox-probe"; test -r "$HOME/.hermes/auth.json"'
+  /bin/sh -c 'touch "$HOME/.local/state/keryx/.sandbox-probe" && rm "$HOME/.local/state/keryx/.sandbox-probe" && touch "$HOME/.hermes/.keryx-sandbox-probe" && rm "$HOME/.hermes/.keryx-sandbox-probe" && test -r "$HOME/.hermes/auth.json"'
 echo "allowed-write probe exit=$?"   # expect 0
 ```
 
